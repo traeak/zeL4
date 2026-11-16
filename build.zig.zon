@@ -1,0 +1,14 @@
+.{
+    .name = .zel4,
+    .version = "0.0.0",
+    .fingerprint = 0x8326463125c1df7d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "PLAN.md",
+        "user",
+        "tools",
+    },
+}

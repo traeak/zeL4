@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// Run a command (QEMU) headless and pass if its output contains a marker string
+// before a timeout. The guest never exits on its own (the kernel halts), so the
+// process is killed as soon as the marker appears or time runs out.
+//
+// Usage: qemu-check --expect <marker> [--timeout <seconds>] -- <command...>
+
+const std = @import("std");
+const Io = std.Io;
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var expect: ?[]const u8 = null;
+    var timeout_s: i64 = 30;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--expect")) {
+            i += 1;
+            expect = args[i];
+        } else if (std.mem.eql(u8, a, "--timeout")) {
+            i += 1;
+            timeout_s = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--")) {
+            i += 1;
+            break;
+        } else return usage();
+    }
+    const marker = expect orelse return usage();
+    if (i >= args.len) return usage();
+    const argv: []const []const u8 = @ptrCast(args[i..]);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var buf: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(gpa, io, buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+    const out = mr.reader(0);
+
+    const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{
+        .raw = Io.Duration.fromSeconds(timeout_s),
+        .clock = .awake,
+    }) };
+
+    var found = false;
+    var why: []const u8 = "output ended";
+    while (true) {
+        if (std.mem.indexOf(u8, out.buffered(), marker) != null) {
+            found = true;
+            break;
+        }
+        mr.fill(256, deadline) catch |err| {
+            why = switch (err) {
+                error.Timeout => "timed out",
+                error.EndOfStream => "process exited",
+                else => @errorName(err),
+            };
+            break;
+        };
+    }
+    child.kill(io);
+
+    var stderr_buf: [4096]u8 = undefined;
+    var w = Io.File.stderr().writer(io, &stderr_buf);
+    const e = &w.interface;
+    try e.writeAll(out.buffered());
+    const err_out = mr.reader(1).buffered();
+    if (err_out.len != 0) {
+        try e.writeAll("\n--- stderr ---\n");
+        try e.writeAll(err_out);
+    }
+    if (found) {
+        try e.print("\nqemu-check: PASS, found \"{s}\"\n", .{marker});
+    } else {
+        try e.print("\nqemu-check: FAIL, \"{s}\" not seen ({s} after up to {d}s)\n", .{ marker, why, timeout_s });
+    }
+    try e.flush();
+    return if (found) 0 else 1;
+}
+
+fn usage() u8 {
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] -- <command...>\n", .{});
+    return 2;
+}

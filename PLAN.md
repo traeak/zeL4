@@ -1,0 +1,327 @@
+# zeL4: porting seL4 to Zig
+
+Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
+Status: M0 done (see Milestones).
+
+## What this is and is not
+
+zeL4 is a Zig reimplementation of the seL4 kernel, its in-kernel drivers, and
+`libsel4`, with a Zig userspace on top. The target is modern x86_64 PCs, AMD
+Zen 1 and Intel Skylake (2015/2017) or later (see Hardware baseline), with GPUs
+capable of running NoGraphicsAPI (`../zig-nographicsapi`).
+
+All zeL4 code is Zig: kernel core, arch and platform code, in-kernel drivers,
+code generators, `libsel4` and userspace. The few instruction sequences that
+must be assembly (boot entry, trap entry and exit) live in Zig files as `asm`
+blocks, not separate `.S` files. No C is compiled into zeL4. The upstream C
+kernel is built separately from `../seL4`, only as a test reference.
+
+It is not seL4 in one important sense: the formal proofs apply to the C source
+and do not carry over. zeL4 is "seL4-compatible", checked by testing against
+the C kernel, not verified.
+
+## Size of the job
+
+| Part | C/asm lines | Notes |
+|---|---|---|
+| Generic kernel (`kernel`, `object`, `api`, `machine`, `model`, `fastpath`, `smp`) | ~12,000 | `object/` alone is 6,600 |
+| x86 shared + `64/` | ~14,400 | of which ~3,750 is VT-x and Intel VT-d |
+| `pc99` platform (ACPI, IOAPIC, PIC, PIT) | ~2,000 | |
+| In-kernel drivers (serial, timer) | ~900 | |
+| RISC-V arch | 3,500 | later |
+| AArch64 arch | ~10,000 | later |
+| Bitfield specs (`.bf`) | 4,500 | 25 files, all archs |
+| Interface XML (syscalls, invocations) | 10,300 | all archs |
+
+Headers add roughly half as much again. An x86_64 v1 without VT-x and VT-d is
+about 25,000 lines of C and assembly to port, plus the generators.
+
+## Decisions I am proposing
+
+Yours to confirm; everything below assumes them.
+
+1. **First and primary target: x86_64 `pc99`**, developed on QEMU with AMD
+   and Intel CPU models and then on real hardware.
+   RISC-V and AArch64 move to "later, if wanted".
+2. **Classic scheduler first, MCS second.** MCS touches most of `object/` and
+   `kernel/`. Config options are comptime constants from the start, so MCS is
+   added behind `config.kernel_mcs` without restructuring.
+3. **Stay ABI-compatible with seL4** (syscall numbers, invocation labels, cap
+   and message layouts, bootinfo) until the kernel passes conformance. The C
+   kernel then acts as a reference: the same root task image runs on both and
+   the output is compared, and sel4test becomes a conformance suite. After that
+   the ABI can diverge wherever the Zig userspace benefits.
+
+Defaults I picked without asking:
+
+- **Fresh Zig tree, not a file-by-file hybrid.** seL4 compiles as one
+  concatenated translation unit (`kernel_all.c`) wired together by generated
+  headers, so a C/Zig seam inside the kernel would cost more than it saves.
+- **Licences follow upstream:** kernel code GPL-2.0-only, `libsel4` and
+  userspace BSD-2-Clause, SPDX tags and upstream copyright lines kept per file.
+- **Deferred out of v1:** 32-bit, SMP, virtualisation, IOMMU, fastpath,
+  benchmarking/tracing. SMP and IOMMU come back early (see milestones) because
+  the hardware target needs them.
+
+## Hardware baseline
+
+**AMD Zen 1 (2017) or Intel Skylake (2015) and later.** Concretely:
+
+| Requirement | Used for | AMD | Intel |
+|---|---|---|---|
+| x86-64-v3 (AVX2, BMI2, FMA, MOVBE) | userspace codegen | Zen 1 | Haswell |
+| FSGSBASE | thread-local base, kernel and user | Zen 1 | Ivy Bridge |
+| SMEP, SMAP | kernel hardening | Zen 1 | Broadwell |
+| XSAVEC | FPU context switch | Zen 1 | Skylake |
+| 1 GiB pages | kernel window | all | all |
+
+Not covered on the Intel side: Pentium/Celeron parts before about 2021 (AVX
+disabled) and Atom-class cores before Gracemont (no AVX). Alder Lake-N
+(N100/N200) and later qualify.
+
+Userspace is built for the `x86_64_v3` level, never a vendor model such as
+`znver1` or `skylake`: Zen 1 has SHA and SSE4A, which Skylake Core parts lack,
+and Zig's std uses SHA automatically when the target has it.
+
+How the kernel treats each optional feature, compared with upstream seL4,
+which fixes all of these at build time:
+
+| Feature | seL4 option | zeL4 |
+|---|---|---|
+| Syscall entry | `KernelSyscall` | `syscall` |
+| FS/GS base | `KernelFSGSBase` | `fsgsbase` instructions |
+| SMEP/SMAP | none, upstream never enables them | enabled at boot (new code) |
+| FPU state | `KernelFPU`, `KernelXSave` | XSAVE area with x87+SSE+AVX state; XSAVEC, falling back to XSAVEOPT when absent (QEMU's emulator lacks XSAVEC) |
+| PCID | `KernelSupportPCID` | detected at boot: Intel Skylake+ and AMD Zen 3+ have it, Zen 1/2 do not |
+| x2APIC | `KernelLAPICMode` | xAPIC first, x2APIC detected later (firmware on many-core machines may already enable it) |
+| Meltdown mitigation | `KernelSkimWindow` | detected at boot: needed on Intel parts up to about Coffee Lake, never on AMD |
+| 1 GiB pages | `KernelHugePage` | required |
+
+Test machines: Ryzen 5 3600 (Zen 2, real hardware) and the Ryzen 7 5700X
+development host (Zen 3, KVM). Intel is covered by QEMU models until an Intel
+machine is available.
+
+Two gaps in upstream matter for this target:
+
+- **IOMMU.** Upstream supports Intel VT-d only. Userspace drivers for
+  DMA-capable devices, GPUs above all, are only isolated if the kernel
+  programs the IOMMU; without it a GPU driver must be trusted with all
+  physical memory. VT-d is a port; AMD-Vi (ACPI IVRS parsing, device table,
+  I/O page tables behind the same IOSpace cap interface) is new code.
+- **Virtualisation.** Upstream supports Intel VT-x only, no AMD SVM. Not
+  needed for the stated goals; left out unless you want VMs.
+
+Booting also differs from QEMU on real machines. Upstream boots by Multiboot
+1 or 2. QEMU's `-kernel` uses Multiboot 1 and needs no loader. Current
+boards are UEFI-only, so real hardware needs either GRUB (Multiboot 2 over
+UEFI) or a small Zig UEFI loader that produces the same boot information,
+including the GOP framebuffer and ACPI RSDP. Start with GRUB, write the Zig
+loader when it becomes worth owning.
+
+## Layout
+
+```
+build.zig, build.zig.zon
+tools/            host-side generators, written in Zig
+  bfgen/          .bf -> Zig types
+  idlgen/         syscall.xml + object-api*.xml -> kernel enums and libsel4 stubs
+spec/             .bf and .xml inputs, copied unchanged from seL4
+kernel/
+  api/ kernel/ object/ model/ machine/     generic code, mirroring seL4's src/
+  arch/x86/                                entry asm, traps, vspace, boot, APIC
+  plat/pc99/                               ACPI, IOAPIC, PIT, serial
+libsel4/          Zig userspace binding (BSD), generated stubs + hand-written types
+user/
+  rt/             minimal root-task runtime (entry, bootinfo, debug print)
+  hello/          first root task
+  tests/          ABI tests run on both kernels
+```
+
+Directory and function names track seL4 closely so a diff against upstream
+stays readable and upstream fixes can be carried across. The arch split is
+kept so other architectures can be added without moving code.
+
+## Replacing the generators
+
+seL4's build runs several Python tools. Each gets a Zig replacement invoked
+from `build.zig` as a host executable whose output is added as a module.
+
+| seL4 tool | Input | Zig replacement |
+|---|---|---|
+| `bitfield_gen.py` | `.bf` | `bfgen`: emits a Zig struct of words per block with `new`, getters and setters |
+| `syscall_header_gen.py` | `syscall.xml` | `idlgen`: syscall enum for kernel and libsel4 |
+| `invocation_header_gen.py` | `object-api*.xml` | `idlgen`: invocation label enum |
+| `syscall_stub_gen.py` | `object-api*.xml` | `idlgen`: typed libsel4 stubs (the existing Rust backend shows the shape) |
+| `config_gen.py` | CMake cache | `b.addOptions()`, imported as `config` |
+| `hardware_gen.py` | DTS, `hardware.yml` | not needed for x86 (hardware is discovered through ACPI); needed for RISC-V and ARM |
+
+Notes on the bitfield generator, the riskiest of these:
+
+- Zig `packed struct` is not a drop-in. The format has `field_high` and
+  `field_ptr` (only the significant high bits of an aligned pointer are stored,
+  with sign extension to the canonical width on read), and tagged unions whose
+  tag width varies per variant by mask or is assembled from several fields.
+  The generator will emit `extern struct { words: [N]u64 }` with explicit
+  shift-and-mask accessors, the same as the C output.
+- The `.bf` files go through the C preprocessor upstream: 35 `#include`s and
+  about 100 `#ifdef CONFIG_*` blocks. `bfgen` handles these directives itself
+  (`#include` of other `.bf` files, `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif`,
+  simple `#define`), evaluating conditions against the build config passed on
+  its command line. No C tooling is involved in the build.
+- Check: generate the C headers with upstream `bitfield_gen.py`, then a host
+  test round-trips random values through both and compares the words.
+
+## Milestones
+
+Each ends in something that runs.
+
+**M0. Skeleton, reference kernel, stub root task.**
+- `build.zig` with host tools (`elf32`, `qemu-check`) and the reference
+  kernel steps. Kernel config options and the `zig build qemu` step for zeL4
+  itself come with M2, when there is a kernel to configure.
+- A freestanding Zig root task of a few lines that prints through the
+  `seL4_DebugPutChar` syscall. Every later check needs a user image, and
+  nothing else supplies one until M6.
+- Build the upstream C kernel for `pc99` x86_64 with printing enabled (the
+  `X64_verified` config turns it off) as the reference. The Python generators
+  need `ply` and possibly other modules that are not installed here, so this
+  needs a venv.
+- QEMU's Multiboot loader wants an ELF32 image, so the build converts the
+  kernel ELF the way upstream does.
+- *Check: the C kernel boots in QEMU and the stub root task prints.*
+
+*Status: done.* `zig build test-ref` builds the reference kernel into `.ref/`,
+converts it with `tools/elf32`, and boots it with `user/stub` under QEMU,
+checked by `tools/qemu-check`. `zig build test-ref-cpus` repeats this on
+`EPYC` (Zen 1), `EPYC-Rome` (Zen 2), `Skylake-Client` and `Skylake-Server`;
+all pass under KVM and under the emulator (`-Dkvm=false`). Findings:
+- The reference config overrides values inherited from `X64_verified.cmake`:
+  bootinfo untyped caps back to the upstream default of 230 (50 dropped
+  memory), XSAVE state x87+SSE+AVX (7, 832 bytes) instead of x87+SSE.
+- QEMU's emulator (TCG) does not implement XSAVEC, so the reference uses
+  XSAVEOPT. zeL4 will choose at boot (see Hardware baseline).
+- QEMU's `Skylake-Client` model omits 1 GiB pages, which real Skylake parts
+  have; tests use `Skylake-Client,+pdpe1gb`. `qemu64` lacks them too.
+- Under TCG, `-cpu Opteron_G4` stopped at the CR4.OSXSAVE write with no
+  exception logged; under KVM it booted. Moot now that the floor is Zen 1.
+- Zig's self-hosted x86 backend cannot assemble the inline asm that kernel and
+  runtime code needs, so freestanding images build with the LLVM backend.
+
+**M1. Generators.** `bfgen` and `idlgen`. *Check: layout round-trip tests
+against the C generator; generated enums match the C headers value for value.*
+
+**M2. Kernel boots to idle.** Multiboot header, 32-bit entry, switch to long
+mode, kernel page tables, GDT/IDT/TSS, serial console, ACPI table parsing
+(MADT), LAPIC and IOAPIC, timer. Also SMEP/SMAP
+and the boot-time feature selection. *Check: prints a banner and takes timer
+interrupts on every model in `test-ref-cpus`, under KVM and the emulator.*
+Under KVM the guest runs on the Zen 3 host's silicon: CPU models only change
+what CPUID reports. That tests feature detection, not vendor behaviour, so
+Intel-specific paths (Meltdown mitigation) also run under the emulator.
+
+**M3. Object model and boot.** CNodes, CDT, untyped retype, TCBs, endpoints,
+notifications, the scheduler, and the boot code that creates the root CNode,
+untypeds, bootinfo frame, initial thread and its address space. *Check: the
+stub root task from M0 runs in user mode on zeL4.*
+
+**M4. Syscalls and IPC.** Syscall entry and decode, invocation handling, IPC
+send/receive/call/reply, fault delivery, cap transfer, IRQ handler caps
+including MSI, x86 vspace and I/O port invocations, FPU switching, domain
+scheduler. *Check: `user/tests` output is identical on zeL4 and the C kernel.*
+
+**M5. Zig libsel4 and root task.** Generated stubs, bootinfo types, `user/rt`,
+`user/hello`. *Check: a Zig root task retypes an untyped, spawns a second
+thread and does an IPC round trip, on both kernels.*
+
+**M6. Conformance.** Fetch sel4test and run it against zeL4. This needs the
+seL4 userland build (`repo`, seL4_tools, seL4_libs), which is not on this
+machine; it is the first step that pulls in outside code. *Check: sel4test
+passes with the same skips as the C kernel.*
+
+**M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
+3600, and on an Intel Skylake-or-later machine when one is available.*
+
+**M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
+configuration in QEMU and on hardware.*
+
+**M9. IOMMU.** AMD-Vi (new code) first, since both test machines are AMD;
+then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
+*Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
+on each IOMMU.*
+
+**Later, as wanted:** MCS, fastpath, a Zig UEFI loader, virtualisation (AMD SVM,
+Intel VT-x), other architectures.
+
+M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
+revocation, preemption points, cap derivation). M6 is what tells us whether
+they are right.
+
+## Userspace, drivers and the GPU
+
+The kernel drives only what it needs itself: a debug serial port, timers and
+interrupt controllers. Everything else, the GPU included, is a userspace
+driver holding caps to device memory, interrupts and an IOSpace.
+
+After M5 the userspace layers in order:
+
+1. A Zig `libsel4` that is pleasant to use: typed capabilities, error unions
+   instead of error codes, invocations as methods, raw stubs underneath.
+2. An allocator layer over untyped memory and CSpace, then a
+   `std.mem.Allocator` on top of it.
+3. Process and thread spawning with ELF loading.
+4. Platform services: ACPI and PCIe enumeration (ECAM), MSI-X routing, BAR
+   mapping, DMA memory through the IOMMU.
+5. Drivers: NVMe, xHCI, a NIC, then the GPU.
+
+The GPU is the largest single item in the project and needs its own plan.
+What NoGraphicsAPI requires (Vulkan 1.4-class bindless hardware with mesh
+shaders) means AMD RDNA2 or newer, Nvidia RTX 20 or newer, or Intel Arc. On
+Linux the library sits on a vendor Vulkan driver. On zeL4 there is none, so a
+NoGraphicsAPI backend would talk to the hardware directly, which means:
+
+- Card bring-up: firmware loading, power and clock management, display output.
+  For AMD this is what the Linux `amdgpu` kernel driver does.
+- GPU memory management and command submission.
+- A shader compiler back end from SPIR-V (Slang's output) to the GPU's
+  instruction set, which is what Mesa's ACO does for AMD.
+
+A staged path that gets pixels early and defers the hardest work:
+
+1. Framebuffer from the boot loader (GOP) for a console and software rendering.
+2. `virtio-gpu` with Venus in QEMU, which forwards Vulkan to the host. This
+   lets a zeL4 backend for `zig-nographicsapi` be developed and tested long
+   before a native driver exists.
+3. One native driver, for one GPU family you own, chosen when we get there.
+
+NoGraphicsAPI's model (GPU pointers, application-owned heaps, no binding
+tables) is a good fit for a from-scratch driver because it needs far less API
+surface than Vulkan. The hardware bring-up and the compiler are not reduced
+by it.
+
+## How porting is done
+
+- Port function by function, keeping names, order and control flow close to
+  the C. Idiomatic cleanup comes after conformance passes, when tests can
+  catch regressions.
+- `#ifdef CONFIG_X` becomes `if (config.x)` at comptime; arch selection is a
+  comptime `switch` on the target in `arch.zig`.
+- Kernel builds freestanding with the kernel code model, no red zone, no SSE
+  or AVX in kernel code, safety checks on in Debug and `ReleaseSafe`.
+- Assembly (entry, trap save/restore) goes in global `asm` blocks inside Zig
+  files, next to the Zig code that uses it.
+- Every milestone adds to `user/tests`, which runs on both kernels under QEMU
+  from a `zig build` step and diffs serial output.
+
+## Risks
+
+- **No proofs.** Mitigation is differential testing and sel4test.
+- **GPU scope.** A native driver for a modern GPU is a multi-year effort for a
+  team on Linux. The staged path keeps the rest of the system useful without it.
+- **New code without a reference:** AMD-Vi, SMEP/SMAP, and boot-time feature
+  selection have no C kernel behaviour to compare against.
+- **Intel coverage is emulated** until an Intel machine is available.
+- **Upstream drift.** Pinning to `c98d70adf` and keeping the tree shape close
+  makes rebasing possible; it will still be manual.
+- **Zig is pre-1.0.** Pin `minimum_zig_version` and upgrade deliberately.
+- **Bitfield generator correctness.** Every kernel object layout depends on
+  it, which is why M1 has round-trip tests before any kernel code uses it.

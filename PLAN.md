@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 done (see Milestones).
+Status: M0 and M1 done (see Milestones).
 
 ## What this is and is not
 
@@ -122,9 +122,14 @@ loader when it becomes worth owning.
 
 ```
 build.zig, build.zig.zon
-tools/            host-side generators, written in Zig
+build/config.zig  kernel config (replaces seL4's CMake options), spec file lists
+tools/            host-side tools, written in Zig
   bfgen/          .bf -> Zig types
-  idlgen/         syscall.xml + object-api*.xml -> kernel enums and libsel4 stubs
+  idlgen/         syscall.xml + object-api*.xml -> syscall and label enums (stubs in M5)
+  elf32/          kernel ELF64 -> ELF32 for Multiboot loaders
+  qemu-check/     headless QEMU run that passes on a marker string
+  config-check/   zeL4 config vs the reference build's
+  ref/            builds the upstream C kernel and generator oracles into .ref/
 spec/             .bf and .xml inputs, copied unchanged from seL4
 kernel/
   api/ kernel/ object/ model/ machine/     generic code, mirroring seL4's src/
@@ -152,7 +157,7 @@ from `build.zig` as a host executable whose output is added as a module.
 | `syscall_header_gen.py` | `syscall.xml` | `idlgen`: syscall enum for kernel and libsel4 |
 | `invocation_header_gen.py` | `object-api*.xml` | `idlgen`: invocation label enum |
 | `syscall_stub_gen.py` | `object-api*.xml` | `idlgen`: typed libsel4 stubs (the existing Rust backend shows the shape) |
-| `config_gen.py` | CMake cache | `b.addOptions()`, imported as `config` |
+| `config_gen.py` | CMake cache | `build/config.zig`: a `Config` struct whose fields map to `CONFIG_*` names; passed to the generators as defines, and to kernel code with `b.addOptions()` from M2 |
 | `hardware_gen.py` | DTS, `hardware.yml` | not needed for x86 (hardware is discovered through ACPI); needed for RISC-V and ARM |
 
 Notes on the bitfield generator, the riskiest of these:
@@ -161,7 +166,7 @@ Notes on the bitfield generator, the riskiest of these:
   `field_ptr` (only the significant high bits of an aligned pointer are stored,
   with sign extension to the canonical width on read), and tagged unions whose
   tag width varies per variant by mask or is assembled from several fields.
-  The generator will emit `extern struct { words: [N]u64 }` with explicit
+  The generator emits `extern struct { words: [N]u64 }` with explicit
   shift-and-mask accessors, the same as the C output.
 - The `.bf` files go through the C preprocessor upstream: 35 `#include`s and
   about 100 `#ifdef CONFIG_*` blocks. `bfgen` handles these directives itself
@@ -169,7 +174,7 @@ Notes on the bitfield generator, the riskiest of these:
   simple `#define`), evaluating conditions against the build config passed on
   its command line. No C tooling is involved in the build.
 - Check: generate the C headers with upstream `bitfield_gen.py`, then a host
-  test round-trips random values through both and compares the words.
+  test runs random values through both and compares the words.
 
 ## Milestones
 
@@ -209,6 +214,44 @@ all pass under KVM and under the emulator (`-Dkvm=false`). Findings:
 
 **M1. Generators.** `bfgen` and `idlgen`. *Check: layout round-trip tests
 against the C generator; generated enums match the C headers value for value.*
+
+*Status: done.* `zig build` generates the Zig modules `structures`, `hardware`,
+`shared_types`, `sel4_arch_types` (bitfields) and `api` (syscalls, invocation
+labels) into `zig-out/gen/`, with no reference build or Python involved;
+`zig build test` compiles every generated function. `zig build test-gen`
+checks them against the reference build:
+- `bfgen`'s preprocessing gives the same token stream as cpp's output for
+  every input (`--check-pbf`).
+- The C functions bfgen covers are exactly those in upstream's unpruned
+  headers (1393 for x86 `structures.bf`, 1638 across all five oracle headers).
+- Every generated function is run against upstream's C, translated to Zig
+  by translate-c, on 500 random valid inputs per function. Arguments come
+  from upstream's own getters, so their widths are upstream's, and include
+  canonical-high pointers. Every shift case (left, none, flipped right,
+  non-sign-extended) occurs in the x86 inputs. Planted bugs in shift amounts,
+  sign extension and argument masks fail these tests.
+- Syscall numbers, invocation labels and the `n*InvocationLabels` counts
+  match translate-c's reading of the reference build's headers, and every
+  name is present in both or neither.
+- `build/config.zig` matches the reference build's `gen_config.json`.
+
+Naming: C `X_t`/`X_get_f(x)`/`cap_untyped_cap_new(...)` become Zig
+`X_t`/`x.get_f()`/`cap_t.untyped_cap_new(...)`; tag getters return the tag
+enum. See the header of `tools/bfgen/emit.zig`.
+
+Limits:
+- Only one configuration is checked. Under MCS, SMP, IOMMU or VT-x the `.bf`
+  branches and label numbering differ and have no oracle yet; add a second
+  reference configuration before enabling any of them.
+- The generated argument checks (asserts) are only shown not to fire on
+  valid input; nothing tests that they fire on invalid input.
+- The `hardware` module is empty on pc99 (the file declares no blocks), so
+  its check is vacuous.
+- The test steps use translate-c and seven small C header shims
+  (`tools/bfgen/shim`, `tools/idlgen/shim`) to read upstream's output. They
+  are test-only; nothing C is compiled into zeL4.
+- `bfgen` rejects tag masks (used only by 32-bit ARM, RISC-V and x86) and tag
+  slices (used only by AArch64). Add them, with oracles, with those architectures.
 
 **M2. Kernel boots to idle.** Multiboot header, 32-bit entry, switch to long
 mode, kernel page tables, GDT/IDT/TSS, serial console, ACPI table parsing

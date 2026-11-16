@@ -40,4 +40,24 @@ cmake -S "$src" -B "$out/build" -G Ninja \
         -DKernelXSave=XSAVEOPT \
         -DKernelXSaveFeatureSet=7 \
         -DKernelXSaveSize=832 >/dev/null
-ninja -C "$out/build" kernel.elf >/dev/null
+ninja -C "$out/build" kernel.elf \
+    libsel4/include/sel4/shared_types.pbf \
+    libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types.pbf >/dev/null
+
+# Oracles for zeL4's generators, in <out-dir>/oracle: unpruned bitfield headers
+# (the kernel build prunes unused accessors), the preprocessed .bf inputs, and
+# the build's record of its config. tools/idlgen's oracle is the build's own
+# gen_headers/ directory.
+b="$out/build"
+o="$out/oracle"
+mkdir -p "$o"
+bf() { # <environment> <preprocessed .bf> <name>
+    cp "$b/$2" "$o/$3.pbf"
+    python3 "$src/tools/bitfield_gen.py" --environment "$1" "$b/$2" "$o/$3_gen.h"
+}
+bf sel4    generated/arch/object/structures.bf.pbf                 structures
+bf sel4    generated/plat_mode/machine/hardware.bf.pbf            hardware
+bf sel4    generated/sel4/shared_types.bf.pbf                      shared_types
+bf libsel4 libsel4/include/sel4/shared_types.pbf                   libsel4_shared_types
+bf libsel4 libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types.pbf libsel4_sel4_arch_types
+cp "$b/gen_config/kernel/gen_config.json" "$o/kernel_config.json"

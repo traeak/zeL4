@@ -8,6 +8,8 @@
         "build.zig",
         "build.zig.zon",
         "PLAN.md",
+        "build",
+        "spec",
         "user",
         "tools",
     },

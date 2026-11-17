@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Ported from seL4 src/arch/x86/kernel/boot_sys.c:
+//   Copyright 2014, General Dynamics C4 Systems
+//
+// Kernel boot on x86_64: parse the Multiboot information, read ACPI, load the
+// root task image, map the kernel window and initialise the CPU.
+//
+// M2 scope: everything up to init_sys_state (which creates the root task in
+// M3). Not ported yet, with a loud failure where reachable:
+//   - Multiboot 2 (QEMU's -kernel uses Multiboot 1; needed with GRUB, M7)
+//   - copying VBE and memory-map information for the bootinfo frame (M3)
+//   - SMP (M8), IOMMU/DMAR (M9)
+
+const std = @import("std");
+const config = @import("config");
+const t = @import("../../../types.zig");
+const io = @import("../../../machine/io.zig");
+const hw = @import("../../../plat/pc99/hardware.zig");
+const acpi = @import("../../../plat/pc99/acpi.zig");
+const pic = @import("../../../plat/pc99/pic.zig");
+const ioapic = @import("../../../plat/pc99/ioapic.zig");
+const plat = @import("../../../plat/pc99/plat.zig");
+const m = @import("../machine.zig");
+const cpuid = @import("../machine/cpu_identification.zig");
+const cmdline = @import("cmdline.zig");
+const elf = @import("elf.zig");
+const vspace = @import("vspace.zig");
+const boot = @import("boot.zig");
+const kboot = @import("../../../kernel/boot.zig");
+const s = @import("structures");
+const statedata = @import("../model/statedata.zig");
+const stack = @import("../../../machine/stack.zig");
+
+extern const _start: u8;
+extern const ki_end: u8;
+
+const HIGHMEM_PADDR = 0x100000;
+const MULTIBOOT_MAGIC = 0x2BADB002;
+const MULTIBOOT2_MAGIC = 0x36d76289;
+
+pub const MAX_NUM_FREEMEM_REG = kboot.MAX_NUM_FREEMEM_REG;
+
+pub const mem_p_regs_t = struct {
+    count: t.word_t = 0,
+    list: [MAX_NUM_FREEMEM_REG]t.p_region_t = undefined,
+};
+
+pub const ui_info_t = struct {
+    /// Region where the userland image lies.
+    p_reg: t.p_region_t = .{ .start = 0, .end = 0 },
+    /// UI virtual address + pv_offset = UI physical address.
+    pv_offset: t.sword_t = 0,
+    /// Entry point (virtual address) of the userland image.
+    v_entry: t.vptr_t = 0,
+};
+
+pub const boot_state_t = struct {
+    ki_p_reg: t.p_region_t = .{ .start = 0, .end = 0 },
+    ui_info: ui_info_t = .{},
+    num_ioapic: u32 = 0,
+    ioapic_paddr: [config.max_num_ioapic]t.paddr_t = @splat(0),
+    num_drhu: u32 = 0,
+    acpi_rsdp: acpi.acpi_rsdp_t = .{ .bytes = @splat(0) },
+    mods_end_paddr: t.paddr_t = 0,
+    boot_module_start: t.paddr_t = 0,
+    boot_module_end: t.paddr_t = 0,
+    num_cpus: u32 = 0,
+    mem_lower: u32 = 0,
+    cpus: [config.max_num_nodes]t.cpu_id_t = @splat(0),
+    mem_p_regs: mem_p_regs_t = .{},
+};
+
+pub var boot_state: boot_state_t = .{};
+pub var cmdline_opt: cmdline.cmdline_opt_t = .{};
+
+// ---- Multiboot 1 (packed structures, read in place) ----
+
+const multiboot_module_t = extern struct { start: u32, end: u32, name: u32, reserved: u32 };
+
+const MultibootInfo = struct {
+    addr: t.word_t,
+    fn field(mbi: MultibootInfo, comptime T: type, offset: usize) T {
+        return @as(*align(1) const T, @ptrFromInt(mbi.addr + offset)).*;
+    }
+    fn flags(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 0);
+    }
+    fn mem_lower(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 4);
+    }
+    fn mem_upper(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 8);
+    }
+    fn cmdline_addr(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 16);
+    }
+    fn mod_count(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 20);
+    }
+    fn mod_list(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 24);
+    }
+    // part2 follows 4 words of symbol information.
+    fn mmap_length(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 44);
+    }
+    fn mmap_addr(mbi: MultibootInfo) u32 {
+        return mbi.field(u32, 48);
+    }
+};
+
+const MULTIBOOT_INFO_MEM_FLAG: u32 = 1 << 0;
+const MULTIBOOT_INFO_MODS_FLAG: u32 = 1 << 3;
+const MULTIBOOT_INFO_MMAP_FLAG: u32 = 1 << 6;
+const MULTIBOOT_INFO_GRAPHICS_FLAG: u32 = 1 << 11;
+const MULTIBOOT_MMAP_USEABLE_TYPE = 1;
+
+// multiboot_mmap_t: u32 size, u64 base_addr, u64 length, u32 type (packed, 24 bytes)
+const MMAP_ENTRY_SIZE = 24;
+
+// ---- memory regions ----
+
+fn find_load_paddr(min_paddr: t.paddr_t, image_size: t.word_t) t.paddr_t {
+    for (boot_state.mem_p_regs.list[0..boot_state.mem_p_regs.count]) |r| {
+        const start = @max(min_paddr, r.start);
+        const end = r.end;
+        // As upstream: unsigned, so a region below min_paddr wraps and passes.
+        const region_size = end -% start;
+        if (region_size >= image_size) return start;
+    }
+    return 0;
+}
+
+fn load_boot_module(boot_module_start: t.word_t, boot_module_end: t.word_t, load_paddr_in: t.paddr_t) t.paddr_t {
+    const elf_file: *const elf.Elf_Header_t = @ptrFromInt(boot_module_start);
+    if (!elf.elf_checkFile(elf_file, boot_module_end - boot_module_start)) {
+        io.printf("Boot module does not contain a valid ELF image\n", .{});
+        return 0;
+    }
+    var v_reg = elf.elf_getMemoryBounds(elf_file);
+    const entry = elf_file.e_entry;
+    if (v_reg.end == 0) {
+        io.printf("ELF image in boot module does not contain any segments\n", .{});
+        return 0;
+    }
+    v_reg.end = t.ROUND_UP(v_reg.end, t.PAGE_BITS);
+    io.printf("size=0x{x} v_entry=0x{x} v_start=0x{x} v_end=0x{x} ", .{ v_reg.end - v_reg.start, entry, v_reg.start, v_reg.end });
+    if (!t.IS_ALIGNED(v_reg.start, t.PAGE_BITS)) {
+        io.printf("Userland image virtual start address must be 4KB-aligned\n", .{});
+        return 0;
+    }
+    if (v_reg.end + 2 * t.BIT(t.PAGE_BITS) > hw.USER_TOP) {
+        io.printf("Userland image virtual end address too high\n", .{});
+        return 0;
+    }
+    if (entry < v_reg.start or entry >= v_reg.end) {
+        io.printf("Userland image entry point does not lie within userland image\n", .{});
+        return 0;
+    }
+    var load_paddr = find_load_paddr(load_paddr_in, v_reg.end - v_reg.start);
+    std.debug.assert(load_paddr != 0);
+
+    boot_state.ui_info.pv_offset = @bitCast(load_paddr -% v_reg.start);
+    boot_state.ui_info.p_reg.start = load_paddr;
+    load_paddr += v_reg.end - v_reg.start;
+    boot_state.ui_info.p_reg.end = load_paddr;
+    boot_state.ui_info.v_entry = entry;
+    io.printf("p_start=0x{x} p_end=0x{x}\n", .{ boot_state.ui_info.p_reg.start, boot_state.ui_info.p_reg.end });
+
+    // Zero all initial userland memory, then load the possibly sparse image.
+    const dst: [*]u8 = @ptrFromInt(boot_state.ui_info.p_reg.start);
+    @memset(dst[0 .. boot_state.ui_info.p_reg.end - boot_state.ui_info.p_reg.start], 0);
+    elf.elf_load(elf_file, @bitCast(boot_state.ui_info.pv_offset));
+    return load_paddr;
+}
+
+fn add_mem_p_regs(reg_in: t.p_region_t) bool {
+    var reg = reg_in;
+    if (reg.start == reg.end) return true;
+    if (reg.end > hw.PADDR_TOP and reg.start >= hw.PADDR_TOP) {
+        // Memory outside the kernel window is left to be device memory.
+        return true;
+    }
+    if (boot_state.mem_p_regs.count == MAX_NUM_FREEMEM_REG) {
+        io.printf("Dropping memory region 0x{x}-0x{x}, try increasing MAX_NUM_FREEMEM_REG\n", .{ reg.start, reg.end });
+        return false;
+    }
+    if (reg.end > hw.PADDR_TOP) {
+        std.debug.assert(reg.start < hw.PADDR_TOP);
+        reg.end = hw.PADDR_TOP;
+    }
+    io.printf("Adding physical memory region 0x{x}-0x{x}\n", .{ reg.start, reg.end });
+    boot_state.mem_p_regs.list[boot_state.mem_p_regs.count] = reg;
+    boot_state.mem_p_regs.count += 1;
+    return true;
+}
+
+fn parse_mem_map(mmap_length: u32, mmap_addr: u32) bool {
+    io.printf("Parsing GRUB physical memory map\n", .{});
+    var mmap: t.word_t = mmap_addr;
+    const end: t.word_t = @as(t.word_t, mmap_addr) + mmap_length;
+    while (mmap < end) : (mmap += MMAP_ENTRY_SIZE) {
+        const mem_start = @as(*align(1) const u64, @ptrFromInt(mmap + 4)).*;
+        const mem_length = @as(*align(1) const u64, @ptrFromInt(mmap + 12)).*;
+        const mtype = @as(*align(1) const u32, @ptrFromInt(mmap + 20)).*;
+        io.printf("\tPhysical Memory Region from {x} size {x} type {d}\n", .{ mem_start, mem_length, mtype });
+        if (mtype == MULTIBOOT_MMAP_USEABLE_TYPE and mem_start >= HIGHMEM_PADDR and mem_length >= t.BIT(t.PAGE_BITS)) {
+            if (!add_mem_p_regs(.{
+                .start = t.ROUND_UP(mem_start, t.PAGE_BITS),
+                .end = t.ROUND_DOWN(mem_start + mem_length, t.PAGE_BITS),
+            })) return false;
+        }
+    }
+    return true;
+}
+
+fn get_p_reg_kernel_img() t.p_region_t {
+    return .{ .start = hw.KERNEL_ELF_PADDR_BASE, .end = hw.kpptr_to_paddr(&ki_end) };
+}
+
+// ---- the boot sequence ----
+
+fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
+    _ = cpu_id;
+    if (!vspace.map_kernel_window(boot_state.num_ioapic, boot_state.ioapic_paddr[0..boot_state.num_ioapic])) return false;
+    vspace.setCurrentVSpaceRoot(hw.kpptr_to_paddr(&statedata.x64KSKernelPML4), 0);
+    // Make the compiler finish all stores before continuing on the new tables.
+    asm volatile ("" ::: .{ .memory = true });
+    if (!boot.init_cpu(config.irq_ioapic)) return false;
+    // init_sys_state (root task, bootinfo, untypeds) is M3.
+    return true;
+}
+
+fn try_boot_sys() bool {
+    boot_state.ki_p_reg = get_p_reg_kernel_img();
+
+    if (!cpuid.x86_cpuid_initialize()) {
+        io.printf("Warning: Your x86 CPU has an unsupported vendor, '{s}'.\n" ++
+            "\tYour setup may not be able to competently run seL4 as intended.\n" ++
+            "\tCurrently supported x86 vendors are AMD and Intel.\n", .{&cpuid.x86_cpuid_get_identity().vendor_string});
+    }
+    // Upstream warns here when the kernel was built for a newer Intel
+    // microarchitecture than the CPU's. zeL4 targets x86-64-v3, so the check
+    // (which only knows Intel model numbers) does not apply.
+
+    const edx: s.cpuid_007h_edx_t = .{ .words = .{m.x86_cpuid_edx(0x7, 0)} };
+    if (edx.get_ia32_arch_cap_msr() != 0) {
+        const cap_msr: s.ia32_arch_capabilities_msr_t = .{ .words = .{@truncate(m.x86_rdmsr(m.IA32_ARCH_CAPABILITIES_MSR))} };
+        if (cap_msr.get_rdcl_no() == 0 and !config.kernel_skim_window) {
+            io.printf("CPU reports vulnerable to Rogue Data Cache Load (aka Meltdown https://meltdownattack.com) " ++
+                "yet SKIM window is *not* enabled. Please re-build with SKIM window enabled.", .{});
+            return false;
+        }
+    } else if (!config.kernel_skim_window and cpuid.x86_cpuid_get_identity().vendor == .intel) {
+        io.printf("***WARNING*** SKIM window not enabled, this machine is probably vulnerable " ++
+            "to Meltdown (https://www.meltdownattack.com), consider enabling\n", .{});
+    }
+
+    io.printf("Kernel loaded to: start=0x{x} end=0x{x} size=0x{x} entry=0x{x}\n", .{
+        boot_state.ki_p_reg.start,                           boot_state.ki_p_reg.end,
+        boot_state.ki_p_reg.end - boot_state.ki_p_reg.start, @intFromPtr(&_start),
+    });
+
+    // Remap legacy IRQs to their vectors, then disable the PIC before the APIC is set up.
+    pic.pic_remap_irqs(hw.IRQ_INT_OFFSET);
+    if (config.irq_ioapic) pic.pic_disable();
+
+    if (!acpi.acpi_validate_rsdp(&boot_state.acpi_rsdp)) return false;
+    if (!acpi.acpi_fadt_scan(&boot_state.acpi_rsdp)) return false;
+    boot_state.num_drhu = 0; // CONFIG_IOMMU is not supported yet
+
+    boot_state.num_cpus = acpi.acpi_madt_scan(&boot_state.acpi_rsdp, &boot_state.cpus, &boot_state.num_ioapic, &boot_state.ioapic_paddr);
+    if (boot_state.num_cpus == 0) {
+        io.printf("No CPUs detected\n", .{});
+        return false;
+    }
+    if (config.irq_ioapic and boot_state.num_ioapic == 0) {
+        io.printf("No IOAPICs detected\n", .{});
+        return false;
+    }
+
+    const mods_end_paddr = t.ROUND_UP(boot_state.mods_end_paddr, t.PAGE_BITS);
+    std.debug.assert(mods_end_paddr > boot_state.ki_p_reg.end);
+    io.printf("ELF-loading userland images from boot modules:\n", .{});
+    const load_paddr = load_boot_module(boot_state.boot_module_start, boot_state.boot_module_end, mods_end_paddr);
+    if (load_paddr == 0) return false;
+
+    // Move the loaded images down to directly after the kernel image.
+    const ui_start = boot_state.ki_p_reg.end;
+    const ui_size = load_paddr - mods_end_paddr;
+    io.printf("Moving loaded userland images to final location: from=0x{x} to=0x{x} size=0x{x}\n", .{ mods_end_paddr, ui_start, ui_size });
+    const dst: [*]u8 = @ptrFromInt(ui_start);
+    const src: [*]const u8 = @ptrFromInt(mods_end_paddr);
+    @memcpy(dst[0..ui_size], src[0..ui_size]);
+    boot_state.ui_info.p_reg.start -= mods_end_paddr - ui_start;
+    boot_state.ui_info.p_reg.end -= mods_end_paddr - ui_start;
+    boot_state.ui_info.pv_offset -= @intCast(mods_end_paddr - ui_start);
+
+    if (!plat.platAddDevices()) return false;
+
+    io.printf("Starting node #0 with APIC ID {d}\n", .{boot_state.cpus[0]});
+    if (!try_boot_sys_node(boot_state.cpus[0])) return false;
+
+    if (config.irq_ioapic) ioapic.ioapic_init(1, &boot_state.cpus, boot_state.num_ioapic);
+    return true;
+}
+
+fn try_boot_sys_mbi1(mbi: MultibootInfo) bool {
+    const modules: [*]align(1) const multiboot_module_t = @ptrFromInt(mbi.mod_list());
+    cmdline.cmdline_parse(@ptrFromInt(mbi.cmdline_addr()), &cmdline_opt);
+
+    if (mbi.flags() & MULTIBOOT_INFO_MEM_FLAG == 0) {
+        io.printf("Boot loader did not provide information about physical memory size\n", .{});
+        return false;
+    }
+    if (mbi.flags() & MULTIBOOT_INFO_MODS_FLAG == 0) {
+        io.printf("Boot loader did not provide information about boot modules\n", .{});
+        return false;
+    }
+    io.printf("Detected {d} boot module(s):\n", .{mbi.mod_count()});
+    if (mbi.mod_count() < 1) {
+        io.printf("Expect at least one boot module (containing a userland image)\n", .{});
+        return false;
+    }
+    for (0..mbi.mod_count()) |i| {
+        const mod = modules[i];
+        const name: [*:0]const u8 = @ptrFromInt(mod.name);
+        io.printf("  module #{d}: start=0x{x} end=0x{x} size=0x{x} name='{s}'\n", .{ i, mod.start, mod.end, mod.end -% mod.start, std.mem.span(name) });
+        if (@as(i32, @bitCast(mod.end -% mod.start)) <= 0) {
+            io.printf("Invalid boot module size! Possible cause: boot module file not found by QEMU\n", .{});
+            return false;
+        }
+        if (boot_state.mods_end_paddr < mod.end) boot_state.mods_end_paddr = mod.end;
+    }
+
+    boot_state.mem_p_regs.count = 0;
+    if (mbi.flags() & MULTIBOOT_INFO_MMAP_FLAG != 0) {
+        if (!parse_mem_map(mbi.mmap_length(), mbi.mmap_addr())) return false;
+        // Copying the map into the bootinfo (mb_mmap_info) comes with M3.
+    } else {
+        // Calculate memory the old way.
+        const start: t.paddr_t = HIGHMEM_PADDR;
+        if (!add_mem_p_regs(.{ .start = start, .end = t.ROUND_DOWN(start + (@as(u64, mbi.mem_upper()) << 10), t.PAGE_BITS) })) return false;
+    }
+
+    if (mbi.flags() & MULTIBOOT_INFO_GRAPHICS_FLAG == 0) {
+        io.printf("Multiboot gave us no video information\n", .{});
+    } else {
+        // Copying VBE information into the bootinfo comes with M3.
+        @panic("Multiboot VBE information is not supported yet");
+    }
+
+    boot_state.mem_lower = mbi.mem_lower();
+    boot_state.boot_module_start = modules[0].start;
+    boot_state.boot_module_end = modules[0].end;
+
+    return acpi.acpi_init(&boot_state.acpi_rsdp);
+}
+
+export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
+    stack.paint();
+    var result = false;
+    if (multiboot_magic == MULTIBOOT_MAGIC) {
+        result = try_boot_sys_mbi1(.{ .addr = mbi });
+    } else if (multiboot_magic == MULTIBOOT2_MAGIC) {
+        @panic("Multiboot 2 is not supported yet");
+    } else {
+        io.printf("Boot loader is not multiboot 1 or 2 compliant {x}\n", .{multiboot_magic});
+    }
+    if (result) result = try_boot_sys();
+    if (!result) @panic("boot_sys failed for some reason :(\n");
+
+    statedata.x86KScurInterrupt = hw.int_invalid;
+    statedata.x86KSPendingInterrupt = hw.int_invalid;
+
+    // schedule() and activateThread() come with M3. M2 runs the idle thread.
+    statedata.idleStart();
+}

@@ -5,12 +5,15 @@
 // Steps:
 //   zig build                 build user images, host tools, and generated code (zig-out/gen)
 //   zig build ref             build the upstream C seL4 kernel (test reference)
+//   zig build qemu            boot zeL4 with the stub root task (interactive)
+//   zig build test-kernel     boot zeL4 headless on each baseline CPU model
 //   zig build qemu-ref        boot the reference kernel with the stub root task
 //   zig build test-ref        boot it headless and check for the stub's marker
 //   zig build test            host-side unit tests, and compile all generated code
 //   zig build test-bfgen      bfgen against upstream bitfield_gen.py (needs ref)
 //   zig build test-idlgen     idlgen against upstream's syscall/invocation headers (needs ref)
 //   zig build test-config     zeL4 config against the reference build's (needs ref)
+//   zig build test-bootlog    zeL4's boot log against the reference kernel's (needs ref)
 //   zig build test-gen        all three of the above
 
 const std = @import("std");
@@ -77,6 +80,15 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(idlgen);
 
+    const bootlog_diff = b.addExecutable(.{
+        .name = "bootlog-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bootlog-diff/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+        }),
+    });
+
     const config_check = b.addExecutable(.{
         .name = "config-check",
         .root_module = b.createModule(.{
@@ -104,6 +116,53 @@ pub fn build(b: *std.Build) void {
     const api_zig = idl_run.addPrefixedOutputFileArg("-o", "api.zig");
     const api_module = b.createModule(.{ .root_source_file = api_zig });
     b.getInstallStep().dependOn(&b.addInstallFile(api_zig, "gen/api.zig").step);
+
+    // ---- kernel -----------------------------------------------------------
+    // x86-64-v3 baseline without any SIMD state: kernel code must not touch
+    // FPU/SSE/AVX registers, which belong to user threads (upstream builds
+    // with -mno-mmx -mno-sse -mno-sse2).
+    const x86 = std.Target.x86;
+    const kernel_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+        .cpu_model = .{ .explicit = &x86.cpu.x86_64_v3 },
+        .cpu_features_sub = x86.featureSet(&.{
+            .mmx, .sse,  .sse2,   .sse3, .ssse3,   .sse4_1, .sse4_2,
+            .avx, .avx2, .fma,    .f16c, .avx512f, .vaes,   .vpclmulqdq,
+            .sha, .aes,  .pclmul,
+        }),
+        .cpu_features_add = x86.featureSet(&.{.soft_float}),
+    });
+    const kernel_options = b.addOptions();
+    kconfig.addOptions(kernel_options);
+    const kernel_module = b.createModule(.{
+        .root_source_file = b.path("kernel/kernel.zig"),
+        .target = kernel_target,
+        .optimize = optimize,
+        .code_model = .kernel,
+        .red_zone = false,
+        .pic = false,
+        .imports = &.{
+            .{ .name = "config", .module = kernel_options.createModule() },
+            .{ .name = "api", .module = api_module },
+        },
+    });
+    for (zconfig.bitfields, 0..) |bf, i| kernel_module.addImport(bf.name, bitfield_modules[i]);
+    const kernel = b.addExecutable(.{
+        .name = "zel4-kernel",
+        .root_module = kernel_module,
+        .use_llvm = true,
+    });
+    kernel.entry = .{ .symbol_name = "_start" };
+    kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
+    b.installArtifact(kernel);
+
+    // Multiboot 1 loaders take an ELF32 image.
+    const k32 = b.addRunArtifact(elf32);
+    k32.addArtifactArg(kernel);
+    const kernel32 = k32.addOutputFileArg("zel4-kernel32.elf");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(kernel32, "zel4-kernel32.elf").step);
 
     // ---- stub root task ---------------------------------------------------
     const stub = b.addExecutable(.{
@@ -145,14 +204,30 @@ pub fn build(b: *std.Build) void {
     qemu_ref.stdio = .inherit;
     b.step("qemu-ref", "Boot the reference kernel with the stub root task in QEMU").dependOn(&qemu_ref.step);
 
+    const qemu_kernel = b.addSystemCommand(&.{"qemu-system-x86_64"});
+    qemu_kernel.addArgs(&qemuArgs(qemu_cpu, kvm));
+    qemu_kernel.addArg("-kernel");
+    qemu_kernel.addFileArg(kernel32);
+    qemu_kernel.addArg("-initrd");
+    qemu_kernel.addArtifactArg(stub);
+    qemu_kernel.stdio = .inherit;
+    b.step("qemu", "Boot zeL4 with the stub root task in QEMU").dependOn(&qemu_kernel.step);
+
+    // What a zeL4 boot must print to pass, for the current milestone.
+    const kernel_marker = "ZEL4-M2-IDLE-OK";
+    const test_kernel = b.step("test-kernel", "Boot zeL4 headless on each baseline CPU model");
+    for ([_][]const u8{ "EPYC", "EPYC-Rome", "Skylake-Client,+pdpe1gb", "Skylake-Server" }) |cpu| {
+        test_kernel.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel32, stub, kernel_marker));
+    }
+
     const test_ref = b.step("test-ref", "Boot the reference kernel headless and check the stub root task runs");
-    test_ref.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, ref_kernel32, stub));
+    test_ref.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, ref_kernel32, stub, "ZEL4-STUB-OK"));
 
     // One model per vendor and generation at or above the baseline. QEMU's
     // Skylake-Client model omits 1 GiB pages, which real Skylake parts have.
     const test_ref_cpus = b.step("test-ref-cpus", "Boot the reference kernel on each baseline CPU model");
     for ([_][]const u8{ "EPYC", "EPYC-Rome", "Skylake-Client,+pdpe1gb", "Skylake-Server" }) |cpu| {
-        test_ref_cpus.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_kernel32, stub));
+        test_ref_cpus.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_kernel32, stub, "ZEL4-STUB-OK"));
     }
 
     // ---- reference comparisons (need `zig build ref`, run as a dependency) ---
@@ -228,6 +303,33 @@ pub fn build(b: *std.Build) void {
     cc.addArgs(kconfig.checkPairs(b.allocator) catch @panic("OOM"));
     test_config.dependOn(&cc.step);
 
+    // Boot both kernels with the same QEMU command and compare their logs up
+    // to the end of the boot steps zeL4 has ported.
+    const test_bootlog = b.step("test-bootlog", "Compare zeL4's boot log with the reference kernel's");
+    {
+        const end_marker = "Mapping kernel window is done";
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("boot log {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.addArgs(&.{ "--expect", end_marker, "--timeout", "30" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", "boot.log");
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArg("-initrd");
+            run.addArtifactArg(stub);
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_bootlog.dependOn(&diff.step);
+    }
+
     const test_gen = b.step("test-gen", "Check all generators and the config against the reference build");
     test_gen.dependOn(test_bfgen);
     test_gen.dependOn(test_idlgen);
@@ -241,6 +343,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bfgen_tests).step);
     const idlgen_tests = b.addTest(.{ .root_module = idlgen.root_module });
     test_step.dependOn(&b.addRunArtifact(idlgen_tests).step);
+    const bootlog_tests = b.addTest(.{ .root_module = bootlog_diff.root_module });
+    test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
 
     // Generated code is only analysed when referenced, so reference all of it.
     var check_src: std.ArrayList(u8) = .empty;
@@ -305,10 +409,11 @@ fn qemuCheck(
     kvm: bool,
     kernel: std.Build.LazyPath,
     roottask: *std.Build.Step.Compile,
+    marker: []const u8,
 ) *std.Build.Step {
     const run = b.addRunArtifact(qemu_check);
     run.setName(b.fmt("qemu-check {s}{s}", .{ cpu, if (kvm) " (kvm)" else "" }));
-    run.addArgs(&.{ "--expect", "ZEL4-STUB-OK", "--timeout", "30", "--", "qemu-system-x86_64" });
+    run.addArgs(&.{ "--expect", marker, "--timeout", "30", "--", "qemu-system-x86_64" });
     run.addArgs(&qemuArgs(cpu, kvm));
     run.addArg("-kernel");
     run.addFileArg(kernel);

@@ -28,6 +28,7 @@ pub const Config = struct {
     max_num_nodes: u32 = 1,
     debug_build: bool = true,
     printing: bool = true,
+    irq_reporting: bool = true,
     hardware_debug_api: bool = false,
     set_tls_base_self: bool = false,
     dangerous_code_injection: bool = false,
@@ -41,6 +42,45 @@ pub const Config = struct {
     kernel_x86_dangerous_msr: bool = false,
     huge_page: bool = true,
     fsgsbase_inst: bool = true,
+    syscall: bool = true,
+    irq_ioapic: bool = true,
+    xapic: bool = true,
+    use_logical_ids: bool = false,
+    max_num_ioapic: u32 = 1,
+    cache_ln_sz: u32 = 64,
+    xsave: bool = true,
+    xsave_xsaveopt: bool = true,
+    xsave_feature_set: u32 = 7,
+    xsave_size: u32 = 832,
+    kernel_skim_window: bool = false,
+    kernel_x86_ibrs_none: bool = true,
+    support_pcid: bool = false,
+    paddr_user_device_top: u64 = 1 << 47,
+    multiboot1_header: bool = true,
+    multiboot2_header: bool = true,
+
+    // Kernel parameters.
+    /// zeL4 differs from upstream (12): Zig's formatted printing and Debug
+    /// frames need more than 4 KiB. Not compared with the reference.
+    kernel_stack_bits: u32 = 14,
+    timer_tick_ms: u32 = 2,
+    time_slice: u32 = 5,
+    num_priorities: u32 = 256,
+    num_domains: u32 = 16,
+    root_cnode_size_bits: u32 = 19,
+    max_num_bootinfo_untyped_caps: u32 = 230,
+    retype_fan_out_limit: u32 = 256,
+    reset_chunk_bits: u32 = 8,
+    max_num_work_units_per_preemption: u32 = 100,
+
+    /// Options whose zeL4 value deliberately differs from upstream's; they
+    /// are not passed to the generators or compared with the reference.
+    pub const zel4_only = [_][]const u8{"kernel_stack_bits"};
+
+    fn isZel4Only(comptime name: []const u8) bool {
+        for (zel4_only) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
+    }
 
     pub fn enableSmpSupport(c: Config) bool {
         return c.max_num_nodes > 1;
@@ -52,11 +92,12 @@ pub const Config = struct {
     pub fn defines(c: Config, arena: std.mem.Allocator) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         inline for (comptime std.meta.fieldNames(Config)) |fname| {
+            if (comptime isZel4Only(fname)) continue;
             const key = comptime upper(fname);
             const v = @field(c, fname);
             switch (@TypeOf(v)) {
                 bool => if (v) try out.append(arena, "CONFIG_" ++ key ++ "=1"),
-                u32 => try out.append(arena, try std.fmt.allocPrint(arena, "CONFIG_" ++ key ++ "={d}", .{v})),
+                u32, u64 => try out.append(arena, try std.fmt.allocPrint(arena, "CONFIG_" ++ key ++ "={d}", .{v})),
                 else => @compileError("unsupported config field type"),
             }
         }
@@ -68,11 +109,20 @@ pub const Config = struct {
         return out.items;
     }
 
+    /// Expose every option to kernel code as the `config` module.
+    pub fn addOptions(c: Config, opts: *std.Build.Step.Options) void {
+        inline for (comptime std.meta.fieldNames(Config)) |fname| {
+            opts.addOption(@TypeOf(@field(c, fname)), fname, @field(c, fname));
+        }
+        opts.addOption(bool, "enable_smp_support", c.enableSmpSupport());
+    }
+
     /// `KEY=VALUE` pairs, keyed by seL4 option name without the CONFIG_ prefix,
     /// for checking against the reference build's gen_config.json.
     pub fn checkPairs(c: Config, arena: std.mem.Allocator) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         inline for (comptime std.meta.fieldNames(Config)) |fname| {
+            if (comptime isZel4Only(fname)) continue;
             const v = @field(c, fname);
             try out.append(arena, try std.fmt.allocPrint(arena, "{s}={any}", .{ comptime upper(fname), v }));
         }
@@ -83,6 +133,7 @@ pub const Config = struct {
 
 fn upper(comptime s: []const u8) []const u8 {
     comptime {
+        @setEvalBranchQuota(10000);
         var buf: [s.len]u8 = undefined;
         for (s, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
         const final = buf;

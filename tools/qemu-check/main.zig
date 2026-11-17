@@ -4,7 +4,9 @@
 // before a timeout. The guest never exits on its own (the kernel halts), so the
 // process is killed as soon as the marker appears or time runs out.
 //
-// Usage: qemu-check --expect <marker> [--timeout <seconds>] -- <command...>
+// Usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] -- <command...>
+//
+// --save writes the command's output (as seen up to the marker) to a file.
 
 const std = @import("std");
 const Io = std.Io;
@@ -16,6 +18,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var expect: ?[]const u8 = null;
     var timeout_s: i64 = 30;
+    var save: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -25,6 +28,11 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, a, "--timeout")) {
             i += 1;
             timeout_s = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--save")) {
+            i += 1;
+            save = args[i];
+        } else if (std.mem.startsWith(u8, a, "--save=")) {
+            save = a["--save=".len..];
         } else if (std.mem.eql(u8, a, "--")) {
             i += 1;
             break;
@@ -71,6 +79,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     child.kill(io);
 
+    if (save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.buffered() });
+
     var stderr_buf: [4096]u8 = undefined;
     var w = Io.File.stderr().writer(io, &stderr_buf);
     const e = &w.interface;
@@ -90,6 +100,6 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] -- <command...>\n", .{});
     return 2;
 }

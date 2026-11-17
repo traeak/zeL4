@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 and M1 done (see Milestones).
+Status: M0, M1 and M2 done (see Milestones).
 
 ## What this is and is not
 
@@ -84,13 +84,15 @@ Userspace is built for the `x86_64_v3` level, never a vendor model such as
 and Zig's std uses SHA automatically when the target has it.
 
 How the kernel treats each optional feature, compared with upstream seL4,
-which fixes all of these at build time:
+which fixes most of these at build time. Until conformance (M6) zeL4 makes
+the same build-time choices as the reference configuration, so the two can
+be compared; the boot-time selection in the right-hand column comes after.
 
 | Feature | seL4 option | zeL4 |
 |---|---|---|
 | Syscall entry | `KernelSyscall` | `syscall` |
 | FS/GS base | `KernelFSGSBase` | `fsgsbase` instructions |
-| SMEP/SMAP | none, upstream never enables them | enabled at boot (new code) |
+| SMEP/SMAP | none; enabled at boot when CPUID reports them, SMAP not in printing or code-injection builds | same as upstream |
 | FPU state | `KernelFPU`, `KernelXSave` | XSAVE area with x87+SSE+AVX state; XSAVEC, falling back to XSAVEOPT when absent (QEMU's emulator lacks XSAVEC) |
 | PCID | `KernelSupportPCID` | detected at boot: Intel Skylake+ and AMD Zen 3+ have it, Zen 1/2 do not |
 | x2APIC | `KernelLAPICMode` | xAPIC first, x2APIC detected later (firmware on many-core machines may already enable it) |
@@ -128,6 +130,7 @@ tools/            host-side tools, written in Zig
   idlgen/         syscall.xml + object-api*.xml -> syscall and label enums (stubs in M5)
   elf32/          kernel ELF64 -> ELF32 for Multiboot loaders
   qemu-check/     headless QEMU run that passes on a marker string
+  bootlog-diff/   zeL4 boot log vs the reference kernel's
   config-check/   zeL4 config vs the reference build's
   ref/            builds the upstream C kernel and generator oracles into .ref/
 spec/             .bf and .xml inputs, copied unchanged from seL4
@@ -255,12 +258,51 @@ Limits:
 
 **M2. Kernel boots to idle.** Multiboot header, 32-bit entry, switch to long
 mode, kernel page tables, GDT/IDT/TSS, serial console, ACPI table parsing
-(MADT), LAPIC and IOAPIC, timer. Also SMEP/SMAP
-and the boot-time feature selection. *Check: prints a banner and takes timer
+(MADT), LAPIC and IOAPIC, timer. *Check: prints a banner and takes timer
 interrupts on every model in `test-ref-cpus`, under KVM and the emulator.*
 Under KVM the guest runs on the Zen 3 host's silicon: CPU models only change
 what CPUID reports. That tests feature detection, not vendor behaviour, so
 Intel-specific paths (Meltdown mitigation) also run under the emulator.
+
+*Status: done.* The Zig kernel (`kernel/`) boots from QEMU's Multiboot 1
+loader, parses the memory map, command line and ACPI tables, loads the root
+task image, builds the kernel window, installs GDT/IDT/TSS, enables the FPU
+(XSAVE), PAT, SMEP and the LAPIC timer, masks the IOAPIC, and enters the idle
+thread through upstream's exit path (`restore_user_context`, iretq). Timer
+interrupts come in through upstream's entry stubs and saved-register layout.
+Checks:
+- `zig build test-kernel` (no reference needed): 100 timer ticks in the idle
+  thread on `EPYC`, `EPYC-Rome`, `Skylake-Client` and `Skylake-Server`, under
+  KVM and the emulator, in Debug and ReleaseSafe.
+- `zig build test-bootlog`: the boot log matches the reference kernel's line
+  for line up to the kernel window (43 lines), except addresses that follow
+  from the image size.
+- Struct layouts (`user_context_t`, `tss_io_t`, the per-CPU GDT/IDT/TSS
+  block) are asserted against sizes and offsets from the reference kernel's
+  debug info.
+- By hand, through the QEMU monitor: CR0, CR4, EFER, GDT and IDT limits, the
+  TSS descriptor and all LAPIC settings equal the reference kernel's. Not
+  automated yet.
+
+Findings and differences from upstream:
+- Kernel stack: 16 KiB, not 4 KiB. Release builds use 656 bytes, but Debug
+  builds use about 4.4 KiB (Zig's formatted printing and unoptimised frames)
+  and overflowed into the kernel's top-level page table, which lies directly
+  below the stack. A canary at the bottom of the stack is checked on every
+  kernel exit and panics on overflow.
+- Upstream's printf writes to I/O port 0 while no debug port is set (the
+  first two "Boot config" lines); zeL4 drops those characters instead.
+- Upstream's "not compiled for the current microarchitecture" warning is not
+  ported: it only knows Intel model numbers, and zeL4 targets x86-64-v3.
+- Not ported, failing loudly where reachable: Multiboot 2 (needed with GRUB,
+  M7), VBE and memory-map copies for the bootinfo (M3), the sysret exit path,
+  syscalls and user faults (M4), SMP (M8), IOMMU (M9). The nested-interrupt
+  path is ported but has not been exercised.
+- Toolchain notes: LLD places sections at explicitly given addresses even if
+  misaligned (GNU ld's behaviour differs here), and drops the unreferenced
+  Multiboot header in release builds unless it is marked `KEEP`; Zig's `"m"`
+  asm operand passed the address of a pointer rather than the value
+  (`ldmxcsr` faulted), so memory operands go through a register.
 
 **M3. Object model and boot.** CNodes, CDT, untyped retype, TCBs, endpoints,
 notifications, the scheduler, and the boot code that creates the root CNode,
@@ -360,8 +402,8 @@ by it.
 - **No proofs.** Mitigation is differential testing and sel4test.
 - **GPU scope.** A native driver for a modern GPU is a multi-year effort for a
   team on Linux. The staged path keeps the rest of the system useful without it.
-- **New code without a reference:** AMD-Vi, SMEP/SMAP, and boot-time feature
-  selection have no C kernel behaviour to compare against.
+- **New code without a reference:** AMD-Vi and boot-time feature selection
+  have no C kernel behaviour to compare against.
 - **Intel coverage is emulated** until an Intel machine is available.
 - **Upstream drift.** Pinning to `c98d70adf` and keeping the tree shape close
   makes rebasing possible; it will still be manual.

@@ -5,8 +5,12 @@
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// M2 scope: the boot-time parts (kernel window, kernel devices, GDT, IDT,
-// TSS, PAT, syscall MSRs). User address spaces come with M3 and M4.
+// Boot-time parts (kernel window, kernel devices, GDT, IDT, TSS, PAT,
+// syscall MSRs, the initial thread's address space), user address spaces
+// (lookups, mapping invocations, ASIDs, VM faults) and, as with setCurrentCR3,
+// the TLB inlines of include/arch/x86/arch/64/mode/machine.h and the
+// non-SMP tlb.h headers. Also include/arch/x86/arch/kernel/vspace.h and
+// include/arch/x86/arch/64/mode/kernel/vspace.h. No PCID, no SKIM window.
 
 const std = @import("std");
 const config = @import("config");
@@ -23,6 +27,8 @@ const traps = @import("../64/traps.zig");
 comptime {
     if (!config.huge_page) @compileError("only the 1 GiB kernel window (CONFIG_HUGE_PAGE) is ported");
     if (config.kernel_skim_window) @compileError("the SKIM window is not ported");
+    if (config.support_pcid) @compileError("PCID is not ported");
+    if (config.enable_smp_support) @compileError("SMP TLB shootdown is not ported");
 }
 
 /// Kernel mappings are global unless the SKIM window hides them.
@@ -645,5 +651,1451 @@ pub fn setVMRoot(tcb: *st.tcb_t) void {
     const cr3 = makeCR3(hw.pptr_to_paddr(@intFromPtr(pml4)), asid);
     if (getCurrentUserCR3().words[0] != cr3.words[0]) {
         setCurrentUserCR3(cr3);
+    }
+}
+
+// ---- user address spaces (M4) ----
+//
+// Ported from seL4 src/arch/x86/kernel/vspace.c and
+// src/arch/x86/64/kernel/vspace.c, with the inlines of
+// include/arch/x86/arch/kernel/vspace.h, include/arch/x86/arch/64/mode/
+// kernel/vspace.h, include/arch/x86/arch/kernel/tlb.h,
+// include/arch/x86/arch/64/mode/kernel/tlb.h and the TLB parts of
+// include/arch/x86/arch/64/mode/machine.h.
+
+const api = @import("api");
+const shared = @import("shared_types");
+const ks = @import("../../../model/statedata.zig");
+const thread = @import("../../../kernel/thread.zig");
+const cspace = @import("../../../kernel/cspace.zig");
+const cnode = @import("../../../object/cnode.zig");
+const tcbo = @import("../../../object/tcb.zig");
+const objecttype = @import("../../../object/objecttype.zig");
+const syscall = @import("../../../api/syscall.zig");
+
+const cap_t = st.cap_t;
+const cte_t = st.cte_t;
+const tcb_t = st.tcb_t;
+const asid_t = st.asid_t;
+const vm_rights_t = st.vm_rights_t;
+const exception_t = f.exception_t;
+const invocation_label_t = api.invocation_label_t;
+
+/// The top-level paging structure (seL4 vspace_root_t, a PML4).
+pub const vspace_root_t = [512]s.pml4e_t;
+
+/// seL4 vm_fault_type_t (include/arch/x86/arch/machine/hardware.h).
+pub const vm_fault_type_t = t.word_t;
+pub const X86DataFault: vm_fault_type_t = 0; // seL4_DataFault
+pub const X86InstructionFault: vm_fault_type_t = 1; // seL4_InstructionFault
+
+/// CONFIG_USER_STACK_TRACE_LENGTH of the reference configuration.
+const USER_STACK_TRACE_LENGTH = 16;
+
+pub const isVTableRoot = st.isVTableRoot;
+
+// ---- TLB maintenance (non-PCID, single core) ----
+
+pub const INVPCID_TYPE_ADDR: t.word_t = 0;
+pub const INVPCID_TYPE_SINGLE: t.word_t = 1;
+pub const INVPCID_TYPE_ALL_GLOBAL: t.word_t = 2; // also invalidate global
+pub const INVPCID_TYPE_ALL: t.word_t = 3;
+
+pub fn getCurrentCR3() s.cr3_t {
+    return sd.x64KSCurrentCR3;
+}
+
+pub fn getCurrentUserVSpaceRoot() t.paddr_t {
+    return getCurrentUserCR3().get_pml4_base_address();
+}
+
+/// Without PCID support every type but a single address becomes a CR3
+/// reload (or, for global mappings, a CR4.PGE toggle).
+pub fn invalidateLocalPCID(type_: t.word_t, vaddr: t.word_t, asid: asid_t) void {
+    _ = asid;
+    switch (type_) {
+        INVPCID_TYPE_ADDR => asm volatile ("invlpg (%[vptr])"
+            :
+            : [vptr] "r" (vaddr),
+            : .{ .memory = true }),
+        // reload CR3 to perform a full flush
+        INVPCID_TYPE_SINGLE, INVPCID_TYPE_ALL => setCurrentCR3(getCurrentCR3(), 0),
+        // clear and reset the global bit to flush global mappings
+        INVPCID_TYPE_ALL_GLOBAL => m.invalidateLocalTranslationAll(),
+        else => {},
+    }
+}
+
+pub fn invalidateLocalTranslationSingle(vptr: t.vptr_t) void {
+    // Used for global kernel mappings, and only in boot code: flush everything.
+    _ = vptr;
+    invalidateLocalPCID(INVPCID_TYPE_ALL_GLOBAL, 0, 0);
+}
+
+pub fn invalidateLocalTranslationSingleASID(vptr: t.vptr_t, asid: asid_t) void {
+    invalidateLocalPCID(INVPCID_TYPE_ADDR, vptr, asid);
+}
+
+pub fn invalidateLocalPageStructureCacheASID(root: t.paddr_t, asid: asid_t) void {
+    _ = root;
+    _ = asid;
+    // Invalidate the page structure cache by a dummy invalidation of a TLB entry.
+    asm volatile ("invlpg (%[vptr])"
+        :
+        : [vptr] "r" (@as(t.word_t, 0)),
+        : .{ .memory = true });
+}
+
+pub fn invalidateLocalASID(vspace: *vspace_root_t, asid: asid_t) void {
+    _ = vspace;
+    invalidateLocalPCID(INVPCID_TYPE_SINGLE, 0, asid);
+}
+
+// tlb.h: `mask` selects remote cores for shootdowns, which only exist with SMP.
+
+pub fn invalidatePageStructureCacheASID(root: t.paddr_t, asid: asid_t, mask: t.word_t) void {
+    _ = mask;
+    invalidateLocalPageStructureCacheASID(root, asid);
+}
+
+pub fn invalidateTranslationSingle(vptr: t.vptr_t, mask: t.word_t) void {
+    _ = mask;
+    invalidateLocalTranslationSingle(vptr);
+}
+
+pub fn invalidateTranslationSingleASID(vptr: t.vptr_t, asid: asid_t, mask: t.word_t) void {
+    _ = mask;
+    invalidateLocalTranslationSingleASID(vptr, asid);
+}
+
+pub fn invalidateTranslationAll(mask: t.word_t) void {
+    _ = mask;
+    m.invalidateLocalTranslationAll();
+}
+
+pub fn invalidatePCID(type_: t.word_t, vaddr: t.word_t, asid: asid_t, mask: t.word_t) void {
+    _ = mask;
+    invalidateLocalPCID(type_, vaddr, asid);
+}
+
+pub fn invalidateASID(vspace: *vspace_root_t, asid: asid_t, mask: t.word_t) void {
+    _ = mask;
+    invalidateLocalASID(vspace, asid);
+}
+
+// ---- include/arch/x86/arch/kernel/vspace.h ----
+
+pub const lookupPTSlot_ret_t = struct {
+    status: exception_t,
+    ptSlot: ?*s.pte_t,
+};
+
+pub const lookupPDSlot_ret_t = struct {
+    status: exception_t,
+    pdSlot: ?*s.pde_t,
+};
+
+pub const lookupPDPTSlot_ret_t = struct {
+    status: exception_t,
+    pdptSlot: ?*s.pdpte_t,
+};
+
+pub inline fn checkVPAlignment(sz: t.word_t, w: t.word_t) bool {
+    return t.IS_ALIGNED(w, st.pageBitsForSize(sz));
+}
+
+pub fn x86_make_empty_root_mapping() s.pml4e_t {
+    return s.pml4e_t.new(0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+// ---- src/arch/x86/kernel/vspace.c ----
+
+fn performPageGetAddress(vbase_ptr: t.pptr_t, call: bool) exception_t {
+    // Get the physical address of this frame.
+    const capFBasePtr = hw.pptr_to_paddr(vbase_ptr);
+    const thr = ks.ksCurThread;
+    if (call) {
+        const ipcBuffer = lookupIPCBuffer(true, thr);
+        sd.setRegister(thr, sd.badgeRegister, 0);
+        const length: t.word_t = tcbo.setMR(thr, ipcBuffer, 0, capFBasePtr);
+        sd.setRegister(thr, sd.msgInfoRegister, shared.seL4_MessageInfo_t.new(0, 0, 0, length).words[0]);
+    }
+    thread.setThreadState(ks.ksCurThread, st.ThreadState_Running);
+    return .EXCEPTION_NONE;
+}
+
+pub fn deleteASIDPool(asid_base: asid_t, pool: *st.asid_pool_t) void {
+    // Haskell error: "ASID pool's base must be aligned"
+    std.debug.assert(t.IS_ALIGNED(asid_base, st.asidLowBits));
+
+    if (sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] == pool) {
+        var offset: t.word_t = 0;
+        while (offset < t.BIT(st.asidLowBits)) : (offset += 1) {
+            const asid_map = pool.array[offset];
+            if (asid_map.get_type() == .asid_map_vspace) {
+                const vspace: *vspace_root_t = @ptrFromInt(asid_map.asid_map_vspace_get_vspace_root());
+                hwASIDInvalidate(asid_base + offset, vspace);
+            }
+        }
+        sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] = null;
+        setVMRoot(ks.ksCurThread);
+    }
+}
+
+pub fn performASIDControlInvocation(frame: t.pptr_t, slot: *cte_t, parent: *cte_t, asid_base: asid_t) exception_t {
+    parent.cap.untyped_cap_ptr_set_capFreeIndex(st.MAX_FREE_INDEX(parent.cap.untyped_cap_get_capBlockSize()));
+
+    const p: [*]u8 = @ptrFromInt(frame);
+    @memset(p[0..t.BIT(st.pageBitsForSize(st.X86_SmallPage))], 0);
+
+    cnode.cteInsert(
+        cap_t.asid_pool_cap_new(
+            asid_base, // capASIDBase
+            frame, // capASIDPool
+        ),
+        parent,
+        slot,
+    );
+    // Haskell error: "ASID pool's base must be aligned"
+    std.debug.assert((asid_base & t.MASK(st.asidLowBits)) == 0);
+    sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] = @ptrFromInt(frame);
+
+    return .EXCEPTION_NONE;
+}
+
+pub fn deleteASID(asid: asid_t, vspace: *vspace_root_t) void {
+    const poolPtr = sd.x86KSASIDTable[st.ASID_HIGH(asid)] orelse return;
+    const asid_map = poolPtr.array[st.ASID_LOW(asid)];
+    if (asid_map.get_type() == .asid_map_vspace and
+        asid_map.asid_map_vspace_get_vspace_root() == @intFromPtr(vspace))
+    {
+        hwASIDInvalidate(asid, vspace);
+        poolPtr.array[st.ASID_LOW(asid)] = s.asid_map_t.asid_map_none_new();
+        setVMRoot(ks.ksCurThread);
+    }
+}
+
+/// The kernel address of `thread`'s IPC buffer, or null if it has no
+/// usable one (the receiver needs write access).
+pub fn lookupIPCBuffer(isReceiver: bool, thr: *tcb_t) ?[*]t.word_t {
+    const w_bufferPtr = thr.tcbIPCBuffer;
+    const bufferCap = st.TCB_PTR_CTE_PTR(thr, st.tcbBuffer).cap;
+
+    if (bufferCap.get_capType() != .frame_cap) return null;
+    if (bufferCap.frame_cap_get_capFIsDevice() != 0) return null;
+
+    const vm_rights = bufferCap.frame_cap_get_capFVMRights();
+    if (vm_rights == st.VMReadWrite or (!isReceiver and vm_rights == st.VMReadOnly)) {
+        const basePtr = bufferCap.frame_cap_get_capFBasePtr();
+        const pageBits = st.pageBitsForSize(bufferCap.frame_cap_get_capFSize());
+        return @ptrFromInt(basePtr + (w_bufferPtr & t.MASK(pageBits)));
+    } else {
+        return null;
+    }
+}
+
+pub fn isValidVTableRoot(cap: cap_t) bool {
+    return isValidNativeRoot(cap);
+}
+
+pub fn handleVMFault(thr: *tcb_t, vm_faultType: vm_fault_type_t) exception_t {
+    const addr = m.read_cr2(); // getFaultAddr
+    const fault: u32 = @truncate(sd.getRegister(thr, sd.Error));
+
+    switch (vm_faultType) {
+        X86DataFault => {
+            f.current_fault = s.seL4_Fault_t.VMFault_new(addr, fault, 0);
+            return .EXCEPTION_FAULT;
+        },
+        X86InstructionFault => {
+            f.current_fault = s.seL4_Fault_t.VMFault_new(addr, fault, 1);
+            return .EXCEPTION_FAULT;
+        },
+        else => @panic("Invalid VM fault type"),
+    }
+}
+
+pub fn WritableFromVMRights(vm_rights: vm_rights_t) u32 {
+    return switch (vm_rights) {
+        st.VMReadOnly => 0,
+        st.VMKernelOnly, st.VMReadWrite => 1,
+        else => @panic("Invalid VM rights"),
+    };
+}
+
+pub fn SuperUserFromVMRights(vm_rights: vm_rights_t) u32 {
+    return switch (vm_rights) {
+        st.VMKernelOnly => 0,
+        st.VMReadOnly, st.VMReadWrite => 1,
+        else => @panic("Invalid VM rights"),
+    };
+}
+
+pub fn lookupPTSlot(vspace: *vspace_root_t, vptr: t.vptr_t) lookupPTSlot_ret_t {
+    const pdSlot = lookupPDSlot(vspace, vptr);
+    if (pdSlot.status != .EXCEPTION_NONE) {
+        return .{ .status = pdSlot.status, .ptSlot = null };
+    }
+    const pde = pdSlot.pdSlot.?;
+    if (pde.ptr_get_page_size() != .pde_pt or pde.pde_pt_ptr_get_present() == 0) {
+        f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(t.PAGE_BITS + t.PT_INDEX_BITS);
+        return .{ .status = .EXCEPTION_LOOKUP_FAULT, .ptSlot = null };
+    } else {
+        const pt = tableAt(s.pte_t, hw.paddr_to_pptr(pde.pde_pt_ptr_get_pt_base_address()));
+        const ptIndex = (vptr >> t.PAGE_BITS) & t.MASK(t.PT_INDEX_BITS);
+        return .{ .status = .EXCEPTION_NONE, .ptSlot = &pt[ptIndex] };
+    }
+}
+
+pub fn checkValidIPCBuffer(vptr: t.vptr_t, cap: cap_t) exception_t {
+    if (cap.get_capType() != .frame_cap) {
+        io.userError(@src(), "IPC Buffer is an invalid cap.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    if (cap.frame_cap_get_capFIsDevice() != 0) {
+        io.userError(@src(), "Specifying a device frame as an IPC buffer is not permitted.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    if (!t.IS_ALIGNED(vptr, sel4.seL4_IPCBufferSizeBits)) {
+        io.userError(@src(), "IPC Buffer vaddr 0x{x} is not aligned.", .{@as(u32, @truncate(vptr))});
+        f.current_syscall_error.type = f.seL4_AlignmentError;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    return .EXCEPTION_NONE;
+}
+
+pub fn maskVMRights(vm_rights: vm_rights_t, cap_rights_mask: shared.seL4_CapRights_t) vm_rights_t {
+    if (vm_rights == st.VMReadOnly and cap_rights_mask.get_capAllowRead() != 0) {
+        return st.VMReadOnly;
+    }
+    if (vm_rights == st.VMReadWrite and cap_rights_mask.get_capAllowRead() != 0) {
+        if (cap_rights_mask.get_capAllowWrite() == 0) {
+            return st.VMReadOnly;
+        } else {
+            return st.VMReadWrite;
+        }
+    }
+    if (vm_rights == st.VMReadWrite and
+        cap_rights_mask.get_capAllowRead() == 0 and
+        cap_rights_mask.get_capAllowWrite() != 0)
+    {
+        io.userError(@src(), "Attempted to make unsupported write only mapping", .{});
+    }
+    return st.VMKernelOnly;
+}
+
+pub fn flushTable(vspace: *vspace_root_t, vptr: t.word_t, pt: *[512]s.pte_t, asid: asid_t) void {
+    std.debug.assert(t.IS_ALIGNED(vptr, t.PT_INDEX_BITS + t.PAGE_BITS));
+
+    // check if page table belongs to current address space
+    const threadRoot = st.TCB_PTR_CTE_PTR(ks.ksCurThread, st.tcbVTable).cap;
+    // find valid mappings
+    var i: t.word_t = 0;
+    while (i < t.BIT(t.PT_INDEX_BITS)) : (i += 1) {
+        if (pt[i].get_present() != 0) {
+            if (config.support_pcid or (isValidNativeRoot(threadRoot) and
+                st.pptr_of_cap(threadRoot) == @intFromPtr(vspace)))
+            {
+                invalidateTranslationSingleASID(vptr +% (i << t.PAGE_BITS), asid, 0);
+            }
+        }
+    }
+}
+
+pub fn unmapPage(page_size: t.word_t, asid: asid_t, vptr: t.vptr_t, pptr: t.pptr_t) void {
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) return;
+    const vroot = find_ret.vspace_root.?;
+
+    switch (page_size) {
+        st.X86_SmallPage => {
+            const lu_ret = lookupPTSlot(vroot, vptr);
+            if (lu_ret.status != .EXCEPTION_NONE) return;
+            const pte = lu_ret.ptSlot.?;
+            if (!(pte.ptr_get_present() != 0 and
+                pte.ptr_get_page_base_address() == hw.pptr_to_paddr(pptr))) return;
+            pte.* = makeUserPTEInvalid();
+        },
+        st.X86_LargePage => {
+            const pd_ret = lookupPDSlot(vroot, vptr);
+            if (pd_ret.status != .EXCEPTION_NONE) return;
+            const pde = pd_ret.pdSlot.?;
+            if (!(pde.ptr_get_page_size() == .pde_large and
+                pde.pde_large_ptr_get_present() != 0 and
+                pde.pde_large_ptr_get_page_base_address() == hw.pptr_to_paddr(pptr))) return;
+            pde.* = makeUserPDEInvalid();
+        },
+        else => {
+            if (!modeUnmapPage(page_size, vroot, vptr, pptr)) return;
+        },
+    }
+
+    invalidateTranslationSingleASID(vptr, asid, 0);
+}
+
+pub fn unmapPageTable(asid: asid_t, vaddr: t.vptr_t, pt: *[512]s.pte_t) void {
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) return;
+    const vroot = find_ret.vspace_root.?;
+
+    const lu_ret = lookupPDSlot(vroot, vaddr);
+    if (lu_ret.status != .EXCEPTION_NONE) return;
+    const pdSlot = lu_ret.pdSlot.?;
+
+    // check if the PD actually refers to the PT
+    if (!(pdSlot.ptr_get_page_size() == .pde_pt and
+        pdSlot.pde_pt_ptr_get_present() != 0 and
+        pdSlot.pde_pt_ptr_get_pt_base_address() == hw.pptr_to_paddr(@intFromPtr(pt)))) return;
+
+    flushTable(vroot, vaddr, pt, asid);
+
+    pdSlot.* = makeUserPDEInvalid();
+
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, 0);
+}
+
+fn performX86PageInvocationMapPTE(cap: cap_t, ctSlot: *cte_t, ptSlot: *s.pte_t, pte: s.pte_t, vspace: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    ptSlot.* = pte;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), 0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX86PageInvocationMapPDE(cap: cap_t, ctSlot: *cte_t, pdSlot: *s.pde_t, pde: s.pde_t, vspace: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    pdSlot.* = pde;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), 0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX86PageInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
+    std.debug.assert(cap.frame_cap_get_capFMappedASID() != 0);
+    std.debug.assert(cap.frame_cap_get_capFMapType() == st.X86_MappingVSpace);
+    if (cap.frame_cap_get_capFMappedASID() != 0) {
+        unmapPage(
+            cap.frame_cap_get_capFSize(),
+            cap.frame_cap_get_capFMappedASID(),
+            cap.frame_cap_get_capFMappedAddress(),
+            cap.frame_cap_get_capFBasePtr(),
+        );
+    }
+
+    ctSlot.cap.frame_cap_ptr_set_capFMappedAddress(0);
+    ctSlot.cap.frame_cap_ptr_set_capFMappedASID(st.asidInvalid);
+    ctSlot.cap.frame_cap_ptr_set_capFMapType(st.X86_MappingNone);
+
+    return .EXCEPTION_NONE;
+}
+
+fn performX86FrameInvocationUnmap(cap: cap_t, cte: *cte_t) exception_t {
+    if (cap.frame_cap_get_capFMappedASID() != st.asidInvalid) {
+        switch (cap.frame_cap_get_capFMapType()) {
+            st.X86_MappingVSpace => return performX86PageInvocationUnmap(cap, cte),
+            // X86_MappingIOSpace needs CONFIG_IOMMU, X86_MappingEPT CONFIG_VTX.
+            st.X86_MappingNone => @panic("Mapped frame cap was not mapped"),
+            else => {},
+        }
+    }
+    return .EXCEPTION_NONE;
+}
+
+const create_mapping_pte_return_t = struct {
+    status: exception_t,
+    pte: s.pte_t = undefined,
+    ptSlot: ?*s.pte_t = null,
+};
+
+fn createSafeMappingEntries_PTE(base: t.paddr_t, vaddr: t.word_t, vmRights: vm_rights_t, attr: s.vm_attributes_t, vspace: *vspace_root_t) create_mapping_pte_return_t {
+    const lu_ret = lookupPTSlot(vspace, vaddr);
+    if (lu_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        // current_lookup_fault will have been set by lookupPTSlot
+        return .{ .status = .EXCEPTION_SYSCALL_ERROR };
+    }
+    return .{
+        .status = .EXCEPTION_NONE,
+        .pte = makeUserPTE(base, attr, vmRights),
+        .ptSlot = lu_ret.ptSlot,
+    };
+}
+
+const create_mapping_pde_return_t = struct {
+    status: exception_t,
+    pde: s.pde_t = undefined,
+    pdSlot: ?*s.pde_t = null,
+};
+
+fn createSafeMappingEntries_PDE(base: t.paddr_t, vaddr: t.word_t, vmRights: vm_rights_t, attr: s.vm_attributes_t, vspace: *vspace_root_t) create_mapping_pde_return_t {
+    const lu_ret = lookupPDSlot(vspace, vaddr);
+    if (lu_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        // current_lookup_fault will have been set by lookupPDSlot
+        return .{ .status = .EXCEPTION_SYSCALL_ERROR };
+    }
+    const pdSlot = lu_ret.pdSlot.?;
+
+    // check for existing page table
+    if (pdSlot.ptr_get_page_size() == .pde_pt and pdSlot.pde_pt_ptr_get_present() != 0) {
+        f.current_syscall_error.type = f.seL4_DeleteFirst;
+        return .{ .status = .EXCEPTION_SYSCALL_ERROR, .pdSlot = pdSlot };
+    }
+
+    return .{
+        .status = .EXCEPTION_NONE,
+        .pde = makeUserPDELargePage(base, attr, vmRights),
+        .pdSlot = pdSlot,
+    };
+}
+
+pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
+    var cap = cap_in;
+    const label: invocation_label_t = @enumFromInt(invLabel);
+    switch (label) {
+        .X86PageMap => { // Map
+            if (length < 3 or tcbo.current_extra_caps.excaprefs[0] == null) {
+                f.current_syscall_error.type = f.seL4_TruncatedMessage;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const frameSize = cap.frame_cap_get_capFSize();
+            const vaddr = syscall.getSyscallArg(0, buffer);
+            const w_rightsMask = syscall.getSyscallArg(1, buffer);
+            const vmAttr = st.vmAttributesFromWord(syscall.getSyscallArg(2, buffer));
+            const vspaceCap = tcbo.current_extra_caps.excaprefs[0].?.cap;
+
+            const capVMRights = cap.frame_cap_get_capFVMRights();
+
+            if (!isValidNativeRoot(vspaceCap)) {
+                io.userError(@src(), "X86FrameMap: Attempting to map frame into invalid page directory cap.", .{});
+                f.current_syscall_error.type = f.seL4_InvalidCapability;
+                f.current_syscall_error.invalidCapNumber = 1;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+            const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
+            const asid = st.cap_get_capMappedASID(vspaceCap);
+
+            if (cap.frame_cap_get_capFMappedASID() != st.asidInvalid) {
+                if (cap.frame_cap_get_capFMappedASID() != asid) {
+                    f.current_syscall_error.type = f.seL4_InvalidCapability;
+                    f.current_syscall_error.invalidCapNumber = 1;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+
+                if (cap.frame_cap_get_capFMapType() != st.X86_MappingVSpace) {
+                    io.userError(@src(), "X86Frame: Attempting to remap frame with different mapping type", .{});
+                    f.current_syscall_error.type = f.seL4_IllegalOperation;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+
+                if (cap.frame_cap_get_capFMappedAddress() != vaddr) {
+                    io.userError(@src(), "X86Frame: Attempting to map frame into multiple addresses", .{});
+                    f.current_syscall_error.type = f.seL4_InvalidArgument;
+                    f.current_syscall_error.invalidArgumentNumber = 0;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+            } else {
+                const vtop = vaddr +% t.BIT(st.pageBitsForSize(frameSize));
+
+                // check vaddr and vtop against USER_TOP to catch case where vaddr + frame_size wrapped around
+                if (vaddr > hw.USER_TOP or vtop > hw.USER_TOP) {
+                    io.userError(@src(), "X86Frame: Mapping address too high.", .{});
+                    f.current_syscall_error.type = f.seL4_InvalidArgument;
+                    f.current_syscall_error.invalidArgumentNumber = 0;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+            }
+
+            {
+                const find_ret = findVSpaceForASID(asid);
+                if (find_ret.status != .EXCEPTION_NONE) {
+                    f.current_syscall_error.type = f.seL4_FailedLookup;
+                    f.current_syscall_error.failedLookupWasSource = false;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+
+                if (find_ret.vspace_root != vspace) {
+                    f.current_syscall_error.type = f.seL4_InvalidCapability;
+                    f.current_syscall_error.invalidCapNumber = 1;
+                    return .EXCEPTION_SYSCALL_ERROR;
+                }
+            }
+
+            // rightsFromWord
+            const vmRights = maskVMRights(capVMRights, .{ .words = .{w_rightsMask} });
+
+            if (!checkVPAlignment(frameSize, vaddr)) {
+                f.current_syscall_error.type = f.seL4_AlignmentError;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const paddr = hw.pptr_to_paddr(cap.frame_cap_get_capFBasePtr());
+
+            cap = cap.frame_cap_set_capFMappedASID(asid);
+            cap = cap.frame_cap_set_capFMappedAddress(vaddr);
+            cap = cap.frame_cap_set_capFMapType(st.X86_MappingVSpace);
+
+            switch (frameSize) {
+                // PTE mappings
+                st.X86_SmallPage => {
+                    const map_ret = createSafeMappingEntries_PTE(paddr, vaddr, vmRights, vmAttr, vspace);
+                    if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
+
+                    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+                    return performX86PageInvocationMapPTE(cap, cte, map_ret.ptSlot.?, map_ret.pte, vspace);
+                },
+                // PDE mappings
+                st.X86_LargePage => {
+                    const map_ret = createSafeMappingEntries_PDE(paddr, vaddr, vmRights, vmAttr, vspace);
+                    if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
+
+                    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+                    return performX86PageInvocationMapPDE(cap, cte, map_ret.pdSlot.?, map_ret.pde, vspace);
+                },
+                else => return decodeX86ModeMapPage(invLabel, frameSize, cte, cap, vspace, vaddr, paddr, vmRights, vmAttr),
+            }
+        },
+
+        .X86PageUnmap => { // Unmap
+            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            return performX86FrameInvocationUnmap(cap, cte);
+        },
+
+        // X86PageMapIO needs CONFIG_IOMMU, X86PageMapEPT CONFIG_VTX.
+
+        .X86PageGetAddress => {
+            // Return it in the first message register.
+            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            return performPageGetAddress(cap.frame_cap_get_capFBasePtr(), call);
+        },
+
+        else => {
+            f.current_syscall_error.type = f.seL4_IllegalOperation;
+            return .EXCEPTION_SYSCALL_ERROR;
+        },
+    }
+}
+
+fn performX86PageTableInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
+    if (cap.page_table_cap_get_capPTIsMapped() != 0) {
+        const pt = tableAt(s.pte_t, cap.page_table_cap_get_capPTBasePtr());
+        unmapPageTable(
+            cap.page_table_cap_get_capPTMappedASID(),
+            cap.page_table_cap_get_capPTMappedAddress(),
+            pt,
+        );
+        kboot.clearMemory(@intFromPtr(pt), objecttype.cap_get_capSizeBits(cap));
+    }
+    ctSlot.cap.page_table_cap_ptr_set_capPTIsMapped(0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX86PageTableInvocationMap(cap: cap_t, ctSlot: *cte_t, pde: s.pde_t, pdSlot: *s.pde_t, root: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    pdSlot.* = pde;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(root)), cap.page_table_cap_get_capPTMappedASID(), 0);
+    return .EXCEPTION_NONE;
+}
+
+fn decodeX86PageTableInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
+    var cap = cap_in;
+    const label: invocation_label_t = @enumFromInt(invLabel);
+
+    if (label == .X86PageTableUnmap) {
+        if (!cnode.isFinalCapability(cte)) {
+            f.current_syscall_error.type = f.seL4_RevokeFirst;
+            io.userError(@src(), "X86PageTable: Cannot unmap if more than one cap exists.", .{});
+            return .EXCEPTION_SYSCALL_ERROR;
+        }
+        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        return performX86PageTableInvocationUnmap(cap, cte);
+    }
+
+    if (label != .X86PageTableMap) {
+        io.userError(@src(), "X86PageTable: Illegal operation.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (length < 2 or tcbo.current_extra_caps.excaprefs[0] == null) {
+        io.userError(@src(), "X86PageTable: Truncated message.", .{});
+        f.current_syscall_error.type = f.seL4_TruncatedMessage;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (cap.page_table_cap_get_capPTIsMapped() != 0) {
+        io.userError(@src(), "X86PageTable: Page table is already mapped to a page directory.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vaddr = syscall.getSyscallArg(0, buffer) & ~t.MASK(t.PT_INDEX_BITS + t.PAGE_BITS);
+    const attr = st.vmAttributesFromWord(syscall.getSyscallArg(1, buffer));
+    const vspaceCap = tcbo.current_extra_caps.excaprefs[0].?.cap;
+
+    if (!isValidNativeRoot(vspaceCap)) {
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
+    const asid = st.cap_get_capMappedASID(vspaceCap);
+
+    if (vaddr > hw.USER_TOP) {
+        io.userError(@src(), "X86PageTable: Mapping address too high.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidArgument;
+        f.current_syscall_error.invalidArgumentNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    {
+        const find_ret = findVSpaceForASID(asid);
+        if (find_ret.status != .EXCEPTION_NONE) {
+            f.current_syscall_error.type = f.seL4_FailedLookup;
+            f.current_syscall_error.failedLookupWasSource = false;
+            return .EXCEPTION_SYSCALL_ERROR;
+        }
+
+        if (find_ret.vspace_root != vspace) {
+            f.current_syscall_error.type = f.seL4_InvalidCapability;
+            f.current_syscall_error.invalidCapNumber = 1;
+            return .EXCEPTION_SYSCALL_ERROR;
+        }
+    }
+
+    const pdSlot = lookupPDSlot(vspace, vaddr);
+    if (pdSlot.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    const pde_slot = pdSlot.pdSlot.?;
+
+    if ((pde_slot.ptr_get_page_size() == .pde_pt and pde_slot.pde_pt_ptr_get_present() != 0) or
+        (pde_slot.ptr_get_page_size() == .pde_large and pde_slot.pde_large_ptr_get_present() != 0))
+    {
+        f.current_syscall_error.type = f.seL4_DeleteFirst;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const paddr = hw.pptr_to_paddr(cap.page_table_cap_get_capPTBasePtr());
+    const pde = makeUserPDEPageTable(paddr, attr);
+
+    cap = cap.page_table_cap_set_capPTIsMapped(1);
+    cap = cap.page_table_cap_set_capPTMappedASID(asid);
+    cap = cap.page_table_cap_set_capPTMappedAddress(vaddr);
+
+    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    return performX86PageTableInvocationMap(cap, cte, pde, pde_slot, vspace);
+}
+
+pub fn decodeX86MMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word_t, cte: *cte_t, cap: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
+    switch (cap.get_capType()) {
+        .frame_cap => return decodeX86FrameInvocation(invLabel, length, cte, cap, call, buffer),
+
+        .page_table_cap => return decodeX86PageTableInvocation(invLabel, length, cte, cap, buffer),
+
+        .asid_control_cap => {
+            if (@as(invocation_label_t, @enumFromInt(invLabel)) != .X86ASIDControlMakePool) {
+                f.current_syscall_error.type = f.seL4_IllegalOperation;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            if (length < 2 or tcbo.current_extra_caps.excaprefs[0] == null or
+                tcbo.current_extra_caps.excaprefs[1] == null)
+            {
+                f.current_syscall_error.type = f.seL4_TruncatedMessage;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const index = syscall.getSyscallArg(0, buffer);
+            const depth = syscall.getSyscallArg(1, buffer);
+            const parentSlot = tcbo.current_extra_caps.excaprefs[0].?;
+            const untyped = parentSlot.cap;
+            const root = tcbo.current_extra_caps.excaprefs[1].?.cap;
+
+            // Find first free pool
+            var i: t.word_t = 0;
+            while (i < st.nASIDPools and sd.x86KSASIDTable[i] != null) : (i += 1) {}
+
+            if (i == st.nASIDPools) {
+                io.userError(@src(), "ASIDControlMakePool: No unallocated pools found.", .{});
+                f.current_syscall_error.type = f.seL4_DeleteFirst;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const asid_base: asid_t = i << st.asidLowBits;
+
+            if (untyped.get_capType() != .untyped_cap or
+                untyped.untyped_cap_get_capBlockSize() != sel4.seL4_ASIDPoolBits or
+                untyped.untyped_cap_get_capIsDevice() != 0)
+            {
+                f.current_syscall_error.type = f.seL4_InvalidCapability;
+                f.current_syscall_error.invalidCapNumber = 1;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            var status = cnode.ensureNoChildren(parentSlot);
+            if (status != .EXCEPTION_NONE) return status;
+
+            const frame = untyped.untyped_cap_get_capPtr();
+
+            const lu_ret = cspace.lookupTargetSlot(root, index, depth);
+            if (lu_ret.status != .EXCEPTION_NONE) return lu_ret.status;
+            const destSlot = lu_ret.slot.?;
+
+            status = cnode.ensureEmptySlot(destSlot);
+            if (status != .EXCEPTION_NONE) return status;
+
+            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            return performASIDControlInvocation(frame, destSlot, parentSlot, asid_base);
+        },
+
+        .asid_pool_cap => {
+            if (@as(invocation_label_t, @enumFromInt(invLabel)) != .X86ASIDPoolAssign) {
+                f.current_syscall_error.type = f.seL4_IllegalOperation;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+            if (tcbo.current_extra_caps.excaprefs[0] == null) {
+                f.current_syscall_error.type = f.seL4_TruncatedMessage;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const vspaceCapSlot = tcbo.current_extra_caps.excaprefs[0].?;
+            const vspaceCap = vspaceCapSlot.cap;
+
+            // Order matters: cap_get_capMappedASID fails on non-root caps.
+            if (!isVTableRoot(vspaceCap) or st.cap_get_capMappedASID(vspaceCap) != st.asidInvalid) {
+                io.userError(@src(), "X86ASIDPool: Invalid vspace root.", .{});
+                f.current_syscall_error.type = f.seL4_InvalidCapability;
+                f.current_syscall_error.invalidCapNumber = 1;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            const pool = sd.x86KSASIDTable[st.ASID_HIGH(cap.asid_pool_cap_get_capASIDBase())] orelse {
+                f.current_syscall_error.type = f.seL4_FailedLookup;
+                f.current_syscall_error.failedLookupWasSource = false;
+                f.current_lookup_fault = s.lookup_fault_t.invalid_root_new();
+                return .EXCEPTION_SYSCALL_ERROR;
+            };
+
+            if (@intFromPtr(pool) != cap.asid_pool_cap_get_capASIDPool()) {
+                f.current_syscall_error.type = f.seL4_InvalidCapability;
+                f.current_syscall_error.invalidCapNumber = 0;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            // Find first free ASID
+            var asid: asid_t = cap.asid_pool_cap_get_capASIDBase();
+            var i: t.word_t = 0;
+            while (i < t.BIT(st.asidLowBits) and (asid + i == 0 or
+                pool.array[i].get_type() != .asid_map_none)) : (i += 1)
+            {}
+
+            if (i == t.BIT(st.asidLowBits)) {
+                f.current_syscall_error.type = f.seL4_DeleteFirst;
+                return .EXCEPTION_SYSCALL_ERROR;
+            }
+
+            asid += i;
+
+            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            return performASIDPoolInvocation(asid, pool, vspaceCapSlot);
+        },
+
+        else => return decodeX86ModeMMUInvocation(invLabel, length, cptr, cte, cap, call, buffer),
+    }
+}
+
+// ---- src/arch/x86/64/kernel/vspace.c ----
+
+pub fn performASIDPoolInvocation(asid: asid_t, poolPtr: *st.asid_pool_t, vspaceCapSlot: *cte_t) exception_t {
+    std.debug.assert(vspaceCapSlot.cap.get_capType() == .pml4_cap);
+    vspaceCapSlot.cap.pml4_cap_ptr_set_capPML4MappedASID(asid);
+    vspaceCapSlot.cap.pml4_cap_ptr_set_capPML4IsMapped(1);
+    const asid_map = s.asid_map_t.asid_map_vspace_new(vspaceCapSlot.cap.pml4_cap_get_capPML4BasePtr());
+    poolPtr.array[st.ASID_LOW(asid)] = asid_map;
+    return .EXCEPTION_NONE;
+}
+
+pub fn isValidNativeRoot(cap: cap_t) bool {
+    return isVTableRoot(cap) and cap.pml4_cap_get_capPML4IsMapped() != 0;
+}
+
+fn makeUserPML4E(paddr: t.paddr_t, vm_attr: s.vm_attributes_t) s.pml4e_t {
+    return s.pml4e_t.new(
+        0,
+        paddr,
+        0,
+        vm_attr.get_x86PCDBit(),
+        vm_attr.get_x86PWTBit(),
+        1,
+        1,
+        1,
+    );
+}
+
+fn makeUserPML4EInvalid() s.pml4e_t {
+    return s.pml4e_t.new(
+        0, // xd
+        0, // pdpt_base_addr
+        0, // accessed
+        0, // cache_disabled
+        0, // write through
+        0, // super user
+        0, // read_write
+        0, // present
+    );
+}
+
+fn makeUserPDPTEHugePage(paddr: t.paddr_t, vm_attr: s.vm_attributes_t, vm_rights: vm_rights_t) s.pdpte_t {
+    return s.pdpte_t.pdpte_1g_new(
+        0, // xd
+        paddr, // physical address
+        0, // PAT
+        0, // global
+        0, // dirty
+        0, // accessed
+        vm_attr.get_x86PCDBit(), // cache disabled
+        vm_attr.get_x86PWTBit(), // write through
+        SuperUserFromVMRights(vm_rights), // super user
+        WritableFromVMRights(vm_rights), // read write
+        1, // present
+    );
+}
+
+fn makeUserPDPTEPageDirectory(paddr: t.paddr_t, vm_attr: s.vm_attributes_t) s.pdpte_t {
+    return s.pdpte_t.pdpte_pd_new(
+        0, // xd
+        paddr, // paddr
+        0, // accessed
+        vm_attr.get_x86PCDBit(), // cache disabled
+        vm_attr.get_x86PWTBit(), // write through
+        1, // super user
+        1, // read write
+        1, // present
+    );
+}
+
+fn makeUserPDPTEInvalid() s.pdpte_t {
+    return s.pdpte_t.pdpte_pd_new(0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+pub fn makeUserPDELargePage(paddr: t.paddr_t, vm_attr: s.vm_attributes_t, vm_rights: vm_rights_t) s.pde_t {
+    return s.pde_t.pde_large_new(
+        0, // xd
+        paddr, // page_base_address
+        vm_attr.get_x86PATBit(), // pat
+        0, // global
+        0, // dirty
+        0, // accessed
+        vm_attr.get_x86PCDBit(), // cache_disabled
+        vm_attr.get_x86PWTBit(), // write_through
+        SuperUserFromVMRights(vm_rights), // super_user
+        WritableFromVMRights(vm_rights), // read_write
+        1, // present
+    );
+}
+
+pub fn makeUserPDEPageTable(paddr: t.paddr_t, vm_attr: s.vm_attributes_t) s.pde_t {
+    return s.pde_t.pde_pt_new(
+        0, // xd
+        paddr, // pt_base_address
+        0, // accessed
+        vm_attr.get_x86PCDBit(), // cache_disabled
+        vm_attr.get_x86PWTBit(), // write_through
+        1, // super_user
+        1, // read_write
+        1, // present
+    );
+}
+
+/// An invalid (not present) PDE, built as a page-table entry.
+pub fn makeUserPDEInvalid() s.pde_t {
+    return s.pde_t.pde_pt_new(0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+pub fn makeUserPTE(paddr: t.paddr_t, vm_attr: s.vm_attributes_t, vm_rights: vm_rights_t) s.pte_t {
+    return s.pte_t.new(
+        0, // xd
+        paddr, // page_base_address
+        0, // global
+        vm_attr.get_x86PATBit(), // pat
+        0, // dirty
+        0, // accessed
+        vm_attr.get_x86PCDBit(), // cache_disabled
+        vm_attr.get_x86PWTBit(), // write_through
+        SuperUserFromVMRights(vm_rights), // super_user
+        WritableFromVMRights(vm_rights), // read_write
+        1, // present
+    );
+}
+
+pub fn makeUserPTEInvalid() s.pte_t {
+    return s.pte_t.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+pub fn lookupPML4Slot(pml4: *vspace_root_t, vptr: t.vptr_t) *s.pml4e_t {
+    return &pml4[t.GET_PML4_INDEX(vptr)];
+}
+
+pub fn lookupPDPTSlot(pml4: *vspace_root_t, vptr: t.vptr_t) lookupPDPTSlot_ret_t {
+    const pml4Slot = lookupPML4Slot(pml4, vptr);
+    if (pml4Slot.ptr_get_present() == 0) {
+        f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(t.PML4_INDEX_OFFSET);
+        return .{ .status = .EXCEPTION_LOOKUP_FAULT, .pdptSlot = null };
+    } else {
+        const pdpt = tableAt(s.pdpte_t, hw.paddr_to_pptr(pml4Slot.ptr_get_pdpt_base_address()));
+        return .{ .status = .EXCEPTION_NONE, .pdptSlot = &pdpt[t.GET_PDPT_INDEX(vptr)] };
+    }
+}
+
+pub fn lookupPDSlot(pml4: *vspace_root_t, vptr: t.vptr_t) lookupPDSlot_ret_t {
+    const pdptSlot = lookupPDPTSlot(pml4, vptr);
+    if (pdptSlot.status != .EXCEPTION_NONE) {
+        return .{ .status = pdptSlot.status, .pdSlot = null };
+    }
+    const pdpte = pdptSlot.pdptSlot.?;
+    if (pdpte.ptr_get_page_size() != .pdpte_pd or pdpte.pdpte_pd_ptr_get_present() == 0) {
+        f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(t.PDPT_INDEX_OFFSET);
+        return .{ .status = .EXCEPTION_LOOKUP_FAULT, .pdSlot = null };
+    } else {
+        const pd = tableAt(s.pde_t, hw.paddr_to_pptr(pdpte.pdpte_pd_ptr_get_pd_base_address()));
+        return .{ .status = .EXCEPTION_NONE, .pdSlot = &pd[t.GET_PD_INDEX(vptr)] };
+    }
+}
+
+fn flushPD(vspace: *vspace_root_t, vptr: t.word_t, pd: *[512]s.pde_t, asid: asid_t) void {
+    _ = vptr;
+    _ = pd;
+    // Clearing the entire PCID vs flushing the virtual addresses one by one
+    // using invlpg: choose the easy way, invalidate the PCID.
+    invalidateASID(vspace, asid, 0);
+}
+
+fn flushPDPT(vspace: *vspace_root_t, vptr: t.word_t, pdpt: *[512]s.pdpte_t, asid: asid_t) void {
+    _ = vptr;
+    _ = pdpt;
+    invalidateASID(vspace, asid, 0);
+}
+
+pub fn hwASIDInvalidate(asid: asid_t, vspace: *vspace_root_t) void {
+    invalidateASID(vspace, asid, 0);
+}
+
+pub fn unmapPageDirectory(asid: asid_t, vaddr: t.vptr_t, pd: *[512]s.pde_t) void {
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) return;
+    const vroot = find_ret.vspace_root.?;
+
+    const lu_ret = lookupPDPTSlot(vroot, vaddr);
+    if (lu_ret.status != .EXCEPTION_NONE) return;
+    const pdptSlot = lu_ret.pdptSlot.?;
+
+    // check if the PDPT has the PD
+    if (!(pdptSlot.ptr_get_page_size() == .pdpte_pd and
+        pdptSlot.pdpte_pd_ptr_get_present() != 0 and
+        pdptSlot.pdpte_pd_ptr_get_pd_base_address() == hw.pptr_to_paddr(@intFromPtr(pd)))) return;
+
+    flushPD(vroot, vaddr, pd, asid);
+
+    pdptSlot.* = makeUserPDPTEInvalid();
+
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, 0);
+}
+
+fn performX64PageDirectoryInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
+    if (cap.page_directory_cap_get_capPDIsMapped() != 0) {
+        const pd = tableAt(s.pde_t, cap.page_directory_cap_get_capPDBasePtr());
+        unmapPageDirectory(
+            cap.page_directory_cap_get_capPDMappedASID(),
+            cap.page_directory_cap_get_capPDMappedAddress(),
+            pd,
+        );
+        kboot.clearMemory(@intFromPtr(pd), objecttype.cap_get_capSizeBits(cap));
+    }
+    ctSlot.cap.page_directory_cap_ptr_set_capPDIsMapped(0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX64PageDirectoryInvocationMap(cap: cap_t, ctSlot: *cte_t, pdpte: s.pdpte_t, pdptSlot: *s.pdpte_t, vspace: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    pdptSlot.* = pdpte;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.page_directory_cap_get_capPDMappedASID(), 0);
+    return .EXCEPTION_NONE;
+}
+
+fn decodeX64PageDirectoryInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
+    var cap = cap_in;
+    const label: invocation_label_t = @enumFromInt(invLabel);
+
+    if (label == .X86PageDirectoryUnmap) {
+        if (!cnode.isFinalCapability(cte)) {
+            f.current_syscall_error.type = f.seL4_RevokeFirst;
+            io.userError(@src(), "X86PageDirectory: Cannot unmap if more than one cap exist.", .{});
+            return .EXCEPTION_SYSCALL_ERROR;
+        }
+        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        return performX64PageDirectoryInvocationUnmap(cap, cte);
+    }
+
+    if (label != .X86PageDirectoryMap) {
+        io.userError(@src(), "X64Directory: Illegal operation.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (length < 2 or tcbo.current_extra_caps.excaprefs[0] == null) {
+        io.userError(@src(), "X64PageDirectory: Truncated message.", .{});
+        f.current_syscall_error.type = f.seL4_TruncatedMessage;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (cap.page_directory_cap_get_capPDIsMapped() != 0) {
+        io.userError(@src(), "X64PageDirectory: PD is already mapped to a PML4.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vaddr = syscall.getSyscallArg(0, buffer) & ~t.MASK(t.PDPT_INDEX_OFFSET);
+    const vm_attr = st.vmAttributesFromWord(syscall.getSyscallArg(1, buffer));
+    const vspaceCap = tcbo.current_extra_caps.excaprefs[0].?.cap;
+
+    if (!isValidNativeRoot(vspaceCap)) {
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
+    const asid = st.cap_get_capMappedASID(vspaceCap);
+
+    if (vaddr > hw.USER_TOP) {
+        io.userError(@src(), "X64PageDirectory: Mapping address too high.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidArgument;
+        f.current_syscall_error.invalidArgumentNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (find_ret.vspace_root != vspace) {
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const pdptSlot = lookupPDPTSlot(vspace, vaddr);
+    if (pdptSlot.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    const slot = pdptSlot.pdptSlot.?;
+
+    if ((slot.ptr_get_page_size() == .pdpte_pd and slot.pdpte_pd_ptr_get_present() != 0) or
+        (slot.ptr_get_page_size() == .pdpte_1g and slot.pdpte_1g_ptr_get_present() != 0))
+    {
+        f.current_syscall_error.type = f.seL4_DeleteFirst;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const paddr = hw.pptr_to_paddr(cap.page_directory_cap_get_capPDBasePtr());
+    const pdpte = makeUserPDPTEPageDirectory(paddr, vm_attr);
+
+    cap = cap.page_directory_cap_set_capPDIsMapped(1);
+    cap = cap.page_directory_cap_set_capPDMappedASID(asid);
+    cap = cap.page_directory_cap_set_capPDMappedAddress(vaddr);
+
+    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    return performX64PageDirectoryInvocationMap(cap, cte, pdpte, slot, vspace);
+}
+
+/// Static upstream, but Mode_finaliseCap calls it.
+pub fn unmapPDPT(asid: asid_t, vaddr: t.vptr_t, pdpt: *[512]s.pdpte_t) void {
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) return;
+    const vroot = find_ret.vspace_root.?;
+
+    const pml4Slot = lookupPML4Slot(vroot, vaddr);
+
+    // check if the PML4 has the PDPT
+    if (!(pml4Slot.ptr_get_present() != 0 and
+        pml4Slot.ptr_get_pdpt_base_address() == hw.pptr_to_paddr(@intFromPtr(pdpt)))) return;
+
+    flushPDPT(vroot, vaddr, pdpt, asid);
+
+    pml4Slot.* = makeUserPML4EInvalid();
+}
+
+fn performX64PDPTInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
+    if (cap.pdpt_cap_get_capPDPTIsMapped() != 0) {
+        const pdpt = tableAt(s.pdpte_t, cap.pdpt_cap_get_capPDPTBasePtr());
+        unmapPDPT(cap.pdpt_cap_get_capPDPTMappedASID(), cap.pdpt_cap_get_capPDPTMappedAddress(), pdpt);
+        kboot.clearMemory(@intFromPtr(pdpt), objecttype.cap_get_capSizeBits(cap));
+    }
+    ctSlot.cap.pdpt_cap_ptr_set_capPDPTIsMapped(0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX64PDPTInvocationMap(cap: cap_t, ctSlot: *cte_t, pml4e: s.pml4e_t, pml4Slot: *s.pml4e_t, vspace: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    pml4Slot.* = pml4e;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.pdpt_cap_get_capPDPTMappedASID(), 0);
+    return .EXCEPTION_NONE;
+}
+
+fn decodeX64PDPTInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
+    var cap = cap_in;
+    const label: invocation_label_t = @enumFromInt(invLabel);
+
+    if (label == .X86PDPTUnmap) {
+        if (!cnode.isFinalCapability(cte)) {
+            f.current_syscall_error.type = f.seL4_RevokeFirst;
+            io.userError(@src(), "X86PDPT: Cannot unmap if more than one cap exist.", .{});
+            return .EXCEPTION_SYSCALL_ERROR;
+        }
+        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        return performX64PDPTInvocationUnmap(cap, cte);
+    }
+
+    if (label != .X86PDPTMap) {
+        io.userError(@src(), "X86PDPT: Illegal operation.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (length < 2 or tcbo.current_extra_caps.excaprefs[0] == null) {
+        io.userError(@src(), "X64PDPT: Truncated message.", .{});
+        f.current_syscall_error.type = f.seL4_TruncatedMessage;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (cap.pdpt_cap_get_capPDPTIsMapped() != 0) {
+        io.userError(@src(), "X64PDPT: PDPT is already mapped to a PML4.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vaddr = syscall.getSyscallArg(0, buffer) & ~t.MASK(t.PML4_INDEX_OFFSET);
+    const attr = st.vmAttributesFromWord(syscall.getSyscallArg(1, buffer));
+    const vspaceCap = tcbo.current_extra_caps.excaprefs[0].?.cap;
+
+    if (!isValidNativeRoot(vspaceCap)) {
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
+    const asid = st.cap_get_capMappedASID(vspaceCap);
+
+    if (vaddr > hw.USER_TOP) {
+        io.userError(@src(), "X64PDPT: Mapping address too high.", .{});
+        f.current_syscall_error.type = f.seL4_InvalidArgument;
+        f.current_syscall_error.invalidArgumentNumber = 0;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (find_ret.vspace_root != vspace) {
+        f.current_syscall_error.type = f.seL4_InvalidCapability;
+        f.current_syscall_error.invalidCapNumber = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const pml4Slot = lookupPML4Slot(vspace, vaddr);
+
+    if (pml4Slot.ptr_get_present() != 0) {
+        f.current_syscall_error.type = f.seL4_DeleteFirst;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const paddr = hw.pptr_to_paddr(cap.pdpt_cap_get_capPDPTBasePtr());
+    const pml4e = makeUserPML4E(paddr, attr);
+
+    cap = cap.pdpt_cap_set_capPDPTIsMapped(1);
+    cap = cap.pdpt_cap_set_capPDPTMappedASID(asid);
+    cap = cap.pdpt_cap_set_capPDPTMappedAddress(vaddr);
+
+    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    return performX64PDPTInvocationMap(cap, cte, pml4e, pml4Slot, vspace);
+}
+
+pub fn decodeX86ModeMMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word_t, cte: *cte_t, cap: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
+    _ = cptr;
+    _ = call;
+    switch (cap.get_capType()) {
+        .pml4_cap => {
+            f.current_syscall_error.type = f.seL4_IllegalOperation;
+            return .EXCEPTION_SYSCALL_ERROR;
+        },
+        .pdpt_cap => return decodeX64PDPTInvocation(invLabel, length, cte, cap, buffer),
+        .page_directory_cap => return decodeX64PageDirectoryInvocation(invLabel, length, cte, cap, buffer),
+        else => @panic("Invalid arch cap type"),
+    }
+}
+
+pub fn modeUnmapPage(page_size: t.word_t, vroot: *vspace_root_t, vaddr: t.vptr_t, pptr: t.pptr_t) bool {
+    if (config.huge_page and page_size == st.X64_HugePage) {
+        const pdpt_ret = lookupPDPTSlot(vroot, vaddr);
+        if (pdpt_ret.status != .EXCEPTION_NONE) return false;
+        const pdpte = pdpt_ret.pdptSlot.?;
+
+        if (!(pdpte.ptr_get_page_size() == .pdpte_1g and
+            pdpte.pdpte_1g_ptr_get_present() != 0 and
+            pdpte.pdpte_1g_ptr_get_page_base_address() == hw.pptr_to_paddr(pptr))) return false;
+
+        pdpte.* = makeUserPDPTEInvalid();
+        return true;
+    }
+    @panic("Invalid page type");
+}
+
+fn updatePDPTE(asid: asid_t, pdpte: s.pdpte_t, pdptSlot: *s.pdpte_t, vspace: *vspace_root_t) exception_t {
+    pdptSlot.* = pdpte;
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), asid, 0);
+    return .EXCEPTION_NONE;
+}
+
+fn performX64ModeMap(cap: cap_t, ctSlot: *cte_t, pdpte: s.pdpte_t, pdptSlot: *s.pdpte_t, vspace: *vspace_root_t) exception_t {
+    ctSlot.cap = cap;
+    return updatePDPTE(cap.frame_cap_get_capFMappedASID(), pdpte, pdptSlot, vspace);
+}
+
+const create_mapping_pdpte_return_t = struct {
+    status: exception_t,
+    pdpte: s.pdpte_t = undefined,
+    pdptSlot: ?*s.pdpte_t = null,
+};
+
+fn createSafeMappingEntries_PDPTE(base: t.paddr_t, vaddr: t.word_t, vmRights: vm_rights_t, attr: s.vm_attributes_t, vspace: *vspace_root_t) create_mapping_pdpte_return_t {
+    const lu_ret = lookupPDPTSlot(vspace, vaddr);
+    if (lu_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = false;
+        // current_lookup_fault will have been set by lookupPDPTSlot
+        return .{ .status = .EXCEPTION_SYSCALL_ERROR };
+    }
+    const pdptSlot = lu_ret.pdptSlot.?;
+
+    // check for existing page directory
+    if (pdptSlot.ptr_get_page_size() == .pdpte_pd and pdptSlot.pdpte_pd_ptr_get_present() != 0) {
+        f.current_syscall_error.type = f.seL4_DeleteFirst;
+        return .{ .status = .EXCEPTION_SYSCALL_ERROR, .pdptSlot = pdptSlot };
+    }
+
+    return .{
+        .status = .EXCEPTION_NONE,
+        .pdpte = makeUserPDPTEHugePage(base, attr, vmRights),
+        .pdptSlot = pdptSlot,
+    };
+}
+
+pub fn decodeX86ModeMapPage(invLabel: t.word_t, page_size: t.word_t, cte: *cte_t, cap: cap_t, vroot: *vspace_root_t, vaddr: t.vptr_t, paddr: t.paddr_t, vm_rights: vm_rights_t, vm_attr: s.vm_attributes_t) exception_t {
+    if (config.huge_page and page_size == st.X64_HugePage) {
+        const map_ret = createSafeMappingEntries_PDPTE(paddr, vaddr, vm_rights, vm_attr, vroot);
+        if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
+
+        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+
+        switch (@as(invocation_label_t, @enumFromInt(invLabel))) {
+            .X86PageMap => return performX64ModeMap(cap, cte, map_ret.pdpte, map_ret.pdptSlot.?, vroot),
+            else => {
+                f.current_syscall_error.type = f.seL4_IllegalOperation;
+                return .EXCEPTION_SYSCALL_ERROR;
+            },
+        }
+    }
+    @panic("Invalid Page type");
+}
+
+const readWordFromVSpace_ret_t = struct {
+    status: exception_t,
+    value: t.word_t = 0,
+};
+
+fn readWordFromVSpace(vspace: *vspace_root_t, vaddr: t.word_t) readWordFromVSpace_ret_t {
+    var paddr: t.paddr_t = undefined;
+    var offset: t.word_t = undefined;
+
+    const pdptSlot = lookupPDPTSlot(vspace, vaddr);
+    if (pdptSlot.status == .EXCEPTION_NONE and
+        pdptSlot.pdptSlot.?.ptr_get_page_size() == .pdpte_1g and
+        pdptSlot.pdptSlot.?.pdpte_1g_ptr_get_present() != 0)
+    {
+        paddr = pdptSlot.pdptSlot.?.pdpte_1g_ptr_get_page_base_address();
+        offset = vaddr & t.MASK(sel4.seL4_HugePageBits);
+    } else {
+        const pdSlot = lookupPDSlot(vspace, vaddr);
+        if (pdSlot.status == .EXCEPTION_NONE and
+            pdSlot.pdSlot.?.ptr_get_page_size() == .pde_large and
+            pdSlot.pdSlot.?.pde_large_ptr_get_present() != 0)
+        {
+            paddr = pdSlot.pdSlot.?.pde_large_ptr_get_page_base_address();
+            offset = vaddr & t.MASK(sel4.seL4_LargePageBits);
+        } else {
+            const ptSlot = lookupPTSlot(vspace, vaddr);
+            if (ptSlot.status == .EXCEPTION_NONE and ptSlot.ptSlot.?.ptr_get_present() != 0) {
+                paddr = ptSlot.ptSlot.?.ptr_get_page_base_address();
+                offset = vaddr & t.MASK(sel4.seL4_PageBits);
+            } else {
+                return .{ .status = .EXCEPTION_LOOKUP_FAULT };
+            }
+        }
+    }
+
+    const kernel_vaddr = hw.paddr_to_pptr(paddr);
+    const value: *const t.word_t = @ptrFromInt(kernel_vaddr +% offset);
+    return .{ .status = .EXCEPTION_NONE, .value = value.* };
+}
+
+pub fn Arch_userStackTrace(tptr: *tcb_t) void {
+    if (!config.printing) return;
+    const threadRoot = st.TCB_PTR_CTE_PTR(tptr, st.tcbVTable).cap;
+
+    // lookup the PD
+    if (threadRoot.get_capType() != .pml4_cap) {
+        io.printf("Invalid vspace\n", .{});
+        return;
+    }
+
+    const vspace_root: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(threadRoot));
+
+    const sp = sd.getRegister(tptr, sd.RSP);
+    // check for alignment so we don't have to worry about accessing
+    // words that might be on two different pages
+    if (!t.IS_ALIGNED(sp, sel4.seL4_WordSizeBits)) {
+        io.printf("RSP not aligned\n", .{});
+        return;
+    }
+
+    var i: t.word_t = 0;
+    while (i < USER_STACK_TRACE_LENGTH) : (i += 1) {
+        const address = sp +% i * @sizeOf(t.word_t);
+        const result = readWordFromVSpace(vspace_root, address);
+        if (result.status == .EXCEPTION_NONE) {
+            io.printf("0x{x}: 0x{x}\n", .{ address, result.value });
+        } else {
+            io.printf("0x{x}: INVALID\n", .{address});
+        }
     }
 }

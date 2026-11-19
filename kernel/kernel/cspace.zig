@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Capability lookup. Ported from seL4 src/kernel/cspace.c:
+// Capability lookup. Ported from seL4 src/kernel/cspace.c and
+// include/kernel/cspace.h:
 //   Copyright 2014, General Dynamics C4 Systems
-//
-// M3 scope: lookups by thread (used by the debug syscalls' entry tracking).
-// The CNode-operation lookups, which report syscall errors, come with M4.
 
 const std = @import("std");
 const t = @import("../types.zig");
@@ -20,6 +18,7 @@ const tcb_t = st.tcb_t;
 pub const lookupCap_ret_t = struct { status: f.exception_t, cap: cap_t };
 pub const lookupCapAndSlot_ret_t = struct { status: f.exception_t, cap: cap_t, slot: ?*cte_t };
 pub const lookupSlot_raw_ret_t = struct { status: f.exception_t, slot: ?*cte_t };
+pub const lookupSlot_ret_t = struct { status: f.exception_t, slot: ?*cte_t };
 pub const resolveAddressBits_ret_t = struct { status: f.exception_t, slot: ?*cte_t, bitsRemaining: t.word_t };
 
 pub fn lookupCap(thread: *tcb_t, cPtr: t.word_t) lookupCap_ret_t {
@@ -40,6 +39,58 @@ pub fn lookupSlot(thread: *tcb_t, capptr: t.word_t) lookupSlot_raw_ret_t {
     const threadRoot = st.TCB_PTR_CTE_PTR(thread, st.tcbCTable).cap;
     const res_ret = resolveAddressBits(threadRoot, capptr, t.seL4_WordBits);
     return .{ .status = res_ret.status, .slot = res_ret.slot };
+}
+
+pub fn lookupSlotForCNodeOp(isSource: bool, root: cap_t, capptr: t.word_t, depth: t.word_t) lookupSlot_ret_t {
+    var ret: lookupSlot_ret_t = .{ .status = .EXCEPTION_NONE, .slot = null };
+
+    if (root.get_capType() != .cnode_cap) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = isSource;
+        f.current_lookup_fault = s.lookup_fault_t.invalid_root_new();
+        ret.status = .EXCEPTION_SYSCALL_ERROR;
+        return ret;
+    }
+
+    if (depth < 1 or depth > t.seL4_WordBits) {
+        f.current_syscall_error.type = f.seL4_RangeError;
+        f.current_syscall_error.rangeErrorMin = 1;
+        f.current_syscall_error.rangeErrorMax = t.seL4_WordBits;
+        ret.status = .EXCEPTION_SYSCALL_ERROR;
+        return ret;
+    }
+    const res_ret = resolveAddressBits(root, capptr, depth);
+    if (res_ret.status != .EXCEPTION_NONE) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = isSource;
+        // current_lookup_fault will have been set by resolveAddressBits
+        ret.status = .EXCEPTION_SYSCALL_ERROR;
+        return ret;
+    }
+
+    if (res_ret.bitsRemaining != 0) {
+        f.current_syscall_error.type = f.seL4_FailedLookup;
+        f.current_syscall_error.failedLookupWasSource = isSource;
+        f.current_lookup_fault = s.lookup_fault_t.depth_mismatch_new(0, res_ret.bitsRemaining);
+        ret.status = .EXCEPTION_SYSCALL_ERROR;
+        return ret;
+    }
+
+    ret.slot = res_ret.slot;
+    ret.status = .EXCEPTION_NONE;
+    return ret;
+}
+
+pub fn lookupSourceSlot(root: cap_t, capptr: t.word_t, depth: t.word_t) lookupSlot_ret_t {
+    return lookupSlotForCNodeOp(true, root, capptr, depth);
+}
+
+pub fn lookupTargetSlot(root: cap_t, capptr: t.word_t, depth: t.word_t) lookupSlot_ret_t {
+    return lookupSlotForCNodeOp(false, root, capptr, depth);
+}
+
+pub fn lookupPivotSlot(root: cap_t, capptr: t.word_t, depth: t.word_t) lookupSlot_ret_t {
+    return lookupSlotForCNodeOp(true, root, capptr, depth);
 }
 
 pub fn resolveAddressBits(nodeCap_in: cap_t, capptr: t.word_t, n_bits_in: t.word_t) resolveAddressBits_ret_t {

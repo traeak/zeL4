@@ -173,6 +173,44 @@ comptime {
     std.debug.assert(@sizeOf(s.notification_t) == 1 << sel4.seL4_NotificationBits);
 }
 
+// ---- zombies (include/object/structures.h) ----
+
+pub const ZombieType_ZombieTCB: t.word_t = t.BIT(6); // BIT(wordRadix)
+
+pub inline fn ZombieType_ZombieCNode(n: t.word_t) t.word_t {
+    return n & t.MASK(6); // MASK(wordRadix)
+}
+
+pub fn Zombie_new(number: t.word_t, @"type": t.word_t, ptr: t.word_t) cap_t {
+    const mask: t.word_t = if (@"type" == ZombieType_ZombieTCB)
+        t.MASK(TCB_CNODE_RADIX + 1)
+    else
+        t.MASK(@"type" + 1);
+    return cap_t.zombie_cap_new((ptr & ~mask) | (number & mask), @"type");
+}
+
+pub fn cap_zombie_cap_get_capZombieBits(cap: cap_t) t.word_t {
+    const @"type" = cap.zombie_cap_get_capZombieType();
+    if (@"type" == ZombieType_ZombieTCB) return TCB_CNODE_RADIX;
+    return ZombieType_ZombieCNode(@"type"); // cnode radix
+}
+
+pub fn cap_zombie_cap_get_capZombieNumber(cap: cap_t) t.word_t {
+    const radix = cap_zombie_cap_get_capZombieBits(cap);
+    return cap.zombie_cap_get_capZombieID() & t.MASK(radix + 1);
+}
+
+pub fn cap_zombie_cap_get_capZombiePtr(cap: cap_t) t.word_t {
+    const radix = cap_zombie_cap_get_capZombieBits(cap);
+    return cap.zombie_cap_get_capZombieID() & ~t.MASK(radix + 1);
+}
+
+pub fn cap_zombie_cap_set_capZombieNumber(cap: cap_t, n: t.word_t) cap_t {
+    const radix = cap_zombie_cap_get_capZombieBits(cap);
+    const ptr = cap.zombie_cap_get_capZombieID() & ~t.MASK(radix + 1);
+    return cap.zombie_cap_set_capZombieID(ptr | (n & t.MASK(radix + 1)));
+}
+
 // ---- architecture-specific objects (x86_64) ----
 
 /// Page-size codes in frame caps (seL4 vm_page_size_t).
@@ -239,7 +277,131 @@ pub fn pageBitsForSize(pagesize: t.word_t) t.word_t {
     };
 }
 
+// ---- x86 cap helpers (include/arch/x86/arch/object/structures.h,
+// include/arch/x86/arch/64/mode/object/structures.h and the vm_rights
+// helpers of include/object/structures.h; no IOMMU or VT-x caps) ----
+
+pub const vm_rights_t = t.word_t;
+
+pub inline fn wordFromVMRights(vm_rights: vm_rights_t) t.word_t {
+    return vm_rights;
+}
+
+pub inline fn vmRightsFromWord(w: t.word_t) vm_rights_t {
+    return w;
+}
+
+pub inline fn vmAttributesFromWord(w: t.word_t) s.vm_attributes_t {
+    return .{ .words = .{w} };
+}
+
+/// seL4 isVTableRoot (src/arch/x86/64/kernel/vspace.c).
+pub fn isVTableRoot(cap: cap_t) bool {
+    return cap.get_capType() == .pml4_cap;
+}
+
+pub fn cap_get_capMappedASID(cap: cap_t) asid_t {
+    return switch (cap.get_capType()) {
+        .pml4_cap => cap.pml4_cap_get_capPML4MappedASID(),
+        .pdpt_cap => cap.pdpt_cap_get_capPDPTMappedASID(),
+        .page_directory_cap => cap.page_directory_cap_get_capPDMappedASID(),
+        else => @panic("Invalid arch cap type"),
+    };
+}
+
+pub fn cap_get_modeCapSizeBits(cap: cap_t) t.word_t {
+    return switch (cap.get_capType()) {
+        .pml4_cap => sel4.seL4_PML4Bits,
+        .pdpt_cap => sel4.seL4_PDPTBits,
+        else => 0,
+    };
+}
+
+pub fn cap_get_modeCapIsPhysical(cap: cap_t) bool {
+    return switch (cap.get_capType()) {
+        .pml4_cap, .pdpt_cap => true,
+        else => false,
+    };
+}
+
+pub fn cap_get_modeCapPtr(cap: cap_t) ?*anyopaque {
+    return switch (cap.get_capType()) {
+        .pml4_cap => @ptrFromInt(cap.pml4_cap_get_capPML4BasePtr()),
+        .pdpt_cap => @ptrFromInt(cap.pdpt_cap_get_capPDPTBasePtr()),
+        else => null,
+    };
+}
+
+pub fn cap_get_archCapSizeBits(cap: cap_t) t.word_t {
+    return switch (cap.get_capType()) {
+        .frame_cap => pageBitsForSize(cap.frame_cap_get_capFSize()),
+        .page_table_cap => sel4.seL4_PageTableBits,
+        .page_directory_cap => sel4.seL4_PageDirBits,
+        .io_port_cap => 0,
+        .asid_control_cap => 0,
+        .asid_pool_cap => sel4.seL4_ASIDPoolBits,
+        else => cap_get_modeCapSizeBits(cap),
+    };
+}
+
+pub fn cap_get_archCapIsPhysical(cap: cap_t) bool {
+    return switch (cap.get_capType()) {
+        .frame_cap => true,
+        .page_table_cap => true,
+        .page_directory_cap => true,
+        .io_port_cap => false,
+        .asid_control_cap => false,
+        .asid_pool_cap => true,
+        else => cap_get_modeCapIsPhysical(cap),
+    };
+}
+
+pub fn cap_get_archCapPtr(cap: cap_t) ?*anyopaque {
+    return switch (cap.get_capType()) {
+        .frame_cap => @ptrFromInt(cap.frame_cap_get_capFBasePtr()),
+        .page_table_cap => @ptrFromInt(cap.page_table_cap_get_capPTBasePtr()),
+        .page_directory_cap => @ptrFromInt(cap.page_directory_cap_get_capPDBasePtr()),
+        .io_port_cap => null,
+        .asid_control_cap => null,
+        .asid_pool_cap => @ptrFromInt(cap.asid_pool_cap_get_capASIDPool()),
+        else => cap_get_modeCapPtr(cap),
+    };
+}
+
+pub fn Arch_isCapRevocable(derivedCap: cap_t, srcCap: cap_t) bool {
+    return switch (derivedCap.get_capType()) {
+        .io_port_cap => srcCap.get_capType() == .io_port_control_cap,
+        else => false,
+    };
+}
+
 /// seL4 MAX_FREE_INDEX: an untyped's size in units of 2^seL4_MinUntypedBits.
 pub inline fn MAX_FREE_INDEX(size_bits: t.word_t) t.word_t {
     return t.BIT(size_bits - sel4.seL4_MinUntypedBits);
+}
+
+// ---- include/api/types.h inlines ----
+
+pub const cap_transfer_t = struct {
+    ctReceiveRoot: t.word_t,
+    ctReceiveIndex: t.word_t,
+    ctReceiveDepth: t.word_t,
+};
+
+pub const capTransferDataSize = 3;
+
+pub inline fn rightsFromWord(w: t.word_t) @import("shared_types").seL4_CapRights_t {
+    return .{ .words = .{w} };
+}
+
+pub inline fn wordFromRights(seL4_CapRights: @import("shared_types").seL4_CapRights_t) t.word_t {
+    return seL4_CapRights.words[0] & t.MASK(sel4.seL4_CapRightsBits);
+}
+
+pub fn capTransferFromWords(wptr: [*]const t.word_t) cap_transfer_t {
+    return .{
+        .ctReceiveRoot = wptr[0],
+        .ctReceiveIndex = wptr[1],
+        .ctReceiveDepth = wptr[2],
+    };
 }

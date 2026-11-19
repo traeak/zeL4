@@ -29,10 +29,49 @@ const dropped_prefixes = [_][]const u8{
 
 const address_keys = [_][]const u8{ "start=", "end=", "p_start=", "p_end=", "from=", "to=" };
 
-fn normalize(arena: std.mem.Allocator, line: []const u8) !?[]const u8 {
-    for (dropped_prefixes) |p| if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), p)) return null;
+/// The kernel's userError lines name the C (or Zig) function and line that
+/// reported the error: "<<seL4(CPU 0) [func/line T0x... ...". Those differ
+/// by construction; everything else in the line is compared.
+const user_error_tag = "seL4(CPU ";
+
+/// The index just past "[func/line" in a userError line, and where
+/// "func/line" starts, if the line is one.
+fn userErrorSite(line: []const u8) ?struct { start: usize, end: usize } {
+    const tag = std.mem.indexOf(u8, line, user_error_tag) orelse return null;
+    const open = (std.mem.indexOfPos(u8, line, tag, " [") orelse return null) + 1;
+    const sp = std.mem.indexOfScalarPos(u8, line, open, ' ') orelse return null;
+    const site = line[open + 1 .. sp];
+    const slash = std.mem.lastIndexOfScalar(u8, site, '/') orelse return null;
+    if (slash == 0 or slash + 1 == site.len) return null;
+    for (site[slash + 1 ..]) |c| if (!std.ascii.isDigit(c)) return null;
+    return .{ .start = open + 1, .end = sp };
+}
+
+/// DumpScheduler's line for the idle thread shows its IP, an address in the
+/// kernel image once the idle thread has run; the images differ. The IP is
+/// the third column ("idle_thread", the state "idle", then the IP).
+fn maskIdleIP(arena: std.mem.Allocator, line: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, line, "idle_thread ")) return null;
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    _ = it.next(); // name
+    const state = it.next() orelse return null;
+    if (!std.mem.eql(u8, state, "idle")) return null;
+    const ip_start = it.index + (std.mem.indexOfNone(u8, line[it.index..], " ") orelse return null);
+    const ip = it.next() orelse return null;
+    if (!std.mem.startsWith(u8, ip, "0x") and !std.mem.eql(u8, ip, "0")) return null;
+    return try std.mem.concat(arena, u8, &.{ line[0..ip_start], "*", line[ip_start + ip.len ..] });
+}
+
+fn normalize(arena: std.mem.Allocator, line_in: []const u8) !?[]const u8 {
+    for (dropped_prefixes) |p| if (std.mem.startsWith(u8, std.mem.trimStart(u8, line_in, " \t"), p)) return null;
+    const line = (try maskIdleIP(arena, line_in)) orelse line_in;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
+    if (userErrorSite(line)) |site| {
+        try out.appendSlice(arena, line[0..site.start]);
+        try out.appendSlice(arena, "*/*");
+        i = site.end;
+    }
     outer: while (i < line.len) {
         // Only match a key at a word start.
         if (i == 0 or line[i - 1] == ' ') {
@@ -356,4 +395,34 @@ test "a mask reaching past the images' power-of-two boundary is an error" {
         "untyped 2: paddr=0x400000 sizeBits=22 ram",
     };
     try std.testing.expectError(error.UntypedMaskTooHigh, normalizeUntypeds(arena, &a, &b));
+}
+
+test "only the function and line of a userError line are masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const esc = "\x1b[0m\x1b[1m<<\x1b[0m\x1b[32mseL4(CPU 0)\x1b[0m\x1b[1m [";
+    const a = (try normalize(arena, esc ++ "decodeCNodeInvocation/54 T0xff \"rootserver\" @400022]: Bad.>>")).?;
+    const b = (try normalize(arena, esc ++ "decodeCNodeInvocation/71 T0xff \"rootserver\" @400022]: Bad.>>")).?;
+    try std.testing.expectEqualStrings(a, b);
+    const c = (try normalize(arena, esc ++ "decodeCNodeInvocation/54 T0xff \"rootserver\" @400022]: Worse.>>")).?;
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+    const d = (try normalize(arena, esc ++ "decodeCNodeInvocation/54 T0xfe \"rootserver\" @400022]: Bad.>>")).?;
+    try std.testing.expect(!std.mem.eql(u8, a, d));
+    // Not a userError line: nothing masked.
+    try std.testing.expectEqualStrings("[x/1 y]", (try normalize(arena, "[x/1 y]")).?);
+}
+
+test "the idle thread's IP is masked, other DumpScheduler lines are not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const a = (try normalize(arena, "idle_thread    idle    0xffffffff80712895      0      0")).?;
+    const b = (try normalize(arena, "idle_thread    idle    0                       0      0")).?;
+    try std.testing.expectEqualStrings("idle_thread    idle    *      0      0", a);
+    try std.testing.expectEqualStrings("idle_thread    idle    *                       0      0", b);
+    const r = (try normalize(arena, "rootserver     running 0x400022              255      0")).?;
+    try std.testing.expectEqualStrings("rootserver     running 0x400022              255      0", r);
+    const p = (try normalize(arena, "idle_thread    idle    0x1      1      0")).?;
+    try std.testing.expect(!std.mem.eql(u8, a, p));
 }

@@ -3,8 +3,6 @@
 // Ported from seL4 src/plat/pc99/machine/ioapic.c:
 //   Copyright 2014, General Dynamics C4 Systems
 //
-// M2 scope: initialisation (all pins masked). Mapping pins to vectors for
-// user IRQ handlers comes with M4.
 
 const std = @import("std");
 const config = @import("config");
@@ -12,6 +10,7 @@ const t = @import("../../types.zig");
 const io = @import("../../machine/io.zig");
 const hw = @import("hardware.zig");
 const m = @import("../../arch/x86/machine.zig");
+const f = @import("../../api/failures.zig");
 
 const IOAPIC_REGSEL = 0x00;
 const IOAPIC_WINDOW = 0x10;
@@ -64,6 +63,45 @@ pub fn ioapic_init(num_nodes: u32, cpu_list: []const t.cpu_id_t, num_ioapic: u32
     num_ioapics = num_ioapic;
     ioapic_target_cpu = cpu_list[0];
     for (0..num_ioapic) |i| single_ioapic_init(i);
+}
+
+pub fn ioapic_decode_map_pin_to_vector(ioapic: t.word_t, pin: t.word_t, level: t.word_t, polarity: t.word_t, vector: t.word_t) f.exception_t {
+    _ = vector;
+    if (num_ioapics == 0) {
+        io.userError(@src(), "System has no IOAPICs", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    if (ioapic >= num_ioapics) {
+        io.userError(@src(), "Invalid IOAPIC {d}, only have {d}", .{ @as(i64, @bitCast(ioapic)), num_ioapics });
+        f.current_syscall_error.type = f.seL4_RangeError;
+        f.current_syscall_error.rangeErrorMin = 0;
+        f.current_syscall_error.rangeErrorMax = num_ioapics - 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    if (pin >= ioapic_nirqs[ioapic]) {
+        io.userError(@src(), "Invalid IOAPIC pin {d}, there are {d} pins", .{ @as(i64, @bitCast(pin)), ioapic_nirqs[ioapic] });
+        f.current_syscall_error.type = f.seL4_RangeError;
+        f.current_syscall_error.rangeErrorMin = 0;
+        f.current_syscall_error.rangeErrorMax = @as(t.word_t, ioapic_nirqs[ioapic]) -% 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    if (level != 0 and level != 1) {
+        io.userError(@src(), "Level should be 0 or 1, not {d}", .{@as(i32, @bitCast(@as(u32, @truncate(level))))});
+        f.current_syscall_error.type = f.seL4_RangeError;
+        f.current_syscall_error.rangeErrorMin = 0;
+        f.current_syscall_error.rangeErrorMax = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    if (polarity != 0 and polarity != 1) {
+        io.userError(@src(), "Polarity should be 0 or 1, not {d}", .{@as(i32, @bitCast(@as(u32, @truncate(polarity))))});
+        f.current_syscall_error.type = f.seL4_RangeError;
+        f.current_syscall_error.rangeErrorMin = 0;
+        f.current_syscall_error.rangeErrorMax = 1;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+    return .EXCEPTION_NONE;
 }
 
 pub fn ioapic_map_pin_to_vector(ioapic: t.word_t, pin: t.word_t, level: t.word_t, polarity: t.word_t, vector: t.word_t) void {

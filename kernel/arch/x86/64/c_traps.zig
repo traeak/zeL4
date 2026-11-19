@@ -5,9 +5,8 @@
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// M3 scope: interrupts, syscall entry (for the debug syscalls), and both
-// exit paths. User faults, unknown-syscall traps and the real syscalls come
-// with M4; they fail loudly here if reached.
+// Configuration: no fastpath, syscall (not sysenter), no hardware debug API,
+// no VT-x, single core.
 
 const std = @import("std");
 const config = @import("config");
@@ -46,15 +45,25 @@ inline fn c_exit_hook() void {
     m.x86_write_gs_base(sd.getRegister(cur, sd.GS_BASE));
 }
 
+comptime {
+    if (config.hardware_debug_api) @compileError("hardware debug exceptions are not ported");
+    if (config.vtx) @compileError("VT-x entry (SysVMEnter, c_handle_vmexit) is not ported");
+}
+
 export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
-    _ = sys;
     c_entry_hook();
+    const cur = ks.ksCurThread;
     if (i == hw.int_page_fault) {
-        @panic("user-level VM faults are not handled yet (M4)");
+        // Error code is in Error. Pull out bit 4, which is whether it was
+        // instruction or data.
+        const vm_type: t.word_t = (cur.tcbArch.tcbContext.registers[sd.Error] >> 4) & 1;
+        ks.ksKernelEntry.setPath(.Entry_VMFault);
+        ks.ksKernelEntry.setWord(vm_type);
+        _ = syscall.handleVMFaultEvent(vm_type);
     } else if (i < hw.int_irq_min) {
         ks.ksKernelEntry.setPath(.Entry_UserLevelFault);
         ks.ksKernelEntry.setWord(@intCast(i));
-        @panic("user-level faults are not handled yet (M4)");
+        _ = syscall.handleUserLevelFault(@intCast(i), cur.tcbArch.tcbContext.registers[sd.Error]);
     } else if (i < hw.int_trap_min) {
         sd.x86KScurInterrupt = i;
         ks.ksKernelEntry.setPath(.Entry_Interrupt);
@@ -65,7 +74,16 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     } else if (i == hw.int_spurious) {
         // fall through to restore_user_context and do nothing
     } else {
-        @panic("unknown-syscall traps are not handled yet (M4)");
+        // Interpret a trap as an unknown syscall. Adjust FaultIP to point to
+        // the trapping INT instruction by subtracting 2.
+        cur.tcbArch.tcbContext.registers[sd.FaultIP] -%= 2;
+        // trap number is MSBs of the syscall number and the LSBS of EAX
+        // (C int arithmetic: the shift wraps into the sign bit).
+        const sys_num: i32 = @bitCast((@as(u32, @bitCast(i)) << 24) | (@as(u32, @bitCast(sys)) & 0x00ffffff));
+        const sys_word: t.word_t = @bitCast(@as(i64, sys_num));
+        ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
+        ks.ksKernelEntry.setWord(sys_word);
+        _ = syscall.handleUnknownSyscall(sys_word);
     }
     restore_user_context();
 }
@@ -93,6 +111,8 @@ fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_
     ks.ksKernelEntry.setInvocationTag(info.get_label());
 }
 
+/// `sys` is a syscall_t, a word (seL4 compares it as unsigned against
+/// SYSCALL_MIN/MAX, the same range as these signed comparisons).
 fn slowpath(sys: i64) noreturn {
     // check for undefined syscall
     if (sys < api.SYSCALL_MIN or sys > api.SYSCALL_MAX) {
@@ -100,7 +120,7 @@ fn slowpath(sys: i64) noreturn {
         ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
         // Contrary to the name, this handles all non-standard syscalls,
         // including the debug ones.
-        _ = syscall.handleUnknownSyscall(sys);
+        _ = syscall.handleUnknownSyscall(@bitCast(sys));
     } else {
         ks.ksKernelEntry.setIsFastpath(false);
         _ = syscall.handleSyscall(@enumFromInt(sys));

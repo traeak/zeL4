@@ -3,7 +3,8 @@
 // x86 thread switching and register-set helpers. Ported from seL4
 // src/arch/x86/kernel/thread.c, src/arch/x86/64/kernel/thread.c,
 // src/arch/x86/machine/registerset.c, src/arch/x86/64/machine/registerset.c
-// and src/arch/x86/machine/hardware.c (getRestartPC, setNextPC):
+// (initContext), include/arch/x86/arch/kernel/thread.h and
+// src/arch/x86/machine/hardware.c (getRestartPC, setNextPC):
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 
@@ -43,6 +44,27 @@ pub fn Arch_prepareNextDomain() void {}
 pub fn Arch_prepareSetDomain(tcb: *tcb_t, dom: st.dom_t) void {
     _ = tcb;
     _ = dom;
+}
+
+/// Declare that the thread's registers were modified, so its next return to
+/// user mode restores all of them.
+pub fn Arch_postModifyRegisters(tptr: *tcb_t) void {
+    Mode_postModifyRegisters(tptr);
+}
+
+pub fn Mode_postModifyRegisters(tptr: *tcb_t) void {
+    // Setting Error to 0 forces a return by the interrupt path, which does a
+    // full restore. Unless we're the current thread, in which case we still
+    // have to go back out via a sysret.
+    if (tptr != ks.ksCurThread) {
+        sd.setRegister(tptr, sd.Error, 0);
+    }
+}
+
+/// include/arch/x86/arch/kernel/thread.h
+pub inline fn Arch_getSanitiseRegisterInfo(thread: *tcb_t) bool {
+    _ = thread;
+    return false;
 }
 
 pub fn getRestartPC(thread: *const tcb_t) t.word_t {

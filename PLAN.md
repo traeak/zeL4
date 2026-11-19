@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0, M1, M2 and M3 done (see Milestones).
+Status: M0 to M4 done (see Milestones).
 
 ## What this is and is not
 
@@ -144,7 +144,7 @@ user/
   bidump/         prints the bootinfo frame, checks state survives preemption
   rt/             minimal root-task runtime (entry, bootinfo, debug print)
   hello/          first root task
-  tests/          ABI tests run on both kernels
+  tests/          M4 syscall and invocation tests, output compared with the reference
 ```
 
 Directory and function names track seL4 closely so a diff against upstream
@@ -406,6 +406,105 @@ untyped retype, CNode operations, CDT deletion and revocation, IPC
 send/receive/call/reply, fault delivery, cap transfer, IRQ handler caps
 including MSI, x86 vspace and I/O port invocations, FPU switching, domain
 scheduler. *Check: `user/tests` output is identical on zeL4 and the C kernel.*
+
+*Status: done.* The rest of the non-MCS uniprocessor x86_64 kernel is ported:
+every syscall (`handleSyscall`), invocation decode for every object type,
+untyped retype and reset, CNode operations, CDT deletion and revocation with
+zombies and preemption points, endpoint and notification IPC, reply caps,
+cap transfer, fault delivery and fault replies, double faults, TCB
+invocations, x86_64 paging structures, frames and ASID pools, I/O ports,
+IOAPIC and MSI IRQ handlers with signal delivery, domains, and the debug
+syscalls `CapIdentify`, `NameThread` and `DumpScheduler`. Every kernel file is
+type-checked whether or not anything calls into it yet (`kernel/kernel.zig`).
+
+Checks:
+- `user/tests`, a root task that runs over 400 system calls and
+  invocations and prints every result: error codes and their message
+  registers, cap types, IPC messages and badges, fault messages, registers,
+  scheduler dumps. Six sections: CNodes and untyped (including revoking
+  256 objects, 256 CNodes of 4096 slots, and resetting a 128 MiB untyped), threads (TCB invocations,
+  priorities, yield, suspend/resume, copied registers, FPU state across
+  switches including all of ymm7, the `fpuDisabled` fault), IPC (long
+  messages, call/reply/ReplyRecv, SaveCaller, cap transfer and unwrapping,
+  notifications and bound notifications, cancelling badged sends, deleting
+  an endpoint with a waiter, every fault type, a double fault), vspace (each
+  paging level, mapping errors, shared and read-only frames, unmapping and
+  deleting mapped objects, large pages, ASID pools) and I/O (port caps, real
+  RTC interrupts delivered through an IOAPIC handler while the idle thread
+  runs, MSI decode, domains and a running two-domain schedule), and
+  hostile arguments and traps (syscall numbers out of range, message info
+  with every field at its maximum, huge register counts and flags, port
+  numbers above 0xffff and at the top of the range, a thread without an
+  IPC buffer, hlt, int3, int $0x80, divide by zero), aimed at places where
+  C wraps or truncates a user value and Zig could panic instead. Its expectations only guard against tests that
+  do not test what they claim; the reference kernel decides what is right.
+- `zig build test-bootlog`: zeL4's output equals the reference kernel's
+  from the first boot message to the halt report, 755 lines for
+  `user/tests` (754 under the emulator, whose BIOS prints differently
+  before the compared range), besides the stub's 53 and bidump's 174.
+  `test-kernel` and `test-ref-cpus` run it on all four CPU models. All of
+  this passes under KVM and the emulator, in Debug and ReleaseSafe, and
+  twenty cross-paired runs of the two kernels, ten of each at once, compare
+  equal in Debug and in ReleaseSafe.
+- What `bootlog-diff` masks in addition to M3: the function and line in
+  `userError` lines (zeL4's are its own; the message, thread, name and PC
+  are compared), and the idle thread's IP in scheduler dumps (an address in
+  the kernel image).
+- Kernel stack high water: unchanged from M3 (7227 bytes in Debug); the
+  deepest path is still boot.
+- By hand: a planted bug (notifications overwriting instead of OR-ing
+  badges) fails the comparison on exactly the line that shows it; with a
+  temporary print, the preemption point returned `EXCEPTION_PREEMPTED`
+  162 times in one run, 32 in untyped retypes (resets) and 130 in CNode
+  revokes, each restarted after the timer interrupt, with the output still
+  equal to the reference.
+
+How it was ported: four parallel porting passes over disjoint files (caps
+core; threads, TCBs and faults; IPC, syscalls and interrupts; x86 objects),
+with shared naming rules so their cross-file calls met; then integrated and
+compared against the reference.
+
+Findings and differences from upstream:
+- seL4's printf prints `%p` as `0x` and minimal hex digits, or `0`; the
+  port first padded to 16 digits. Only the reference's output settled it.
+- zeL4's `userError` colour codes differed from upstream's; now identical.
+- Both kernels leave PIT channel 0 running in periodic mode after TSC
+  calibration. An edge latched while its IOAPIC pin is masked is delivered
+  the moment the pin is unmasked, before user space can attach a
+  notification, and the IRQ is then masked as undelivered: a PIT-based
+  test hung intermittently on both kernels. The test uses the RTC.
+- Workers report and then loop back to wait for the next command; the root
+  task must let them get there (`settle` in `user/tests/workers.zig`)
+  before changing them, or what they do in between depends on code
+  generation: a ReleaseSafe worker whose FPU had just been disabled faulted
+  on an SSE instruction in that gap and deadlocked both kernels.
+- A thread's saved rsp, rcx and r11 depend on whether its last kernel entry
+  was a syscall or a timer interrupt, so register dumps of threads that have
+  run hide them.
+- Upstream x86 lets a frame be mapped over an existing page without error;
+  the root task image is mapped writable, text included; a reply to an
+  unknown-syscall fault re-executes the syscall with the replied registers.
+  (Behaviour of seL4, recorded because the tests depend on it.)
+- `SysDebugNameThread` with no IPC buffer prints upstream's message and
+  halts; upstream's NULL check is after an offset and never fires, so the C
+  kernel faults instead. Spurious interrupts are now reported through
+  `userError` as upstream does (M3 used a plain print).
+- `invlpg` has a memory clobber so the compiler cannot move page-table
+  writes past it.
+
+Not ported, failing loudly where reachable: `SysDebugSnapshot` (capDL),
+VT-x, IOMMU, MCS, SMP, benchmarks, hardware breakpoints, the fastpath (off
+in the reference too).
+
+Limits:
+- Coverage is what `user/tests` exercises. Not exercised: huge (1 GiB)
+  pages (the test untyped is 128 MiB), MSI delivery (no device raises one;
+  only the handler cap is tested), level-triggered IOAPIC interrupts, the
+  success paths of 16- and 32-bit port I/O, `TCBSetSpace` and `Configure`
+  replacing a running thread's spaces, and most error paths of CNode Rotate
+  and Mutate with guards. Nothing checks mechanically that every invocation
+  label has a test.
+- The idle thread's IP is masked, not compared.
 
 **M5. Zig libsel4 and root task.** Generated stubs, bootinfo types, `user/rt`,
 `user/hello`. *Check: a Zig root task retypes an untyped, spawns a second

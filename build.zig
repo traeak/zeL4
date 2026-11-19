@@ -169,6 +169,10 @@ pub fn build(b: *std.Build) void {
     // checks its state survives preemption.
     const stub = userImage(b, "stub-roottask", "user/stub/main.zig", user_target, optimize);
     const bidump = userImage(b, "bidump-roottask", "user/bidump/main.zig", user_target, optimize);
+    // tests: M4's system call and invocation tests (PLAN.md), compared
+    // between the kernels by test-bootlog.
+    const tests = userImage(b, "tests-roottask", "user/tests/main.zig", user_target, optimize);
+    tests.root_module.addImport("api", api_module);
 
     // ---- reference C kernel -----------------------------------------------
     // Built from upstream seL4 by tools/ref/build.sh into .ref/ (gitignored).
@@ -211,6 +215,7 @@ pub fn build(b: *std.Build) void {
     const checks = [_]struct { task: *std.Build.Step.Compile, markers: []const []const u8, zel4_markers: []const []const u8 }{
         .{ .task = stub, .markers = &.{"ZEL4-STUB-OK"}, .zel4_markers = &.{"ZEL4-STUB-OK"} },
         .{ .task = bidump, .markers = &.{"ZEL4-PREEMPT-OK"}, .zel4_markers = &.{ "ZEL4-PREEMPT-OK", "ZEL4-USER-TICKS-OK" } },
+        .{ .task = tests, .markers = &.{"ZEL4-TESTS-OK"}, .zel4_markers = &.{"ZEL4-TESTS-OK"} },
     };
 
     const test_kernel = b.step("test-kernel", "Boot zeL4 headless with each root task on each baseline CPU model");
@@ -309,7 +314,7 @@ pub fn build(b: *std.Build) void {
             const run = b.addRunArtifact(qemu_check);
             run.setName(b.fmt("{s} log {s}", .{ c.task.name, if (i == 0) "reference" else "zeL4" }));
             // The halt report's last line has no newline: give it time to arrive.
-            run.addArgs(&.{ "--expect", end_marker, "--timeout", "30", "--linger-ms", "500" });
+            run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
             // Distinct names: runs with side effects share one output
             // directory, so a shared name would make both logs one file.
             logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-{s}.log", .{ c.task.name, if (i == 0) "ref" else "zel4" }));
@@ -435,7 +440,7 @@ fn qemuCheck(
     const run = b.addRunArtifact(qemu_check);
     run.setName(b.fmt("qemu-check {s} {s}{s}", .{ roottask.name, cpu, if (kvm) " (kvm)" else "" }));
     for (markers) |mk| run.addArgs(&.{ "--expect", mk });
-    run.addArgs(&.{ "--timeout", "30", "--", "qemu-system-x86_64" });
+    run.addArgs(&.{ "--timeout", "120", "--", "qemu-system-x86_64" });
     run.addArgs(&qemuArgs(cpu, kvm));
     run.addArg("-kernel");
     run.addFileArg(kernel);

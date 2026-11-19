@@ -22,10 +22,14 @@ comptime {
 /// unchecked, so reference every declaration of every kernel file.
 const all_files = .{
     @import("api/failures.zig"),
+    @import("api/faults.zig"),
     @import("api/sel4.zig"),
     @import("api/syscall.zig"),
     @import("arch/x86/64/c_traps.zig"),
+    @import("arch/x86/64/machine/registerset.zig"),
+    @import("arch/x86/64/object/objecttype.zig"),
     @import("arch/x86/64/traps.zig"),
+    @import("arch/x86/api/faults.zig"),
     @import("arch/x86/kernel/apic.zig"),
     @import("arch/x86/kernel/boot.zig"),
     @import("arch/x86/kernel/boot_sys.zig"),
@@ -36,19 +40,31 @@ const all_files = .{
     @import("arch/x86/machine.zig"),
     @import("arch/x86/machine/cpu_identification.zig"),
     @import("arch/x86/machine/fpu.zig"),
+    @import("arch/x86/machine/registerset.zig"),
     @import("arch/x86/model/statedata.zig"),
+    @import("arch/x86/object/interrupt.zig"),
+    @import("arch/x86/object/ioport.zig"),
+    @import("arch/x86/object/objecttype.zig"),
+    @import("arch/x86/object/tcb.zig"),
     @import("kernel/boot.zig"),
     @import("kernel/cspace.zig"),
+    @import("kernel/faulthandler.zig"),
     @import("kernel/thread.zig"),
     @import("machine/fpu.zig"),
     @import("machine/io.zig"),
+    @import("machine/registerset.zig"),
     @import("machine/stack.zig"),
+    @import("model/preemption.zig"),
     @import("model/statedata.zig"),
     @import("object/cnode.zig"),
+    @import("object/domain.zig"),
+    @import("object/endpoint.zig"),
     @import("object/interrupt.zig"),
+    @import("object/notification.zig"),
     @import("object/objecttype.zig"),
     @import("object/structures.zig"),
     @import("object/tcb.zig"),
+    @import("object/untyped.zig"),
     @import("plat/pc99/acpi.zig"),
     @import("plat/pc99/hardware.zig"),
     @import("plat/pc99/interrupt.zig"),
@@ -61,6 +77,7 @@ const all_files = .{
 };
 
 comptime {
+    @setEvalBranchQuota(100000);
     for (all_files) |file| {
         for (std.meta.declarations(file)) |name| {
             const T = @TypeOf(@field(file, name));

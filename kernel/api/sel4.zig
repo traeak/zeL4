@@ -39,6 +39,7 @@ pub const seL4_HugePageBits = 30;
 pub const seL4_NumASIDPoolsBits = 3;
 pub const seL4_ASIDPoolBits = 12;
 pub const seL4_ASIDPoolIndexBits = 9;
+pub const seL4_IOPageTableBits = 12;
 pub const seL4_MinUntypedBits = 4;
 pub const seL4_MaxUntypedBits = 47;
 pub const seL4_IPCBufferSizeBits = 10;
@@ -145,3 +146,125 @@ comptime {
 
 pub const seL4_TCBFlag_NoFlag = 0x0;
 pub const seL4_TCBFlag_fpuDisabled = 0x1;
+pub const seL4_TCBFlag_MASK = seL4_TCBFlag_NoFlag | (if (config.have_fpu) seL4_TCBFlag_fpuDisabled else 0);
+
+// ---- priorities, fast message registers, lookup failures and fault
+// message layouts (sel4/constants.h, sel4/shared_types.h, x86_64
+// sel4_arch/constants.h) ----
+
+pub const seL4_MinPrio = 0;
+
+pub const seL4_FastMessageRegisters = 4;
+
+// seL4_LookupFailureType
+pub const seL4_NoFailure = 0;
+pub const seL4_InvalidRoot = 1;
+pub const seL4_MissingCapability = 2;
+pub const seL4_DepthMismatch = 3;
+pub const seL4_GuardMismatch = 4;
+
+// seL4_CapFault_Msg
+pub const seL4_CapFault_IP = 0;
+pub const seL4_CapFault_Addr = 1;
+pub const seL4_CapFault_InRecvPhase = 2;
+pub const seL4_CapFault_LookupFailureType = 3;
+pub const seL4_CapFault_BitsLeft = 4;
+pub const seL4_CapFault_DepthMismatch_BitsFound = 5;
+pub const seL4_CapFault_GuardMismatch_GuardFound = seL4_CapFault_DepthMismatch_BitsFound;
+pub const seL4_CapFault_GuardMismatch_BitsFound = 6;
+
+// seL4_VMFault_Msg
+pub const seL4_VMFault_IP = 0;
+pub const seL4_VMFault_Addr = 1;
+pub const seL4_VMFault_PrefetchFault = 2;
+pub const seL4_VMFault_FSR = 3;
+pub const seL4_VMFault_Length = 4;
+
+// seL4_UnknownSyscall_Msg
+pub const seL4_UnknownSyscall_RAX = 0;
+pub const seL4_UnknownSyscall_RBX = 1;
+pub const seL4_UnknownSyscall_RCX = 2;
+pub const seL4_UnknownSyscall_RDX = 3;
+pub const seL4_UnknownSyscall_RSI = 4;
+pub const seL4_UnknownSyscall_RDI = 5;
+pub const seL4_UnknownSyscall_RBP = 6;
+pub const seL4_UnknownSyscall_R8 = 7;
+pub const seL4_UnknownSyscall_R9 = 8;
+pub const seL4_UnknownSyscall_R10 = 9;
+pub const seL4_UnknownSyscall_R11 = 10;
+pub const seL4_UnknownSyscall_R12 = 11;
+pub const seL4_UnknownSyscall_R13 = 12;
+pub const seL4_UnknownSyscall_R14 = 13;
+pub const seL4_UnknownSyscall_R15 = 14;
+pub const seL4_UnknownSyscall_FaultIP = 15;
+pub const seL4_UnknownSyscall_SP = 16;
+pub const seL4_UnknownSyscall_FLAGS = 17;
+pub const seL4_UnknownSyscall_Syscall = 18;
+pub const seL4_UnknownSyscall_Length = 19;
+
+// seL4_UserException_Msg
+pub const seL4_UserException_FaultIP = 0;
+pub const seL4_UserException_SP = 1;
+pub const seL4_UserException_FLAGS = 2;
+pub const seL4_UserException_Number = 3;
+pub const seL4_UserException_Code = 4;
+pub const seL4_UserException_Length = 5;
+
+// ---- object types (libsel4 sel4/objecttype.h, x86_64 sel4_arch and x86
+// arch objecttype.h; non-MCS, huge pages, no IOMMU or VT-x) ----
+
+pub const seL4_UntypedObject = 0;
+pub const seL4_TCBObject = 1;
+pub const seL4_EndpointObject = 2;
+pub const seL4_NotificationObject = 3;
+pub const seL4_CapTableObject = 4;
+pub const seL4_NonArchObjectTypeCount = 5;
+pub const seL4_X86_PDPTObject = seL4_NonArchObjectTypeCount;
+pub const seL4_X64_PML4Object = 6;
+pub const seL4_X64_HugePageObject = 7;
+pub const seL4_ModeObjectTypeCount = 8;
+pub const seL4_X86_4K = seL4_ModeObjectTypeCount;
+pub const seL4_X86_LargePageObject = 9;
+pub const seL4_X86_PageTableObject = 10;
+pub const seL4_X86_PageDirectoryObject = 11;
+pub const seL4_ObjectTypeCount = 12;
+pub const seL4_X86_IOPageTableObject = 0xffffff;
+pub const seL4_X86_VCPUObject = 0xfffffe;
+pub const seL4_X86_EPTPML4Object = 0xfffffd;
+pub const seL4_X86_EPTPDPTObject = 0xfffffc;
+pub const seL4_X86_EPTPDObject = 0xfffffb;
+pub const seL4_X86_EPTPTObject = 0xfffffa;
+
+comptime {
+    if (!config.huge_page or config.iommu or config.vtx or config.kernel_mcs)
+        @compileError("object type numbering assumes huge pages, no IOMMU/VT-x/MCS");
+}
+
+// ---- message limits (sel4/constants.h) ----
+
+pub const seL4_MsgLengthBits = 7;
+pub const seL4_MsgExtraCapBits = 2;
+pub const seL4_MsgMaxLength = 120;
+pub const seL4_MsgMaxExtraCaps = (1 << seL4_MsgExtraCapBits) - 1;
+pub const seL4_CapRightsBits = 4;
+
+// ---- message info words (kernel include/api/types.h) ----
+
+pub fn messageInfoFromWord_raw(w: seL4_Word) @import("shared_types").seL4_MessageInfo_t {
+    return .{ .words = .{w} };
+}
+
+/// The message info in a user-supplied word, with the length clamped to
+/// seL4_MsgMaxLength.
+pub fn messageInfoFromWord(w: seL4_Word) @import("shared_types").seL4_MessageInfo_t {
+    var mi: @import("shared_types").seL4_MessageInfo_t = .{ .words = .{w} };
+    const len = mi.get_length();
+    if (len > seL4_MsgMaxLength) {
+        mi = mi.set_length(seL4_MsgMaxLength);
+    }
+    return mi;
+}
+
+pub fn wordFromMessageInfo(mi: @import("shared_types").seL4_MessageInfo_t) seL4_Word {
+    return mi.words[0];
+}

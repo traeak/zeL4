@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0, M1 and M2 done (see Milestones).
+Status: M0, M1, M2 and M3 done (see Milestones).
 
 ## What this is and is not
 
@@ -130,7 +130,7 @@ tools/            host-side tools, written in Zig
   idlgen/         syscall.xml + object-api*.xml -> syscall and label enums (stubs in M5)
   elf32/          kernel ELF64 -> ELF32 for Multiboot loaders
   qemu-check/     headless QEMU run that passes on a marker string
-  bootlog-diff/   zeL4 boot log vs the reference kernel's
+  bootlog-diff/   zeL4 boot log and root task output vs the reference kernel's
   config-check/   zeL4 config vs the reference build's
   ref/            builds the upstream C kernel and generator oracles into .ref/
 spec/             .bf and .xml inputs, copied unchanged from seL4
@@ -140,6 +140,8 @@ kernel/
   plat/pc99/                               ACPI, IOAPIC, PIT, serial
 libsel4/          Zig userspace binding (BSD), generated stubs + hand-written types
 user/
+  stub/           M0 root task: prints a marker, halts
+  bidump/         prints the bootinfo frame, checks state survives preemption
   rt/             minimal root-task runtime (entry, bootinfo, debug print)
   hello/          first root task
   tests/          ABI tests run on both kernels
@@ -273,10 +275,13 @@ interrupts come in through upstream's entry stubs and saved-register layout.
 Checks:
 - `zig build test-kernel` (no reference needed): 100 timer ticks in the idle
   thread on `EPYC`, `EPYC-Rome`, `Skylake-Client` and `Skylake-Server`, under
-  KVM and the emulator, in Debug and ReleaseSafe.
-- `zig build test-bootlog`: the boot log matches the reference kernel's line
-  for line up to the kernel window (43 lines), except addresses that follow
-  from the image size.
+  KVM and the emulator, in Debug and ReleaseSafe. (Replaced in M3 by the
+  root tasks' checks.)
+- `zig build test-bootlog`: meant to compare the boot log with the reference
+  kernel's up to the kernel window. *Correction (found in M3):* both QEMU
+  runs saved their log to the same file, so the tool compared one log with
+  itself and this check proved nothing in M2. Fixed in M3, where the real
+  comparison (which covers this range) passes.
 - Struct layouts (`user_context_t`, `tss_io_t`, the per-CPU GDT/IDT/TSS
   block) are asserted against sizes and offsets from the reference kernel's
   debug info.
@@ -304,12 +309,100 @@ Findings and differences from upstream:
   asm operand passed the address of a pointer rather than the value
   (`ldmxcsr` faulted), so memory operands go through a register.
 
-**M3. Object model and boot.** CNodes, CDT, untyped retype, TCBs, endpoints,
-notifications, the scheduler, and the boot code that creates the root CNode,
-untypeds, bootinfo frame, initial thread and its address space. *Check: the
-stub root task from M0 runs in user mode on zeL4.*
+**M3. Object model and boot.** Kernel object layouts (TCB, CTE, CNode,
+endpoint, notification, page tables, ASID pools), CDT insertion, the
+scheduler and thread switch, and the boot code that creates the root CNode,
+untypeds, bootinfo frame, initial thread and its address space. The stub
+prints through the debug syscalls, so M3 also brings syscall entry, the debug
+calls `SysDebugPutChar` and `SysDebugHalt`, and the sysret exit path. *Check:
+the stub root task from M0 runs in user mode on zeL4; the boot log matches
+the reference through the stub's output; a root task that dumps the bootinfo
+frame prints the same on both kernels.*
 
-**M4. Syscalls and IPC.** Syscall entry and decode, invocation handling, IPC
+Moved to M4 (changed during M3): untyped retype, endpoint and notification
+operations, CDT deletion and revocation, and CNode operations. Only
+invocations reach them, so nothing can exercise them before M4's decode path.
+
+*Status: done.* zeL4 creates the root task the way upstream does: free
+memory and the root server objects, the root CNode and its initial caps, IRQ
+states, the bootinfo frame and extra bootinfo (ACPI RSDP, Multiboot memory
+map, TSC frequency), the initial address space and ASID pool, the idle and
+initial threads, and the untypeds. Then `schedule()` and `activateThread()`
+enter the root task. Syscalls come in through upstream's entry stub; the
+debug calls run through `slowpath` and `handleUnknownSyscall`, and return by
+sysret. Timer interrupts drive `timerTick` and the scheduler. Checks:
+- `zig build test-kernel`: on all four CPU models, the stub prints its
+  marker, and `user/bidump` dumps its bootinfo and then spins for about
+  100 ms (some 50 timer interrupts taken in ring 3, 10 timeslice expiries,
+  each a reschedule). It checks that FS base, a general register and an AVX
+  register survive. zeL4's halt report then adds a line (after everything
+  upstream prints) with the number of timer ticks taken in user threads and
+  the kernel stack high water; the test requires a nonzero tick count. This
+  passes under KVM and the emulator, in Debug and ReleaseSafe;
+  `test-ref-cpus` runs the same images on the reference kernel.
+- `zig build test-bootlog`: with each root task, both kernels' output
+  matches line for line from the first boot message to the halt report.
+  This covers 53 lines with the stub and 179 with bidump, and includes the
+  whole bootinfo dump. The halt report prints the kernel-entry record
+  (`Unknown syscall, word: 65`) and the root TCB's address, so entry
+  tracking, the CSpace lookup it does and the placement of the root server
+  objects all match too. What is masked: the end of the reserved region
+  (the two kernel images differ in size), and the RAM untypeds covering
+  the images' memory, i.e. those below the first address where both
+  kernels' RAM untypeds coincide (8 MiB here). The masked untypeds are
+  still checked for shape: that address must not be above the next power
+  of two over both images, and in each log the masked untypeds must be one
+  contiguous run from the image base (the reusable boot part) and one
+  contiguous run from the end of the images up to that address. A planted
+  change to an unmasked line fails the comparison.
+- Layouts of `tcb_t`, `cte_t`, `debug_tcb_t`, the bootinfo frame and the
+  extra-bootinfo memory map are asserted against the reference kernel's
+  debug info (pahole).
+- Every kernel function is semantically analysed even if nothing calls it
+  yet (`kernel/kernel.zig`), so code waiting for M4 is at least type-checked.
+
+Findings and differences from upstream:
+- The M2 boot-log comparison was vacuous (see the M2 correction): Zig runs
+  steps with side effects in one shared output directory, so outputs need
+  distinct names.
+- Kernel stack high water: 7.2 KiB in Debug, 1.4 KiB in ReleaseSafe, of
+  16 KiB.
+- Globals that upstream leaves to zeroed BSS (kernel page tables,
+  descriptor tables, the IRQ state table, the idle TCB) are zero-initialised
+  explicitly; as `undefined` they only happened to work.
+- zeL4's boot code lives in `.text`, not upstream's reclaimable `.boot`
+  section, so less memory is returned to the root task after boot. Only
+  boot-time content (32-bit entry, boot stack and page tables, `_entry_64`)
+  lies below `ki_boot_end`.
+- `userError` reports zeL4's function name and line, not upstream's, so
+  its messages will differ from the reference's (M4 must mask them).
+- `user_fpu_state_t` must not be aligned as a type: in C it is not, and
+  aligning it to 64 rounds `tcb_t` up to 1216 bytes (upstream: 1176), which
+  the layout asserts caught.
+- The bidump's AVX check first failed on both kernels: the test passed
+  Zig's `"m"` operand, which gives the address of a pointer (as in M2).
+
+Not ported yet, failing loudly where reachable: `deriveCap` of untyped caps
+(needs CDT queries, M4), IRQ signal delivery, the real system calls, user
+faults, unknown-syscall traps and the remaining debug syscalls (M4). The
+reference kernel's VBE path panics in zeL4 (QEMU's Multiboot loader passes
+no VBE information).
+
+Limits:
+- There is only one thread, so thread switching between different threads
+  and FPU ownership changes are not exercised yet; `switchToThread` only
+  ever picks the root task again.
+- The idle thread never runs in the M3 tests (the root task runs until it
+  halts), so interrupts from the idle thread, the iret return to ring 0 and
+  the `fpuDisabled` path lost the coverage M2 gave them, until M4's first
+  blocking call.
+- The masked RAM untypeds are checked only for shape, not compared.
+- The GP-fault return of `x86_rdmsr_safe` (used by `tsc_init`) is never
+  taken: only the emulator's Skylake-Client reads the MSR, and it returns 0
+  without faulting, so the TSC is calibrated with the PIT everywhere.
+
+**M4. Syscalls and IPC.** Syscall entry and decode, invocation handling,
+untyped retype, CNode operations, CDT deletion and revocation, IPC
 send/receive/call/reply, fault delivery, cap transfer, IRQ handler caps
 including MSI, x86 vspace and I/O port invocations, FPU switching, domain
 scheduler. *Check: `user/tests` output is identical on zeL4 and the C kernel.*

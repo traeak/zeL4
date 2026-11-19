@@ -16,6 +16,8 @@ const s = @import("structures");
 const t = @import("../../../types.zig");
 const hw = @import("../../../plat/pc99/hardware.zig");
 const m = @import("../machine.zig");
+const st = @import("../../../object/structures.zig");
+const ms = @import("../../../model/statedata.zig");
 
 // ---- registers (enum _register) ----
 
@@ -52,8 +54,10 @@ pub const n_contextRegisters = 24;
 
 pub const MIN_FPU_ALIGNMENT = 64;
 
+/// Not aligned as a type (as in C): TCB placement gives the alignment
+/// XSAVE needs, and x86KSnullFpuState is aligned explicitly.
 pub const user_fpu_state_t = extern struct {
-    state: [config.xsave_size]u8 align(MIN_FPU_ALIGNMENT),
+    state: [config.xsave_size]u8,
 };
 
 pub const user_context_t = extern struct {
@@ -65,17 +69,12 @@ pub const arch_tcb_t = extern struct {
     tcbContext: user_context_t,
 };
 
-/// The start of seL4's tcb_t. M2 needs only the architecture part, which is
-/// where the trap entry code saves registers; M3 adds the remaining fields.
-pub const tcb_t = extern struct {
-    tcbArch: arch_tcb_t,
-};
+pub const tcb_t = st.tcb_t;
 
 comptime {
     // Reference kernel: ptype /o user_context_t, struct tcb.
     std.debug.assert(@sizeOf(user_context_t) == 1024);
     std.debug.assert(@offsetOf(user_context_t, "registers") == 832);
-    std.debug.assert(@offsetOf(tcb_t, "tcbArch") == 0);
 }
 
 pub inline fn setRegister(tcb: *tcb_t, reg: usize, v: t.word_t) void {
@@ -131,14 +130,17 @@ comptime {
     std.debug.assert(@sizeOf(x86_arch_global_state_t) == 12480);
 }
 
-pub var x86KSGlobalState: [config.max_num_nodes]x86_arch_global_state_t align(config.cache_ln_sz) = undefined;
+pub var x86KSGlobalState: [config.max_num_nodes]x86_arch_global_state_t align(config.cache_ln_sz) = std.mem.zeroes([config.max_num_nodes]x86_arch_global_state_t);
 
 // ---- kernel page tables ----
+//
+// Upstream relies on these (and the descriptor tables above, and the IRQ
+// state below) starting zeroed in BSS; zeL4 says so explicitly.
 
-pub export var x64KSKernelPML4: [t.BIT(t.PML4_INDEX_BITS)]s.pml4e_t align(4096) = undefined;
-pub var x64KSKernelPDPT: [t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t align(4096) = undefined;
-pub var x64KSKernelPD: [t.BIT(t.PD_INDEX_BITS)]s.pde_t align(4096) = undefined;
-pub var x64KSKernelPT: [t.BIT(t.PT_INDEX_BITS)]s.pte_t align(4096) = undefined;
+pub export var x64KSKernelPML4: [t.BIT(t.PML4_INDEX_BITS)]s.pml4e_t align(4096) = std.mem.zeroes([t.BIT(t.PML4_INDEX_BITS)]s.pml4e_t);
+pub var x64KSKernelPDPT: [t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t align(4096) = std.mem.zeroes([t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t);
+pub var x64KSKernelPD: [t.BIT(t.PD_INDEX_BITS)]s.pde_t align(4096) = std.mem.zeroes([t.BIT(t.PD_INDEX_BITS)]s.pde_t);
+pub var x64KSKernelPT: [t.BIT(t.PT_INDEX_BITS)]s.pte_t align(4096) = std.mem.zeroes([t.BIT(t.PT_INDEX_BITS)]s.pte_t);
 
 /// Where the CPU pushes the interrupt frame (TSS IST1 points at index
 /// IRQ_STACK_SIZE); the trap stubs and restore_user_context address it by name.
@@ -154,13 +156,18 @@ pub var x86KScurInterrupt: i64 = hw.int_invalid;
 pub export var x86KSPendingInterrupt: i64 = hw.int_invalid;
 pub var x86KScacheLineSizeBits: u32 = 0;
 
-// ---- threads ----
+// ---- other x86 state ----
 
-/// The thread whose context the trap stubs save into (seL4 ksCurThread).
-pub export var ksCurThread: *tcb_t = undefined;
+pub var x86KSASIDTable: [st.nASIDPools]?*st.asid_pool_t = @splat(null);
+pub var x86KSCurrentFSBase: t.word_t = 0;
+pub var x86KSCurrentGSBase: t.word_t = 0;
+/// Where a GP fault in x86_rdmsr_safe returns to (0: not in one).
+pub export var x86KSGPExceptReturnTo: t.word_t = 0;
+pub var x86KSnullFpuState: user_fpu_state_t align(MIN_FPU_ALIGNMENT) = undefined;
+pub var x86KSIRQState: [hw.maxIRQ + 1]s.x86_irq_state_t = std.mem.zeroes([hw.maxIRQ + 1]s.x86_irq_state_t);
+pub var x86KSAllocatedIOPorts: [65536 / 64]t.word_t = @splat(0);
 
-/// Idle thread storage (seL4 ksIdleThreadTCB), in its own section as upstream.
-pub var ksIdleThreadTCB: tcb_t align(1024) linksection("._idle_thread") = undefined;
+// ---- the idle thread ----
 
 // The idle loop: runs in ring 0 with interrupts enabled. Defined in
 // assembly so it has no stack frame (its RSP is 0, which is how the trap
@@ -174,25 +181,14 @@ comptime {
         \\    jmp 1b
     );
 }
-extern fn idle_thread() callconv(.naked) void;
+pub extern fn idle_thread() callconv(.naked) noreturn;
 
 /// Arch_configureIdleThread.
-pub fn configureIdleThread(tcb: *tcb_t) void {
-    tcb.* = std.mem.zeroes(tcb_t);
+pub fn Arch_configureIdleThread(tcb: *tcb_t) void {
     setRegister(tcb, FLAGS, m.FLAGS_USER_DEFAULT);
     setRegister(tcb, NextIP, @intFromPtr(&idle_thread));
     setRegister(tcb, CS, SEL_CS_0);
     setRegister(tcb, SS, SEL_DS_0);
     // RSP 0 marks an interrupt as coming from the idle thread (see traps.zig).
     setRegister(tcb, RSP, 0);
-    // Error 0 selects the iret exit path rather than sysret.
-    setRegister(tcb, Error, 0);
-}
-
-/// M2: make the idle thread current. boot_sys returns into
-/// restore_user_context, which enters it. Replaced by schedule() and
-/// activateThread() in M3.
-pub fn idleStart() void {
-    configureIdleThread(&ksIdleThreadTCB);
-    ksCurThread = &ksIdleThreadTCB;
 }

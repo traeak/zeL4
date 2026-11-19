@@ -388,3 +388,262 @@ pub fn init_pat_msr() bool {
     m.x86_wrmsr(m.IA32_PAT_MSR, (@as(u64, pat.words[1]) << 32) | pat.words[0]);
     return true;
 }
+
+// ---- the initial thread's address space (boot code) ----
+//
+// Ported from seL4 src/arch/x86/64/kernel/vspace.c and
+// src/arch/x86/kernel/vspace.c (write_it_asid_pool, findVSpaceForASID).
+
+const sel4 = @import("../../../api/sel4.zig");
+const st = @import("../../../object/structures.zig");
+const f = @import("../../../api/failures.zig");
+
+/// The initial thread's ASID.
+pub const IT_ASID: st.asid_t = 1;
+
+inline fn tableAt(comptime T: type, pptr: t.pptr_t) *[512]T {
+    return @ptrFromInt(pptr);
+}
+
+pub fn map_it_frame_cap(pd_cap: st.cap_t, frame_cap: st.cap_t) void {
+    const pml4 = tableAt(s.pml4e_t, st.pptr_of_cap(pd_cap));
+    const vptr = frame_cap.frame_cap_get_capFMappedAddress();
+    const pptr = frame_cap.frame_cap_get_capFBasePtr();
+
+    std.debug.assert(frame_cap.frame_cap_get_capFMapType() == st.X86_MappingVSpace);
+    std.debug.assert(frame_cap.frame_cap_get_capFMappedASID() != st.asidInvalid);
+    const pml4e = &pml4[t.GET_PML4_INDEX(vptr)];
+    std.debug.assert(pml4e.ptr_get_present() != 0);
+    const pdpte = &tableAt(s.pdpte_t, hw.paddr_to_pptr(pml4e.ptr_get_pdpt_base_address()))[t.GET_PDPT_INDEX(vptr)];
+    std.debug.assert(pdpte.pdpte_pd_ptr_get_present() != 0);
+    const pde = &tableAt(s.pde_t, hw.paddr_to_pptr(pdpte.pdpte_pd_ptr_get_pd_base_address()))[t.GET_PD_INDEX(vptr)];
+    std.debug.assert(pde.pde_pt_ptr_get_present() != 0);
+    const pt = tableAt(s.pte_t, hw.paddr_to_pptr(pde.pde_pt_ptr_get_pt_base_address()));
+    pt[t.GET_PT_INDEX(vptr)] = s.pte_t.new(
+        0, // xd
+        hw.pptr_to_paddr(pptr), // page_base_address
+        0, // global
+        0, // pat
+        0, // dirty
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        1, // super_user
+        1, // read_write
+        1, // present
+    );
+}
+
+fn map_it_pdpt_cap(vspace_cap: st.cap_t, pdpt_cap: st.cap_t) void {
+    const pml4 = tableAt(s.pml4e_t, st.pptr_of_cap(vspace_cap));
+    const pdpt = pdpt_cap.pdpt_cap_get_capPDPTBasePtr();
+    const vptr = pdpt_cap.pdpt_cap_get_capPDPTMappedAddress();
+    std.debug.assert(pdpt_cap.pdpt_cap_get_capPDPTIsMapped() != 0);
+    pml4[t.GET_PML4_INDEX(vptr)] = s.pml4e_t.new(
+        0, // xd
+        hw.pptr_to_paddr(pdpt), // pdpt_base_address
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        1, // super_user
+        1, // read_write
+        1, // present
+    );
+}
+
+fn map_it_pd_cap(vspace_cap: st.cap_t, pd_cap: st.cap_t) void {
+    const pml4 = tableAt(s.pml4e_t, st.pptr_of_cap(vspace_cap));
+    const pd = pd_cap.page_directory_cap_get_capPDBasePtr();
+    const vptr = pd_cap.page_directory_cap_get_capPDMappedAddress();
+    std.debug.assert(pd_cap.page_directory_cap_get_capPDIsMapped() != 0);
+    const pml4e = &pml4[t.GET_PML4_INDEX(vptr)];
+    std.debug.assert(pml4e.ptr_get_present() != 0);
+    const pdpt = tableAt(s.pdpte_t, hw.paddr_to_pptr(pml4e.ptr_get_pdpt_base_address()));
+    pdpt[t.GET_PDPT_INDEX(vptr)] = s.pdpte_t.pdpte_pd_new(
+        0, // xd
+        hw.pptr_to_paddr(pd), // pd_base_address
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        1, // super_user
+        1, // read_write
+        1, // present
+    );
+}
+
+fn map_it_pt_cap(vspace_cap: st.cap_t, pt_cap: st.cap_t) void {
+    const pml4 = tableAt(s.pml4e_t, st.pptr_of_cap(vspace_cap));
+    const pt = pt_cap.page_table_cap_get_capPTBasePtr();
+    const vptr = pt_cap.page_table_cap_get_capPTMappedAddress();
+    std.debug.assert(pt_cap.page_table_cap_get_capPTIsMapped() != 0);
+    const pml4e = &pml4[t.GET_PML4_INDEX(vptr)];
+    std.debug.assert(pml4e.ptr_get_present() != 0);
+    const pdpte = &tableAt(s.pdpte_t, hw.paddr_to_pptr(pml4e.ptr_get_pdpt_base_address()))[t.GET_PDPT_INDEX(vptr)];
+    std.debug.assert(pdpte.pdpte_pd_ptr_get_present() != 0);
+    const pd = tableAt(s.pde_t, hw.paddr_to_pptr(pdpte.pdpte_pd_ptr_get_pd_base_address()));
+    pd[t.GET_PD_INDEX(vptr)] = s.pde_t.pde_pt_new(
+        0, // xd
+        hw.pptr_to_paddr(pt), // pt_base_address
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        1, // super_user
+        1, // read_write
+        1, // present
+    );
+}
+
+fn create_it_pdpt_cap(vspace_cap: st.cap_t, pptr: t.pptr_t, vptr: t.vptr_t, asid: st.asid_t) st.cap_t {
+    const cap = st.cap_t.pdpt_cap_new(asid, pptr, 1, vptr);
+    map_it_pdpt_cap(vspace_cap, cap);
+    return cap;
+}
+
+fn create_it_pd_cap(vspace_cap: st.cap_t, pptr: t.pptr_t, vptr: t.vptr_t, asid: st.asid_t) st.cap_t {
+    const cap = st.cap_t.page_directory_cap_new(asid, pptr, 1, vptr);
+    map_it_pd_cap(vspace_cap, cap);
+    return cap;
+}
+
+fn create_it_pt_cap(vspace_cap: st.cap_t, pptr: t.pptr_t, vptr: t.vptr_t, asid: st.asid_t) st.cap_t {
+    const cap = st.cap_t.page_table_cap_new(asid, pptr, 1, vptr);
+    map_it_pt_cap(vspace_cap, cap);
+    return cap;
+}
+
+/// The number of paging structures needed to cover the initial thread's
+/// region (seL4 arch_get_n_paging).
+pub fn arch_get_n_paging(it_v_reg: t.v_region_t) t.word_t {
+    var n = kboot.get_n_paging(it_v_reg, t.PD_INDEX_OFFSET);
+    n += kboot.get_n_paging(it_v_reg, t.PDPT_INDEX_OFFSET);
+    n += kboot.get_n_paging(it_v_reg, t.PML4_INDEX_OFFSET);
+    return n;
+}
+
+pub fn create_it_address_space(root_cnode_cap: st.cap_t, it_v_reg: t.v_region_t) st.cap_t {
+    const slot_pos_before = kboot.ndks_boot.slot_pos_cur;
+    copyGlobalMappings(tableAt(s.pml4e_t, kboot.rootserver.vspace));
+    const vspace_cap = st.cap_t.pml4_cap_new(
+        IT_ASID, // capPML4MappedASID
+        kboot.rootserver.vspace, // capPML4BasePtr
+        1, // capPML4IsMapped
+    );
+    kboot.write_slot(st.SLOT_PTR(st.pptr_of_cap(root_cnode_cap), sel4.seL4_CapInitThreadVSpace), vspace_cap);
+
+    // Create any PDPTs needed for the user land image.
+    var vptr = t.ROUND_DOWN(it_v_reg.start, t.PML4_INDEX_OFFSET);
+    while (vptr < it_v_reg.end) : (vptr += t.BIT(t.PML4_INDEX_OFFSET)) {
+        if (!kboot.provide_cap(root_cnode_cap, create_it_pdpt_cap(vspace_cap, kboot.it_alloc_paging(), vptr, IT_ASID))) {
+            return st.cap_t.null_cap_new();
+        }
+    }
+    // Create any PDs needed for the user land image.
+    vptr = t.ROUND_DOWN(it_v_reg.start, t.PDPT_INDEX_OFFSET);
+    while (vptr < it_v_reg.end) : (vptr += t.BIT(t.PDPT_INDEX_OFFSET)) {
+        if (!kboot.provide_cap(root_cnode_cap, create_it_pd_cap(vspace_cap, kboot.it_alloc_paging(), vptr, IT_ASID))) {
+            return st.cap_t.null_cap_new();
+        }
+    }
+    // Create any PTs needed for the user land image.
+    vptr = t.ROUND_DOWN(it_v_reg.start, t.PD_INDEX_OFFSET);
+    while (vptr < it_v_reg.end) : (vptr += t.BIT(t.PD_INDEX_OFFSET)) {
+        if (!kboot.provide_cap(root_cnode_cap, create_it_pt_cap(vspace_cap, kboot.it_alloc_paging(), vptr, IT_ASID))) {
+            return st.cap_t.null_cap_new();
+        }
+    }
+
+    kboot.ndks_boot.bi_frame.userImagePaging = .{ .start = slot_pos_before, .end = kboot.ndks_boot.slot_pos_cur };
+    return vspace_cap;
+}
+
+/// Copy the kernel's mappings into a new top-level table.
+pub fn copyGlobalMappings(new_vspace: *[512]s.pml4e_t) void {
+    // Without SMP there is no TLB bitmap, so TLBBITMAP_PPTR is PPTR_BASE.
+    var i = t.GET_PML4_INDEX(hw.PPTR_BASE);
+    while (i < t.BIT(t.PML4_INDEX_BITS)) : (i += 1) {
+        new_vspace[i] = sd.x64KSKernelPML4[i];
+    }
+}
+
+fn create_it_frame_cap(pptr: t.pptr_t, vptr: t.vptr_t, asid: st.asid_t, use_large: bool, map_type: t.word_t) st.cap_t {
+    const frame_size: t.word_t = if (use_large) st.X86_LargePage else st.X86_SmallPage;
+    return st.cap_t.frame_cap_new(
+        asid, // capFMappedASID
+        pptr, // capFBasePtr
+        frame_size, // capFSize
+        map_type, // capFMapType
+        vptr, // capFMappedAddress
+        st.VMReadWrite, // capFVMRights
+        0, // capFIsDevice
+    );
+}
+
+pub fn create_unmapped_it_frame_cap(pptr: t.pptr_t, use_large: bool) st.cap_t {
+    return create_it_frame_cap(pptr, 0, st.asidInvalid, use_large, st.X86_MappingNone);
+}
+
+pub fn create_mapped_it_frame_cap(vspace_cap: st.cap_t, pptr: t.pptr_t, vptr: t.vptr_t, asid: st.asid_t, use_large: bool, executable: bool) st.cap_t {
+    _ = executable;
+    const cap = create_it_frame_cap(pptr, vptr, asid, use_large, st.X86_MappingVSpace);
+    map_it_frame_cap(vspace_cap, cap);
+    return cap;
+}
+
+pub fn write_it_asid_pool(it_ap_cap: st.cap_t, it_vspace_cap: st.cap_t) void {
+    const ap: *st.asid_pool_t = @ptrFromInt(st.pptr_of_cap(it_ap_cap));
+    ap.array[st.ASID_LOW(IT_ASID)] = s.asid_map_t.asid_map_vspace_new(st.pptr_of_cap(it_vspace_cap));
+    sd.x86KSASIDTable[st.ASID_HIGH(IT_ASID)] = ap;
+}
+
+// ---- ASIDs and the current VM root ----
+
+pub fn findMapForASID(asid: st.asid_t) s.asid_map_t {
+    const poolPtr = sd.x86KSASIDTable[st.ASID_HIGH(asid)] orelse return s.asid_map_t.asid_map_none_new();
+    return poolPtr.array[st.ASID_LOW(asid)];
+}
+
+pub const findVSpaceForASID_ret_t = struct {
+    status: f.exception_t,
+    vspace_root: ?*[512]s.pml4e_t,
+};
+
+pub fn findVSpaceForASID(asid: st.asid_t) findVSpaceForASID_ret_t {
+    const asid_map = findMapForASID(asid);
+    if (asid_map.get_type() != .asid_map_vspace) {
+        f.current_lookup_fault = s.lookup_fault_t.invalid_root_new();
+        return .{ .status = .EXCEPTION_LOOKUP_FAULT, .vspace_root = null };
+    }
+    return .{ .status = .EXCEPTION_NONE, .vspace_root = @ptrFromInt(asid_map.asid_map_vspace_get_vspace_root()) };
+}
+
+pub fn getCurrentUserCR3() s.cr3_t {
+    return sd.x64KSCurrentCR3;
+}
+
+pub fn setCurrentUserCR3(cr3: s.cr3_t) void {
+    setCurrentCR3(cr3, 1);
+}
+
+pub fn setCurrentUserVSpaceRoot(addr: t.paddr_t, pcid: t.word_t) void {
+    setCurrentVSpaceRoot(addr, pcid);
+}
+
+/// Switch to `tcb`'s address space, or to the kernel's if it has no valid one.
+pub fn setVMRoot(tcb: *st.tcb_t) void {
+    const threadRoot = st.TCB_PTR_CTE_PTR(tcb, st.tcbVTable).cap;
+    if (threadRoot.get_capType() != .pml4_cap or threadRoot.pml4_cap_get_capPML4IsMapped() == 0) {
+        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(&sd.x64KSKernelPML4), 0);
+        return;
+    }
+    const pml4: *[512]s.pml4e_t = @ptrFromInt(threadRoot.pml4_cap_get_capPML4BasePtr());
+    const asid = threadRoot.pml4_cap_get_capPML4MappedASID();
+    const find_ret = findVSpaceForASID(asid);
+    if (find_ret.status != .EXCEPTION_NONE or find_ret.vspace_root != pml4) {
+        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(&sd.x64KSKernelPML4), 0);
+        return;
+    }
+    const cr3 = makeCR3(hw.pptr_to_paddr(@intFromPtr(pml4)), asid);
+    if (getCurrentUserCR3().words[0] != cr3.words[0]) {
+        setCurrentUserCR3(cr3);
+    }
+}

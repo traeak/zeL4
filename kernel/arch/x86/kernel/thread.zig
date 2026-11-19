@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// x86 thread switching and register-set helpers. Ported from seL4
+// src/arch/x86/kernel/thread.c, src/arch/x86/64/kernel/thread.c,
+// src/arch/x86/machine/registerset.c, src/arch/x86/64/machine/registerset.c
+// and src/arch/x86/machine/hardware.c (getRestartPC, setNextPC):
+//   Copyright 2014, General Dynamics C4 Systems
+//   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
+
+const config = @import("config");
+const t = @import("../../../types.zig");
+const st = @import("../../../object/structures.zig");
+const ks = @import("../../../model/statedata.zig");
+const sd = @import("../model/statedata.zig");
+const m = @import("../machine.zig");
+const vspace = @import("vspace.zig");
+const afpu = @import("../machine/fpu.zig");
+
+const tcb_t = st.tcb_t;
+
+comptime {
+    if (!config.kernel_x86_ibrs_none) @compileError("only KERNEL_X86_IBRS=ibrs_none is ported");
+}
+
+pub const Arch_configureIdleThread = sd.Arch_configureIdleThread;
+
+pub fn Arch_switchToThread(tcb: *tcb_t) void {
+    vspace.setVMRoot(tcb);
+    // IBPB and RSB flushing on context switch are not configured.
+}
+
+pub fn Arch_switchToIdleThread() void {
+    // Force the idle thread to run on the kernel page table.
+    vspace.setVMRoot(ks.ksIdleThread);
+}
+
+pub fn Arch_activateIdleThread(tcb: *tcb_t) void {
+    _ = tcb;
+}
+
+pub fn Arch_prepareNextDomain() void {}
+
+pub fn Arch_prepareSetDomain(tcb: *tcb_t, dom: st.dom_t) void {
+    _ = tcb;
+    _ = dom;
+}
+
+pub fn getRestartPC(thread: *const tcb_t) t.word_t {
+    return sd.getRegister(thread, sd.FaultIP);
+}
+
+pub fn setNextPC(thread: *tcb_t, v: t.word_t) void {
+    sd.setRegister(thread, sd.NextIP, v);
+}
+
+fn Mode_initContext(context: *sd.user_context_t) void {
+    for ([_]usize{ sd.RAX, sd.RBX, sd.RCX, sd.RDX, sd.RSI, sd.RDI, sd.RBP, sd.R8, sd.R9, sd.R10, sd.R11, sd.R12, sd.R13, sd.R14, sd.R15, sd.RSP }) |r| {
+        context.registers[r] = 0;
+    }
+}
+
+pub fn Arch_initContext(context: *sd.user_context_t) void {
+    Mode_initContext(context);
+    context.registers[sd.FS_BASE] = 0;
+    context.registers[sd.GS_BASE] = 0;
+    context.registers[sd.Error] = 0;
+    context.registers[sd.FaultIP] = 0;
+    context.registers[sd.NextIP] = 0; // overwritten by setNextPC() later on
+    context.registers[sd.CS] = sd.SEL_CS_3;
+    context.registers[sd.FLAGS] = m.FLAGS_USER_DEFAULT;
+    context.registers[sd.SS] = sd.SEL_DS_3;
+    afpu.Arch_initFpuContext(context);
+}

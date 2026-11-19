@@ -9,7 +9,14 @@
 //     p_start=, p_end=, from=, to= values) are replaced with '*';
 //   - "Kernel loaded to:" (the image itself) is dropped;
 //   - upstream's microarchitecture warning, which zeL4 does not port (it only
-//     knows Intel model numbers; zeL4 targets x86-64-v3), is dropped.
+//     knows Intel model numbers; zeL4 targets x86-64-v3), is dropped;
+//   - the end of each reserved region (the kernel and root task images) is
+//     replaced with '*';
+//   - from a bootinfo dump (user/bidump), the RAM untypeds that cover the
+//     kernel images' memory are dropped: those below the first address, at
+//     or above both logs' reserved regions, where both logs have a RAM
+//     untyped. The remaining untypeds lose their indices, and the untyped
+//     and empty slot regions' shared bound is replaced with '*'.
 //
 // Usage: bootlog-diff <end-marker> <reference.log> <zel4.log>
 
@@ -41,6 +48,147 @@ fn normalize(arena: std.mem.Allocator, line: []const u8) !?[]const u8 {
         }
         try out.append(arena, line[i]);
         i += 1;
+    }
+    return out.items;
+}
+
+const PPTR_BASE: u64 = 0xffffff8000000000;
+
+/// The highest end, as a physical address, of the reserved regions listed
+/// after "Reserved virt address space regions:" (before normalisation).
+fn reservedEnd(lines: []const []const u8) ?u64 {
+    var in_list = false;
+    var end: ?u64 = null;
+    for (lines) |l| {
+        if (std.mem.startsWith(u8, l, "Reserved virt address space regions:")) {
+            in_list = true;
+            continue;
+        }
+        if (!in_list) continue;
+        const t = std.mem.trim(u8, l, " ");
+        if (t.len < 2 or t[0] != '[') break;
+        const dots = std.mem.indexOf(u8, t, "..") orelse break;
+        const close = std.mem.indexOfScalar(u8, t, ')') orelse break;
+        const e = std.fmt.parseInt(u64, t[dots + 2 .. close], 16) catch break;
+        end = @max(end orelse 0, e -% PPTR_BASE);
+    }
+    return end;
+}
+
+const Untyped = struct { paddr: u64, size_bits: u6, ram: bool };
+
+/// Parse "untyped N: paddr=0x... sizeBits=S ram|device".
+fn parseUntyped(l: []const u8) ?Untyped {
+    if (!std.mem.startsWith(u8, l, "untyped ")) return null;
+    const p = std.mem.indexOf(u8, l, "paddr=0x") orelse return null;
+    const rest = l[p + "paddr=0x".len ..];
+    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+    const paddr = std.fmt.parseInt(u64, rest[0..sp], 16) catch return null;
+    const sb = std.mem.indexOf(u8, l, "sizeBits=") orelse return null;
+    const sb_rest = l[sb + "sizeBits=".len ..];
+    const sb_end = std.mem.indexOfScalar(u8, sb_rest, ' ') orelse return null;
+    const size_bits = std.fmt.parseInt(u6, sb_rest[0..sb_end], 10) catch return null;
+    return .{ .paddr = paddr, .size_bits = size_bits, .ram = std.mem.endsWith(u8, l, " ram") };
+}
+
+/// Drop the RAM untypeds that depend on the kernel image sizes, strip
+/// untyped indices, and mask the untyped/empty slot bound (see the header).
+fn normalizeUntypeds(arena: std.mem.Allocator, a: *[]const []const u8, b: *[]const []const u8) !void {
+    const ea = reservedEnd(a.*) orelse return;
+    const eb = reservedEnd(b.*) orelse return;
+    const lo = @max(ea, eb);
+    // The first RAM untyped address >= lo present in both logs.
+    var threshold: ?u64 = null;
+    for (a.*) |la| {
+        const ua = parseUntyped(la) orelse continue;
+        if (!ua.ram or ua.paddr < lo) continue;
+        for (b.*) |lb| {
+            const ub = parseUntyped(lb) orelse continue;
+            if (ub.ram and ub.paddr == ua.paddr) {
+                threshold = @min(threshold orelse ua.paddr, ua.paddr);
+                break;
+            }
+        }
+    }
+    const any_untyped = for (a.*) |l| {
+        if (parseUntyped(l) != null) break true;
+    } else false;
+    if (!any_untyped) return;
+    const th = threshold orelse return error.NoCommonRamUntyped;
+    // Size-aligned chunks cannot straddle the next power of two above both
+    // images, so both decompositions agree from there at the latest: a higher
+    // threshold means a real difference is being masked.
+    if (th > std.math.ceilPowerOfTwoAssert(u64, lo)) return error.UntypedMaskTooHigh;
+    try checkDropped(a.*, ea, th);
+    try checkDropped(b.*, eb, th);
+    for ([_]*[]const []const u8{ a, b }) |lines| {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (lines.*) |l| {
+            if (parseUntyped(l)) |u| {
+                if (u.ram and u.paddr < th) continue;
+                const colon = std.mem.indexOfScalar(u8, l, ':').?;
+                try out.append(arena, try std.fmt.allocPrint(arena, "untyped:{s}", .{l[colon + 1 ..]}));
+            } else if (std.mem.startsWith(u8, l, "untyped=[")) {
+                const dots = std.mem.indexOf(u8, l, "..").?;
+                try out.append(arena, try std.fmt.allocPrint(arena, "{s}..*)", .{l[0..dots]}));
+            } else if (std.mem.startsWith(u8, l, "empty=[")) {
+                const dots = std.mem.indexOf(u8, l, "..").?;
+                try out.append(arena, try std.fmt.allocPrint(arena, "empty=[*{s}", .{l[dots..]}));
+            } else {
+                try out.append(arena, l);
+            }
+        }
+        lines.* = out.items;
+    }
+}
+
+/// The physical address where the kernel image is loaded (seL4
+/// KERNEL_ELF_PADDR_BASE on pc99).
+const KERNEL_ELF_PADDR_BASE: u64 = 0x100000;
+
+/// The RAM untypeds dropped from one log must still have the expected shape:
+/// below its reserved end, the reusable boot part of the kernel image, one
+/// contiguous run from KERNEL_ELF_PADDR_BASE; at or above it, free memory, one
+/// contiguous run ending exactly at the threshold.
+fn checkDropped(lines: []const []const u8, reserved_end: u64, threshold: u64) !void {
+    var boot_next: u64 = KERNEL_ELF_PADDR_BASE;
+    var free_next: ?u64 = null;
+    for (lines) |l| {
+        const u = parseUntyped(l) orelse continue;
+        if (!u.ram or u.paddr >= threshold) continue;
+        const end = u.paddr + (@as(u64, 1) << u.size_bits);
+        if (u.paddr < reserved_end) {
+            if (u.paddr != boot_next or end > reserved_end) return error.BootUntypedsNotContiguous;
+            boot_next = end;
+        } else {
+            if (free_next) |n| if (u.paddr != n) return error.FreeUntypedsNotContiguous;
+            free_next = end;
+        }
+    }
+    if (free_next) |n| if (n != threshold) return error.FreeUntypedsDoNotReachThreshold;
+}
+
+/// Mask the ends of the reserved regions (the kernel and root task images).
+fn maskReserved(arena: std.mem.Allocator, lines: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var in_list = false;
+    for (lines) |l| {
+        if (std.mem.startsWith(u8, l, "Reserved virt address space regions:")) {
+            in_list = true;
+            try out.append(arena, l);
+            continue;
+        }
+        if (in_list) {
+            const t = std.mem.trim(u8, l, " ");
+            if (t.len > 0 and t[0] == '[') {
+                if (std.mem.indexOf(u8, l, "..")) |dots| {
+                    try out.append(arena, try std.fmt.allocPrint(arena, "{s}..*)", .{l[0..dots]}));
+                    continue;
+                }
+            }
+            in_list = false;
+        }
+        try out.append(arena, l);
     }
     return out.items;
 }
@@ -90,14 +238,21 @@ pub fn main(init: std.process.Init) !u8 {
     const cwd = std.Io.Dir.cwd();
     const ref_text = try cwd.readFileAlloc(init.io, args[2], arena, .limited(16 << 20));
     const zel_text = try cwd.readFileAlloc(init.io, args[3], arena, .limited(16 << 20));
-    const ref = extract(arena, ref_text, args[1]) catch |err| {
+    var ref = extract(arena, ref_text, args[1]) catch |err| {
         std.debug.print("bootlog-diff: reference log: {s}\n", .{@errorName(err)});
         return 1;
     };
-    const zel = extract(arena, zel_text, args[1]) catch |err| {
+    var zel = extract(arena, zel_text, args[1]) catch |err| {
         std.debug.print("bootlog-diff: zeL4 log: {s}\n", .{@errorName(err)});
         return 1;
     };
+
+    normalizeUntypeds(arena, &ref, &zel) catch |err| {
+        std.debug.print("bootlog-diff: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    ref = try maskReserved(arena, ref);
+    zel = try maskReserved(arena, zel);
 
     var mismatches: usize = 0;
     const n = @max(ref.len, zel.len);
@@ -123,4 +278,82 @@ test "address values are normalised" {
     const n = (try normalize(a.allocator(), "  module #0: start=0x760000 end=0x8a4710 size=0x144710 name='x'")).?;
     try std.testing.expectEqualStrings("  module #0: start=* end=* size=0x144710 name='x'", n);
     try std.testing.expect(try normalize(a.allocator(), "Kernel loaded to: start=0x1") == null);
+}
+
+test "kernel-image-dependent untypeds are dropped" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff80007ac000)",
+        "untyped=[16..21)",
+        "untyped 0: paddr=0x0 sizeBits=19 device",
+        "untyped 1: paddr=0x100000 sizeBits=20 ram",
+        "untyped 2: paddr=0x7b8000 sizeBits=15 ram",
+        "untyped 3: paddr=0x7c0000 sizeBits=18 ram",
+        "untyped 4: paddr=0x800000 sizeBits=23 ram",
+        "empty=[21..524288)",
+    };
+    var b: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000200000)",
+        "untyped=[16..20)",
+        "untyped 0: paddr=0x0 sizeBits=19 device",
+        "untyped 1: paddr=0x100000 sizeBits=15 ram",
+        "untyped 2: paddr=0x400000 sizeBits=22 ram",
+        "untyped 3: paddr=0x800000 sizeBits=23 ram",
+        "empty=[20..524288)",
+    };
+    try normalizeUntypeds(arena, &a, &b);
+    a = try maskReserved(arena, a);
+    b = try maskReserved(arena, b);
+    try std.testing.expectEqual(a.len, b.len);
+    for (a, b) |x, y| try std.testing.expectEqualStrings(x, y);
+    try std.testing.expectEqualStrings("  [ffffff8000100000..*)", a[1]);
+    try std.testing.expectEqualStrings("untyped: paddr=0x800000 sizeBits=23 ram", a[4]);
+}
+
+test "a masked difference above the images is rejected" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000200000)",
+        "untyped 0: paddr=0x200000 sizeBits=21 ram",
+        "untyped 1: paddr=0x400000 sizeBits=22 ram",
+        "untyped 2: paddr=0x2000000 sizeBits=25 ram",
+    };
+    var b: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000200000)",
+        "untyped 0: paddr=0x200000 sizeBits=21 ram",
+        "untyped 1: paddr=0x400000 sizeBits=21 ram",
+        "untyped 2: paddr=0x2000000 sizeBits=25 ram",
+    };
+    // Same untyped at 0x200000, so nothing is masked there; the difference
+    // at 0x400000 must then show up as a line mismatch, not be hidden.
+    try normalizeUntypeds(arena, &a, &b);
+    try std.testing.expect(!std.mem.eql(u8, a[3], b[3]));
+}
+
+test "a mask reaching past the images' power-of-two boundary is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000200000)",
+        "untyped 0: paddr=0x200000 sizeBits=21 ram",
+        "untyped 1: paddr=0x400000 sizeBits=22 ram",
+    };
+    var b: []const []const u8 = &.{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000200000)",
+        "untyped 0: paddr=0x280000 sizeBits=19 ram",
+        "untyped 1: paddr=0x300000 sizeBits=20 ram",
+        "untyped 2: paddr=0x400000 sizeBits=22 ram",
+    };
+    try std.testing.expectError(error.UntypedMaskTooHigh, normalizeUntypeds(arena, &a, &b));
 }

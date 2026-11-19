@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Run a command (QEMU) headless and pass if its output contains a marker string
-// before a timeout. The guest never exits on its own (the kernel halts), so the
+// Run a command (QEMU) headless and pass if its output contains every marker
+// string (--expect may be repeated) before a timeout. The guest never exits on its own (the kernel halts), so the
 // process is killed as soon as the marker appears or time runs out.
 //
-// Usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] -- <command...>
+// Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
+//                   [--linger-ms <ms>] -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
+// --linger-ms keeps reading for that long after the marker, for output that
+// follows it (such as the rest of the marker's line).
 
 const std = @import("std");
 const Io = std.Io;
@@ -16,18 +19,22 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    var expect: ?[]const u8 = null;
+    var expects: std.ArrayList([]const u8) = .empty;
     var timeout_s: i64 = 30;
     var save: ?[]const u8 = null;
+    var linger_ms: i64 = 0;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--expect")) {
             i += 1;
-            expect = args[i];
+            try expects.append(init.arena.allocator(), args[i]);
         } else if (std.mem.eql(u8, a, "--timeout")) {
             i += 1;
             timeout_s = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--linger-ms")) {
+            i += 1;
+            linger_ms = try std.fmt.parseInt(i64, args[i], 10);
         } else if (std.mem.eql(u8, a, "--save")) {
             i += 1;
             save = args[i];
@@ -38,7 +45,8 @@ pub fn main(init: std.process.Init) !u8 {
             break;
         } else return usage();
     }
-    const marker = expect orelse return usage();
+    if (expects.items.len == 0) return usage();
+    const markers = expects.items;
     if (i >= args.len) return usage();
     const argv: []const []const u8 = @ptrCast(args[i..]);
 
@@ -64,7 +72,10 @@ pub fn main(init: std.process.Init) !u8 {
     var found = false;
     var why: []const u8 = "output ended";
     while (true) {
-        if (std.mem.indexOf(u8, out.buffered(), marker) != null) {
+        const all = for (markers) |mk| {
+            if (std.mem.indexOf(u8, out.buffered(), mk) == null) break false;
+        } else true;
+        if (all) {
             found = true;
             break;
         }
@@ -76,6 +87,13 @@ pub fn main(init: std.process.Init) !u8 {
             };
             break;
         };
+    }
+    if (found and linger_ms > 0) {
+        const linger: Io.Timeout = .{ .deadline = .fromNow(io, .{
+            .raw = Io.Duration.fromMilliseconds(linger_ms),
+            .clock = .awake,
+        }) };
+        while (true) mr.fill(1, linger) catch break;
     }
     child.kill(io);
 
@@ -91,15 +109,20 @@ pub fn main(init: std.process.Init) !u8 {
         try e.writeAll(err_out);
     }
     if (found) {
-        try e.print("\nqemu-check: PASS, found \"{s}\"\n", .{marker});
+        for (markers) |mk| try e.print("\nqemu-check: PASS, found \"{s}\"", .{mk});
+        try e.writeAll("\n");
     } else {
-        try e.print("\nqemu-check: FAIL, \"{s}\" not seen ({s} after up to {d}s)\n", .{ marker, why, timeout_s });
+        for (markers) |mk| {
+            if (std.mem.indexOf(u8, out.buffered(), mk) == null)
+                try e.print("\nqemu-check: FAIL, \"{s}\" not seen ({s} after up to {d}s)", .{ mk, why, timeout_s });
+        }
+        try e.writeAll("\n");
     }
     try e.flush();
     return if (found) 0 else 1;
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] -- <command...>\n", .{});
     return 2;
 }

@@ -5,9 +5,9 @@
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// M2 scope: interrupts and the iret exit path. User faults, unknown-syscall
-// traps, syscalls and the sysret exit path come with M4; they fail loudly
-// here if reached.
+// M3 scope: interrupts, syscall entry (for the debug syscalls), and both
+// exit paths. User faults, unknown-syscall traps and the real syscalls come
+// with M4; they fail loudly here if reached.
 
 const std = @import("std");
 const config = @import("config");
@@ -18,6 +18,10 @@ const irq = @import("../../../plat/pc99/interrupt.zig");
 const syscall = @import("../../../api/syscall.zig");
 const stack = @import("../../../machine/stack.zig");
 const sd = @import("../model/statedata.zig");
+const ks = @import("../../../model/statedata.zig");
+const cspace = @import("../../../kernel/cspace.zig");
+const api = @import("api");
+const shared = @import("shared_types");
 const m = @import("../machine.zig");
 
 export fn c_nested_interrupt(i: i32) callconv(.c) void {
@@ -26,13 +30,36 @@ export fn c_nested_interrupt(i: i32) callconv(.c) void {
     sd.x86KSPendingInterrupt = i;
 }
 
+// ---- entry and exit hooks (include/kernel/traps.h, arch traps.h) ----
+
+/// Save the user's FS and GS bases (they can change them with FSGSBASE).
+inline fn c_entry_hook() void {
+    const cur = ks.ksCurThread;
+    sd.setRegister(cur, sd.FS_BASE, m.x86_read_fs_base());
+    sd.setRegister(cur, sd.GS_BASE, m.x86_read_gs_base());
+}
+
+/// Restore the FS and GS bases of the thread about to run.
+inline fn c_exit_hook() void {
+    const cur = ks.ksCurThread;
+    m.x86_write_fs_base(sd.getRegister(cur, sd.FS_BASE));
+    m.x86_write_gs_base(sd.getRegister(cur, sd.GS_BASE));
+}
+
 export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     _ = sys;
-    if (i == hw.int_page_fault or i < hw.int_irq_min) {
+    c_entry_hook();
+    if (i == hw.int_page_fault) {
+        @panic("user-level VM faults are not handled yet (M4)");
+    } else if (i < hw.int_irq_min) {
+        ks.ksKernelEntry.setPath(.Entry_UserLevelFault);
+        ks.ksKernelEntry.setWord(@intCast(i));
         @panic("user-level faults are not handled yet (M4)");
     } else if (i < hw.int_trap_min) {
         sd.x86KScurInterrupt = i;
-        syscall.handleInterruptEntry();
+        ks.ksKernelEntry.setPath(.Entry_Interrupt);
+        ks.ksKernelEntry.setWord(@intCast(i));
+        _ = syscall.handleInterruptEntry();
         // check for other pending interrupts
         irq.receivePendingIRQ();
     } else if (i == hw.int_spurious) {
@@ -45,7 +72,7 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
 
 export fn c_x64_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     const irq_stack = &sd.x64KSIRQStack[0];
-    const cur = sd.ksCurThread;
+    const cur = ks.ksCurThread;
     sd.setRegister(cur, sd.Error, irq_stack[0]);
     // For an interrupt NextIP and FaultIP are both the instruction the CPU was
     // about to execute: the 5th value pushed by the hardware.
@@ -56,11 +83,42 @@ export fn c_x64_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     c_handle_interrupt(i, sys);
 }
 
+/// Record a syscall entry for debugging (benchmark_debug_syscall_start).
+fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) void {
+    const info: shared.seL4_MessageInfo_t = .{ .words = .{msgInfo} };
+    const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
+    ks.ksKernelEntry.setPath(.Entry_Syscall);
+    ks.ksKernelEntry.setSyscallNo(0 -% sys);
+    ks.ksKernelEntry.setCapType(@intFromEnum(lu_ret.cap.get_capType()));
+    ks.ksKernelEntry.setInvocationTag(info.get_label());
+}
+
+fn slowpath(sys: i64) noreturn {
+    // check for undefined syscall
+    if (sys < api.SYSCALL_MIN or sys > api.SYSCALL_MAX) {
+        // ksKernelEntry.word is already the syscall number
+        ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
+        // Contrary to the name, this handles all non-standard syscalls,
+        // including the debug ones.
+        _ = syscall.handleUnknownSyscall(sys);
+    } else {
+        ks.ksKernelEntry.setIsFastpath(false);
+        _ = syscall.handleSyscall(@enumFromInt(sys));
+    }
+    restore_user_context();
+}
+
 export fn c_handle_syscall(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) callconv(.c) noreturn {
-    _ = cptr;
-    _ = msgInfo;
-    _ = sys;
-    @panic("system calls are not handled yet (M4)");
+    const cur = ks.ksCurThread;
+    // syscall leaves NextIP after the instruction; FaultIP is the instruction.
+    sd.setRegister(cur, sd.FaultIP, sd.getRegister(cur, sd.NextIP) - 2);
+    c_entry_hook();
+    if (config.debug_build) {
+        benchmark_debug_syscall_start(cptr, msgInfo, sys);
+        ks.ksKernelEntry.setIsFastpath(true);
+    }
+    // (No fastpath: CONFIG_FASTPATH is off.)
+    slowpath(@bitCast(sys));
 }
 
 export fn handleKernelException(
@@ -74,8 +132,12 @@ export fn handleKernelException(
     cr3: t.word_t,
     cr4: t.word_t,
 ) callconv(.c) t.word_t {
-    // (Upstream first checks x86KSGPExceptReturnTo, set by x86_rdmsr_safe,
-    // which zeL4 does not use yet.)
+    // A GP fault expected by x86_rdmsr_safe: resume where it asked.
+    if (vector == hw.int_gp_fault and sd.x86KSGPExceptReturnTo != 0) {
+        const ret = sd.x86KSGPExceptReturnTo;
+        sd.x86KSGPExceptReturnTo = 0;
+        return ret;
+    }
     io.printf("\n========== KERNEL EXCEPTION ==========\n", .{});
     io.printf("Vector:  0x{x}\n", .{vector});
     io.printf("ErrCode: 0x{x}\n", .{errcode});
@@ -97,6 +159,7 @@ export fn handleKernelException(
 
 export fn restore_user_context() callconv(.c) noreturn {
     stack.checkCanary();
+    c_exit_hook();
     // If an interrupt arrived while in the kernel, enter it again now.
     if (sd.x86KSPendingInterrupt != hw.int_invalid) {
         const i = irq.servicePendingIRQ();
@@ -112,12 +175,37 @@ export fn restore_user_context() callconv(.c) noreturn {
         unreachable;
     }
 
-    const cur = sd.ksCurThread;
+    const cur = ks.ksCurThread;
     const irqstack = &sd.x64KSIRQStack[0];
 
     if (sd.getRegister(cur, sd.Error) == @as(t.word_t, @bitCast(@as(i64, -1)))) {
         // Return from a syscall entry via sysret.
-        @panic("the sysret exit path is not ported yet (M4)");
+        asm volatile (
+            \\movq %[regs], %%rsp
+            \\popq %%rdi
+            \\popq %%rsi
+            \\popq %%rax
+            \\popq %%rbx
+            \\popq %%rbp
+            \\popq %%r12
+            \\popq %%r13
+            \\popq %%r14
+            \\popq %%rdx
+            \\popq %%r10
+            \\popq %%r8
+            \\popq %%r9
+            \\popq %%r15
+            \\# restore RFLAGS
+            \\popq %%r11
+            \\# restore NextIP
+            \\popq %%rcx
+            \\# clear RSP so as not to leak information to the user
+            \\xor %%rsp, %%rsp
+            \\sysretq
+            :
+            : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),
+            : .{ .memory = true });
+        unreachable;
     }
 
     // Return via iretq: build the interrupt frame on the IRQ stack.

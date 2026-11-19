@@ -6,6 +6,7 @@
 // M2 scope: initialisation (all pins masked). Mapping pins to vectors for
 // user IRQ handlers comes with M4.
 
+const std = @import("std");
 const config = @import("config");
 const t = @import("../../types.zig");
 const io = @import("../../machine/io.zig");
@@ -80,5 +81,20 @@ pub fn ioapic_map_pin_to_vector(ioapic: t.word_t, pin: t.word_t, level: t.word_t
     ioapic_write(ioapic, IOAPIC_REGSEL, @intCast(IOREDTBL_LOW(pin)));
     // The upper 16 bits are reserved.
     ioredtbl_state[index] |= ioapic_read(ioapic, IOAPIC_WINDOW) & ~@as(u32, @truncate(t.MASK(16)));
+    ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_state[index]);
+}
+
+pub fn ioapic_mask(mask: bool, ioapic: u32, pin: u32) void {
+    const index = ioapic * hw.IOAPIC_IRQ_LINES + pin;
+    // silently ignore requests to non existent parts of the interrupt space
+    if (ioapic >= num_ioapics or pin >= ioapic_nirqs[ioapic]) return;
+    if (mask) {
+        ioredtbl_state[index] |= IOREDTBL_LOW_INTERRUPT_MASK;
+    } else {
+        ioredtbl_state[index] &= ~IOREDTBL_LOW_INTERRUPT_MASK;
+        // An interrupt cannot be unmasked before being mapped to a vector.
+        std.debug.assert(ioredtbl_state[index] & 0xff != 0);
+    }
+    ioapic_write(ioapic, IOAPIC_REGSEL, @intCast(IOREDTBL_LOW(pin)));
     ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_state[index]);
 }

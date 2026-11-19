@@ -86,3 +86,22 @@ pub fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     printf("\nzeL4 kernel panic: {s}\n", .{msg});
     machine.halt();
 }
+
+/// Report an error in a user request (seL4 userError), in upstream's format:
+/// CPU, function/line, current thread, its name and its restart PC. The
+/// function and line are zeL4's, so they differ from the reference kernel's.
+pub fn userError(comptime src: std.builtin.SourceLocation, comptime fmt: []const u8, args: anytype) void {
+    if (!config.printing) return;
+    const ks = @import("../model/statedata.zig");
+    const tcb = @import("../object/tcb.zig");
+    const athread = @import("../arch/x86/kernel/thread.zig");
+    const cur = ks.ksCurThread;
+    printf("\x1b[1m<<\x1b[32mseL4(CPU {d})\x1b[1m [{s}/{d} T0x{x} \"{s}\" @{x}]: " ++ fmt ++ ">>\x1b[0m\n", .{
+        0, src.fn_name, src.line, @intFromPtr(cur), tcb.threadName(cur), athread.getRestartPC(cur),
+    } ++ args);
+}
+
+/// The SysDebugPutChar channel (seL4 kernel_putchar).
+pub fn kernel_putchar(c: u8) void {
+    kernel_putDebugChar(c);
+}

@@ -6,10 +6,9 @@
 // Kernel boot on x86_64: parse the Multiboot information, read ACPI, load the
 // root task image, map the kernel window and initialise the CPU.
 //
-// M2 scope: everything up to init_sys_state (which creates the root task in
-// M3). Not ported yet, with a loud failure where reachable:
+// Not ported yet, with a loud failure where reachable:
 //   - Multiboot 2 (QEMU's -kernel uses Multiboot 1; needed with GRUB, M7)
-//   - copying VBE and memory-map information for the bootinfo frame (M3)
+//   - VBE information for the bootinfo frame
 //   - SMP (M8), IOMMU/DMAR (M9)
 
 const std = @import("std");
@@ -31,6 +30,9 @@ const kboot = @import("../../../kernel/boot.zig");
 const s = @import("structures");
 const statedata = @import("../model/statedata.zig");
 const stack = @import("../../../machine/stack.zig");
+const sel4 = @import("../../../api/sel4.zig");
+const ks = @import("../../../model/statedata.zig");
+const thread = @import("../../../kernel/thread.zig");
 
 extern const _start: u8;
 extern const ki_end: u8;
@@ -46,14 +48,7 @@ pub const mem_p_regs_t = struct {
     list: [MAX_NUM_FREEMEM_REG]t.p_region_t = undefined,
 };
 
-pub const ui_info_t = struct {
-    /// Region where the userland image lies.
-    p_reg: t.p_region_t = .{ .start = 0, .end = 0 },
-    /// UI virtual address + pv_offset = UI physical address.
-    pv_offset: t.sword_t = 0,
-    /// Entry point (virtual address) of the userland image.
-    v_entry: t.vptr_t = 0,
-};
+pub const ui_info_t = boot.ui_info_t;
 
 pub const boot_state_t = struct {
     ki_p_reg: t.p_region_t = .{ .start = 0, .end = 0 },
@@ -69,6 +64,9 @@ pub const boot_state_t = struct {
     mem_lower: u32 = 0,
     cpus: [config.max_num_nodes]t.cpu_id_t = @splat(0),
     mem_p_regs: mem_p_regs_t = .{},
+    /// -1: no VBE information (only the mode is tracked; VBE is not ported).
+    vbe_mode: i32 = -1,
+    mb_mmap_info: sel4.seL4_X86_BootInfo_mmap_t = std.mem.zeroes(sel4.seL4_X86_BootInfo_mmap_t),
 };
 
 pub var boot_state: boot_state_t = .{};
@@ -222,14 +220,20 @@ fn get_p_reg_kernel_img() t.p_region_t {
 // ---- the boot sequence ----
 
 fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
-    _ = cpu_id;
     if (!vspace.map_kernel_window(boot_state.num_ioapic, boot_state.ioapic_paddr[0..boot_state.num_ioapic])) return false;
     vspace.setCurrentVSpaceRoot(hw.kpptr_to_paddr(&statedata.x64KSKernelPML4), 0);
     // Make the compiler finish all stores before continuing on the new tables.
     asm volatile ("" ::: .{ .memory = true });
     if (!boot.init_cpu(config.irq_ioapic)) return false;
-    // init_sys_state (root task, bootinfo, untypeds) is M3.
-    return true;
+    // initialise NDKS and kernel heap
+    return boot.init_sys_state(
+        cpu_id,
+        boot_state.mem_p_regs.list[0..boot_state.mem_p_regs.count],
+        boot_state.ui_info,
+        &boot_state.acpi_rsdp,
+        boot_state.vbe_mode,
+        &boot_state.mb_mmap_info,
+    );
 }
 
 fn try_boot_sys() bool {
@@ -299,10 +303,15 @@ fn try_boot_sys() bool {
 
     if (!plat.platAddDevices()) return false;
 
+    // Total number of cores we intend to boot
+    ks.ksNumCPUs = boot_state.num_cpus;
+
     io.printf("Starting node #0 with APIC ID {d}\n", .{boot_state.cpus[0]});
     if (!try_boot_sys_node(boot_state.cpus[0])) return false;
 
     if (config.irq_ioapic) ioapic.ioapic_init(1, &boot_state.cpus, boot_state.num_ioapic);
+
+    io.printf("Booting all finished, dropped to user space\n", .{});
     return true;
 }
 
@@ -337,7 +346,17 @@ fn try_boot_sys_mbi1(mbi: MultibootInfo) bool {
     boot_state.mem_p_regs.count = 0;
     if (mbi.flags() & MULTIBOOT_INFO_MMAP_FLAG != 0) {
         if (!parse_mem_map(mbi.mmap_length(), mbi.mmap_addr())) return false;
-        // Copying the map into the bootinfo (mb_mmap_info) comes with M3.
+        var multiboot_mmap_length: u32 = mbi.mmap_length();
+        const max_len = sel4.SEL4_MULTIBOOT_MAX_MMAP_ENTRIES * @sizeOf(sel4.seL4_X86_mb_mmap_t);
+        if (multiboot_mmap_length > max_len) {
+            io.printf("Warning: Multiboot has reported more memory map entries, {d}, " ++
+                "than the max amount that will be passed in the bootinfo, {d}. " ++
+                "These extra regions will still be turned into untyped caps.", .{ multiboot_mmap_length / @sizeOf(sel4.seL4_X86_mb_mmap_t), sel4.SEL4_MULTIBOOT_MAX_MMAP_ENTRIES });
+            multiboot_mmap_length = max_len;
+        }
+        const src: [*]const u8 = @ptrFromInt(mbi.mmap_addr());
+        @memcpy(std.mem.asBytes(&boot_state.mb_mmap_info.mmap)[0..multiboot_mmap_length], src[0..multiboot_mmap_length]);
+        boot_state.mb_mmap_info.mmap_length = multiboot_mmap_length;
     } else {
         // Calculate memory the old way.
         const start: t.paddr_t = HIGHMEM_PADDR;
@@ -345,6 +364,7 @@ fn try_boot_sys_mbi1(mbi: MultibootInfo) bool {
     }
 
     if (mbi.flags() & MULTIBOOT_INFO_GRAPHICS_FLAG == 0) {
+        boot_state.vbe_mode = -1;
         io.printf("Multiboot gave us no video information\n", .{});
     } else {
         // Copying VBE information into the bootinfo comes with M3.
@@ -374,6 +394,6 @@ export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     statedata.x86KScurInterrupt = hw.int_invalid;
     statedata.x86KSPendingInterrupt = hw.int_invalid;
 
-    // schedule() and activateThread() come with M3. M2 runs the idle thread.
-    statedata.idleStart();
+    thread.schedule();
+    thread.activateThread();
 }

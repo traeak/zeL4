@@ -21,6 +21,7 @@ pub const IA32_FS_BASE_MSR = 0xC0000100;
 pub const IA32_GS_BASE_MSR = 0xC0000101;
 pub const IA32_KERNEL_GS_BASE_MSR = 0xC0000102;
 pub const IA32_PAT_MSR = 0x277;
+pub const IA32_PLATFORM_INFO_MSR = 0xCE;
 pub const IA32_SPEC_CTRL_MSR = 0x48;
 pub const IA32_SPEC_CTRL_MSR_IBRS: u64 = 1 << 0;
 pub const IA32_SPEC_CTRL_MSR_STIBP: u64 = 1 << 1;
@@ -114,6 +115,34 @@ pub inline fn in32(port: u16) u32 {
     );
 }
 
+// ---- FS and GS bases (CONFIG_FSGSBASE_INST: user code may change them) ----
+
+pub inline fn x86_write_fs_base(base: u64) void {
+    asm volatile ("wrfsbase %[b]"
+        :
+        : [b] "r" (base),
+    );
+}
+
+pub inline fn x86_read_fs_base() u64 {
+    return asm volatile ("rdfsbase %[b]"
+        : [b] "=r" (-> u64),
+    );
+}
+
+pub inline fn x86_write_gs_base(base: u64) void {
+    asm volatile ("wrgsbase %[b]"
+        :
+        : [b] "r" (base),
+    );
+}
+
+pub inline fn x86_read_gs_base() u64 {
+    return asm volatile ("rdgsbase %[b]"
+        : [b] "=r" (-> u64),
+    );
+}
+
 // ---- MSRs ----
 
 pub inline fn x86_rdmsr(reg: u32) u64 {
@@ -125,6 +154,34 @@ pub inline fn x86_rdmsr(reg: u32) u64 {
         : [reg] "{ecx}" (reg),
     );
     return (@as(u64, high) << 32) | low;
+}
+
+pub const rdmsr_safe_result_t = struct { value: u64, success: bool };
+
+/// Read an MSR that may not exist: a GP fault returns to the label after
+/// rdmsr (through x86KSGPExceptReturnTo, which handleKernelException
+/// consumes) instead of halting.
+pub fn x86_rdmsr_safe(reg: u32) rdmsr_safe_result_t {
+    const sd = @import("model/statedata.zig");
+    var low: u32 = undefined;
+    var high: u32 = undefined;
+    var returnto: u64 = undefined;
+    var temp: u64 = undefined;
+    asm volatile (
+        \\movabs $1f, %[temp]
+        \\movq %[temp], (%[returnto_addr])
+        \\rdmsr
+        \\1:
+        \\movq (%[returnto_addr]), %[returnto]
+        \\movq $0, (%[returnto_addr])
+        : [returnto] "=&r" (returnto),
+          [temp] "=&r" (temp),
+          [high] "=&{edx}" (high),
+          [low] "=&{eax}" (low),
+        : [returnto_addr] "r" (&sd.x86KSGPExceptReturnTo),
+          [reg] "{ecx}" (reg),
+        : .{ .memory = true });
+    return .{ .success = returnto != 0, .value = (@as(u64, high) << 32) | low };
 }
 
 pub inline fn x86_rdmsr_low(reg: u32) u32 {

@@ -65,12 +65,12 @@ pub const PPTR_BASE_OFFSET: t.word_t = PPTR_BASE - PADDR_BASE;
 
 /// Kernel-window virtual address of physical address `p`.
 pub inline fn paddr_to_pptr(p: t.paddr_t) t.pptr_t {
-    return p + PPTR_BASE_OFFSET;
+    return p +% PPTR_BASE_OFFSET; // wraps like the C, for device regions
 }
 
 /// Physical address of a kernel-window virtual address.
 pub inline fn pptr_to_paddr(p: t.pptr_t) t.paddr_t {
-    return p - PPTR_BASE_OFFSET;
+    return p -% PPTR_BASE_OFFSET;
 }
 
 /// Physical address of a kernel-image (KERNEL_ELF_BASE) virtual address.

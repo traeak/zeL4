@@ -20,7 +20,7 @@ const slot = c.slot;
 
 fn showMsg(name: []const u8, m: Msg) void {
     print("{s}: badge={x} label={x} len={d} extraCaps={d}", .{ name, m.badge, m.info.label, m.info.length, m.info.extraCaps });
-    for (m.mr[0..@min(m.info.length, 24)]) |v| print(" {x}", .{v});
+    for (0..@min(m.info.length, 24)) |i| c.printMR(m, i);
     print("\n", .{});
 }
 
@@ -30,7 +30,9 @@ fn tryCmd(name: []const u8, i: Word, cmd: w.Cmd, mrs: []const Word) void {
     w.start(i, cmd, mrs);
     w.settle();
     const f = sel4.nbRecv(w.faultEp());
-    if (f.info.label != 0) {
+    // A fault carries the worker's fault badge; a failed non-blocking
+    // receive has badge 0 (and no defined message info).
+    if (f.badge != 0) {
         showMsg(name, f);
         const regs = w.startRegs(i);
         expect("restart", w.writeRegisters(w.tcbSlot(i), false, &regs), sel4.NoError);

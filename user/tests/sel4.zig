@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Minimal raw seL4 interface for user/tests (x86_64, non-MCS, syscall
-// instruction). Message marshalling follows libsel4's generated
-// sel4_client.h; the Zig libsel4 proper comes with M5.
+// The tests' view of seL4: a generic message layer over libsel4's syscalls
+// (so every call shows its whole reply, label, length and registers), named
+// invocations through libsel4's generated stubs, and a raw syscall path
+// (Regs, zel4_sys) for messages no stub can send.
 //
-// Each thread's FS base points at its Tls block, whose first word is the
-// address of its IPC buffer.
+// The stubs are a separate instance of the generated sel4_client.zig built
+// over rec_sys.zig, which records the reply each one receives so the tests
+// can print it in full.
 
 const std = @import("std");
 pub const api = @import("api");
+const libsel4 = @import("sel4");
+const t = libsel4.types;
+const lsys = libsel4.sys;
+const client = @import("client_rec");
+const rec = @import("rec_sys");
 
 pub const Word = u64;
 pub const CPtr = u64;
@@ -63,31 +70,10 @@ pub const AllRights: Word = 0xf; // grant reply, grant, read, write
 pub const MsgMaxLength = 120;
 pub const WordBits = 64;
 
-pub const IPCBuffer = extern struct {
-    tag: Word,
-    msg: [120]Word,
-    userData: Word,
-    caps_or_badges: [3]Word,
-    receiveCNode: CPtr,
-    receiveIndex: CPtr,
-    receiveDepth: Word,
-};
-
-pub const Tls = extern struct {
-    ipc_buffer: *IPCBuffer,
-};
+pub const IPCBuffer = t.seL4_IPCBuffer;
 
 pub fn ipcBuffer() *IPCBuffer {
-    return asm volatile ("movq %%fs:0, %[r]"
-        : [r] "=r" (-> *IPCBuffer),
-    );
-}
-
-pub fn setTls(tls: *Tls) void {
-    asm volatile ("wrfsbase %[p]"
-        :
-        : [p] "r" (tls),
-        : .{ .memory = true });
+    return lsys.seL4_GetIPCBuffer();
 }
 
 pub const MessageInfo = packed struct(Word) {
@@ -154,38 +140,30 @@ pub fn rawSys(r: *Regs) void {
 // ---- debug syscalls ----
 
 pub fn putChar(c: u8) void {
-    var r: Regs = .{ .rdi = c };
-    sys(.SysDebugPutChar, &r);
+    lsys.seL4_DebugPutChar(c);
 }
 
 pub fn halt() noreturn {
-    var r: Regs = .{};
-    sys(.SysDebugHalt, &r);
+    lsys.seL4_DebugHalt();
     unreachable;
 }
 
 pub fn dumpScheduler() void {
-    var r: Regs = .{};
-    sys(.SysDebugDumpScheduler, &r);
+    lsys.seL4_DebugDumpScheduler();
 }
 
 pub fn capIdentify(cap: CPtr) Word {
-    var r: Regs = .{ .rdi = cap };
-    sys(.SysDebugCapIdentify, &r);
-    return r.rdi;
+    return lsys.seL4_DebugCapIdentify(cap);
 }
 
 pub fn nameThread(tcb: CPtr, name: []const u8) void {
-    const buf: [*]u8 = @ptrCast(&ipcBuffer().msg);
+    var buf: [64:0]u8 = @splat(0);
     @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-    var r: Regs = .{ .rdi = tcb };
-    sys(.SysDebugNameThread, &r);
+    lsys.seL4_DebugNameThread(tcb, &buf);
 }
 
 pub fn yield() void {
-    var r: Regs = .{};
-    sys(.SysYield, &r);
+    lsys.seL4_Yield();
 }
 
 /// Set every lane of ymm7 to v, seL4_Yield, and return ymm7's lanes, all in
@@ -211,8 +189,7 @@ pub fn yieldKeepingYmm7(v: Word) [4]Word {
 // ---- messages ----
 
 /// What came back from a syscall: badge (or sender), message info and the
-/// message registers it says it carries (the first 4 from registers, the
-/// rest from the IPC buffer).
+/// message registers it says it carries.
 pub const Msg = struct {
     badge: Word = 0,
     info: MessageInfo = .{},
@@ -221,83 +198,72 @@ pub const Msg = struct {
     caps: [3]Word = @splat(0),
 };
 
-fn load(r: *Regs, mrs: []const Word, caps: []const CPtr, label: Word) void {
-    const buf = ipcBuffer();
-    for (mrs, 0..) |m, i| {
-        if (i < 4) r.mr[i] = m else buf.msg[i] = m;
-    }
-    for (caps, 0..) |c, i| buf.caps_or_badges[i] = c;
-    r.rsi = @bitCast(MessageInfo{
-        .label = @intCast(label),
-        .length = @intCast(mrs.len),
-        .extraCaps = @intCast(caps.len),
-    });
+/// Put a message in the IPC buffer (libsel4 moves the first four words to
+/// registers) and return its tag.
+fn load(label: Word, mrs: []const Word, caps: []const CPtr) t.seL4_MessageInfo_t {
+    for (mrs, 0..) |m, i| lsys.seL4_SetMR(@intCast(i), m);
+    for (caps, 0..) |c, i| lsys.seL4_SetCap(@intCast(i), c);
+    return t.seL4_MessageInfo_t.new(label, 0, caps.len, mrs.len);
 }
 
-fn store(r: *const Regs) Msg {
-    var m: Msg = .{ .badge = r.rdi, .info = @bitCast(r.rsi) };
-    const buf = ipcBuffer();
+/// A received message: libsel4 has put all its words in the IPC buffer.
+fn store(info: t.seL4_MessageInfo_t, badge: Word) Msg {
+    var m: Msg = .{ .badge = badge, .info = @bitCast(info.words[0]) };
     const n = @min(m.info.length, MsgMaxLength);
-    for (0..@max(n, 4)) |i| m.mr[i] = if (i < 4) r.mr[i] else buf.msg[i];
-    m.caps = buf.caps_or_badges;
+    for (0..@max(n, 4)) |i| m.mr[i] = lsys.seL4_GetMR(@intCast(i));
+    m.caps = ipcBuffer().caps_or_badges;
     return m;
 }
 
 /// seL4_Call with a label, message registers and extra caps.
 pub fn call(cap: CPtr, label: Word, mrs: []const Word, caps: []const CPtr) Msg {
-    var r: Regs = .{ .rdi = cap };
-    load(&r, mrs, caps, label);
-    sys(.SysCall, &r);
-    return store(&r);
+    return store(lsys.seL4_Call(cap, load(label, mrs, caps)), 0);
 }
 
 pub fn send(cap: CPtr, label: Word, mrs: []const Word, caps: []const CPtr) void {
-    var r: Regs = .{ .rdi = cap };
-    load(&r, mrs, caps, label);
-    sys(.SysSend, &r);
+    lsys.seL4_Send(cap, load(label, mrs, caps));
 }
 
 pub fn nbSend(cap: CPtr, label: Word, mrs: []const Word, caps: []const CPtr) void {
-    var r: Regs = .{ .rdi = cap };
-    load(&r, mrs, caps, label);
-    sys(.SysNBSend, &r);
+    lsys.seL4_NBSend(cap, load(label, mrs, caps));
 }
 
 pub fn recv(cap: CPtr) Msg {
-    var r: Regs = .{ .rdi = cap };
-    sys(.SysRecv, &r);
-    return store(&r);
+    var badge: Word = 0;
+    const info = lsys.seL4_Recv(cap, &badge);
+    return store(info, badge);
 }
 
 pub fn nbRecv(cap: CPtr) Msg {
-    var r: Regs = .{ .rdi = cap };
-    sys(.SysNBRecv, &r);
-    return store(&r);
+    var badge: Word = 0;
+    const info = lsys.seL4_NBRecv(cap, &badge);
+    return store(info, badge);
 }
 
 pub fn reply(label: Word, mrs: []const Word, caps: []const CPtr) void {
-    var r: Regs = .{};
-    load(&r, mrs, caps, label);
-    sys(.SysReply, &r);
+    lsys.seL4_Reply(load(label, mrs, caps));
 }
 
 pub fn replyRecv(cap: CPtr, label: Word, mrs: []const Word, caps: []const CPtr) Msg {
-    var r: Regs = .{ .rdi = cap };
-    load(&r, mrs, caps, label);
-    sys(.SysReplyRecv, &r);
-    return store(&r);
+    var badge: Word = 0;
+    const info = lsys.seL4_ReplyRecv(cap, load(label, mrs, caps), &badge);
+    return store(info, badge);
 }
 
 pub fn signal(cap: CPtr) void {
-    send(cap, 0, &.{}, &.{});
+    lsys.seL4_Signal(cap);
 }
 
 pub fn wait(cap: CPtr) Word {
-    return recv(cap).badge;
+    var badge: Word = 0;
+    lsys.seL4_Wait(cap, &badge);
+    return badge;
 }
 
 pub fn poll(cap: CPtr) Word {
-    return nbRecv(cap).badge;
+    var badge: Word = 0;
+    _ = lsys.seL4_Poll(cap, &badge);
+    return badge;
 }
 
 /// Invoke a kernel object: seL4_Call on its cap with an invocation label.
@@ -305,44 +271,97 @@ pub fn invoke(cap: CPtr, label: Label, mrs: []const Word, caps: []const CPtr) Ms
     return call(cap, @backingInt(label), mrs, caps);
 }
 
-// ---- object invocations (argument order as in sel4_client.h) ----
+// ---- object invocations through the generated stubs ----
+
+/// The reply the last stub received, as the stub left it: its tag, the four
+/// registers from the reply, the rest in the IPC buffer.
+fn stubReply() Msg {
+    var m: Msg = .{ .info = @bitCast(rec.last_info.words[0]) };
+    const n = @min(m.info.length, MsgMaxLength);
+    for (0..@max(n, 4)) |i| m.mr[i] = if (i < 4) rec.last_mrs[i] else lsys.seL4_GetMR(@intCast(i));
+    return m;
+}
+
+fn rights(r: Word) t.seL4_CapRights_t {
+    return .{ .words = .{r} };
+}
+
+fn d8(depth: Word) t.seL4_Uint8 {
+    return @truncate(depth);
+}
 
 pub fn untypedRetype(ut: CPtr, ty: Word, size_bits: Word, root: CPtr, node_index: Word, node_depth: Word, node_offset: Word, num: Word) Msg {
-    return invoke(ut, .UntypedRetype, &.{ ty, size_bits, node_index, node_depth, node_offset, num }, &.{root});
+    _ = client.seL4_Untyped_Retype(ut, ty, size_bits, root, node_index, node_depth, node_offset, num);
+    return stubReply();
 }
 
-pub fn cnodeCopy(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word, rights: Word) Msg {
-    return invoke(dest_root, .CNodeCopy, &.{ dest_index, dest_depth, src_index, src_depth, rights }, &.{src_root});
+pub fn cnodeCopy(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word, r: Word) Msg {
+    _ = client.seL4_CNode_Copy(dest_root, dest_index, d8(dest_depth), src_root, src_index, d8(src_depth), rights(r));
+    return stubReply();
 }
 
-pub fn cnodeMint(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word, rights: Word, badge: Word) Msg {
-    return invoke(dest_root, .CNodeMint, &.{ dest_index, dest_depth, src_index, src_depth, rights, badge }, &.{src_root});
+pub fn cnodeMint(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word, r: Word, badge: Word) Msg {
+    _ = client.seL4_CNode_Mint(dest_root, dest_index, d8(dest_depth), src_root, src_index, d8(src_depth), rights(r), badge);
+    return stubReply();
 }
 
 pub fn cnodeMove(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word) Msg {
-    return invoke(dest_root, .CNodeMove, &.{ dest_index, dest_depth, src_index, src_depth }, &.{src_root});
+    _ = client.seL4_CNode_Move(dest_root, dest_index, d8(dest_depth), src_root, src_index, d8(src_depth));
+    return stubReply();
 }
 
 pub fn cnodeMutate(dest_root: CPtr, dest_index: Word, dest_depth: Word, src_root: CPtr, src_index: Word, src_depth: Word, badge: Word) Msg {
-    return invoke(dest_root, .CNodeMutate, &.{ dest_index, dest_depth, src_index, src_depth, badge }, &.{src_root});
+    _ = client.seL4_CNode_Mutate(dest_root, dest_index, d8(dest_depth), src_root, src_index, d8(src_depth), badge);
+    return stubReply();
 }
 
 pub fn cnodeRotate(dest_root: CPtr, dest_index: Word, dest_depth: Word, dest_badge: Word, pivot_root: CPtr, pivot_index: Word, pivot_depth: Word, pivot_badge: Word, src_root: CPtr, src_index: Word, src_depth: Word) Msg {
-    return invoke(dest_root, .CNodeRotate, &.{ dest_index, dest_depth, dest_badge, pivot_index, pivot_depth, pivot_badge, src_index, src_depth }, &.{ pivot_root, src_root });
+    _ = client.seL4_CNode_Rotate(dest_root, dest_index, d8(dest_depth), dest_badge, pivot_root, pivot_index, d8(pivot_depth), pivot_badge, src_root, src_index, d8(src_depth));
+    return stubReply();
 }
 
 pub fn cnodeDelete(root: CPtr, index: Word, depth: Word) Msg {
-    return invoke(root, .CNodeDelete, &.{ index, depth }, &.{});
+    _ = client.seL4_CNode_Delete(root, index, d8(depth));
+    return stubReply();
 }
 
 pub fn cnodeRevoke(root: CPtr, index: Word, depth: Word) Msg {
-    return invoke(root, .CNodeRevoke, &.{ index, depth }, &.{});
+    _ = client.seL4_CNode_Revoke(root, index, d8(depth));
+    return stubReply();
 }
 
 pub fn cnodeSaveCaller(root: CPtr, index: Word, depth: Word) Msg {
-    return invoke(root, .CNodeSaveCaller, &.{ index, depth }, &.{});
+    _ = client.seL4_CNode_SaveCaller(root, index, d8(depth));
+    return stubReply();
 }
 
 pub fn cnodeCancelBadgedSends(root: CPtr, index: Word, depth: Word) Msg {
-    return invoke(root, .CNodeCancelBadgedSends, &.{ index, depth }, &.{});
+    _ = client.seL4_CNode_CancelBadgedSends(root, index, d8(depth));
+    return stubReply();
+}
+
+pub fn tcbConfigure(tcb: CPtr, fault_ep: Word, cspace: CPtr, vspace: CPtr, buffer: Word, buffer_frame: CPtr) Msg {
+    _ = client.seL4_TCB_Configure(tcb, fault_ep, cspace, 0, vspace, 0, buffer, buffer_frame);
+    return stubReply();
+}
+
+pub fn tcbSetPriority(tcb: CPtr, authority: CPtr, prio: Word) Msg {
+    _ = client.seL4_TCB_SetPriority(tcb, authority, prio);
+    return stubReply();
+}
+
+/// seL4_TCB_WriteRegisters of the first `regs.len` registers.
+pub fn tcbWriteRegisters(tcb: CPtr, resume_target: bool, regs: []const Word) Msg {
+    var ctx = std.mem.zeroes(t.seL4_UserContext);
+    const words: *[20]Word = @ptrCast(&ctx);
+    @memcpy(words[0..regs.len], regs);
+    _ = client.seL4_TCB_WriteRegisters(tcb, @intFromBool(resume_target), 0, regs.len, &ctx);
+    return stubReply();
+}
+
+/// seL4_TCB_ReadRegisters; the reply shows what the kernel sent.
+pub fn tcbReadRegisters(tcb: CPtr, suspend_source: bool, count: Word) Msg {
+    var ctx: t.seL4_UserContext = undefined;
+    _ = client.seL4_TCB_ReadRegisters(tcb, @intFromBool(suspend_source), 0, count, &ctx);
+    return stubReply();
 }

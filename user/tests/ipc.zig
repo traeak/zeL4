@@ -19,7 +19,7 @@ const self = sel4.CapInitThreadTCB;
 
 fn showMsg(name: []const u8, m: Msg) void {
     print("{s}: badge={x} label={x} len={d} extraCaps={d} unwrapped={b}", .{ name, m.badge, m.info.label, m.info.length, m.info.extraCaps, m.info.capsUnwrapped });
-    for (m.mr[0..@min(m.info.length, sel4.MsgMaxLength)]) |v| print(" {x}", .{v});
+    for (0..@min(m.info.length, sel4.MsgMaxLength)) |i| c.printMR(m, i);
     print("\n", .{});
 }
 

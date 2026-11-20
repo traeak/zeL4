@@ -13,7 +13,7 @@
 //          --invocations <object-api.xml>
 //          --sel4-arch-invocations <object-api-sel4-arch.xml>
 //          --arch-invocations <object-api-arch.xml>
-//          -o <out.zig> [--difftest <out_test.zig>]
+//          -o <out.zig> [--difftest <out_test.zig>] [--stubs <client.zig>]
 //
 // Semantics follow the Python generators exactly:
 //   - Syscalls: the api-master (or api-mcs, if CONFIG_KERNEL_MCS) list, then
@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const xml = @import("xml.zig");
+const stubs = @import("stubs.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -217,7 +218,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(arena);
 
     var defined: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var paths: struct { syscalls: ?[]const u8 = null, generic: ?[]const u8 = null, sel4_arch: ?[]const u8 = null, arch: ?[]const u8 = null, out: ?[]const u8 = null, difftest: ?[]const u8 = null } = .{};
+    var paths: struct { syscalls: ?[]const u8 = null, generic: ?[]const u8 = null, sel4_arch: ?[]const u8 = null, arch: ?[]const u8 = null, out: ?[]const u8 = null, difftest: ?[]const u8 = null, stubs: ?[]const u8 = null } = .{};
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -230,6 +231,7 @@ pub fn main(init: std.process.Init) !u8 {
             .{ .flag = "--arch-invocations", .slot = &paths.arch },
             .{ .flag = "-o", .slot = &paths.out },
             .{ .flag = "--difftest", .slot = &paths.difftest },
+            .{ .flag = "--stubs", .slot = &paths.stubs },
         };
         var handled = false;
         for (opts) |o| {
@@ -268,6 +270,14 @@ pub fn main(init: std.process.Init) !u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     try emit(&aw.writer, result);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = aw.written() });
+    if (paths.stubs) |sp| {
+        var sw: std.Io.Writer.Allocating = .init(arena);
+        emitStubs(&c, &sw.writer, result) catch |err| switch (err) {
+            error.IdlFailed => return die(c.msg.?),
+            else => return err,
+        };
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sp, .data = sw.written() });
+    }
     if (paths.difftest) |dt| {
         var dw: std.Io.Writer.Allocating = .init(arena);
         try emitDifftest(&dw.writer, result);
@@ -283,6 +293,8 @@ fn define(arena: Allocator, defined: *std.StringHashMapUnmanaged([]const u8), ar
 }
 
 const Result = struct {
+    /// <struct> definitions from the interface files, for stub marshalling.
+    structs: []const stubs.Struct,
     syscalls: []Syscall,
     api_count: usize,
     all_syscall_names: []const []const u8,
@@ -296,15 +308,55 @@ fn run(c: *Ctx, io: std.Io, defined: *const std.StringHashMapUnmanaged([]const u
     const sc = try parseSyscalls(c, sroot, defined.contains("CONFIG_KERNEL_MCS"));
     const names = try allSyscallNames(c, sroot);
     var layers: [3][]Method = undefined;
+    var structs: std.ArrayList(stubs.Struct) = .empty;
     for (inv_paths, 0..) |p, k| {
         const root = try load(c, io, p);
         layers[k] = try parseMethods(c, root);
+        try parseStructs(c, root, &structs);
         // The first label of the sel4_arch and arch layers is assigned the
         // previous layer's count in C, which cannot be conditional.
         if (0 < k and 0 < layers[k].len and layers[k][0].cond != .always)
             return c.fail(0, "first {s} invocation label cannot be conditional", .{if (k == 1) "sel4_arch" else "arch"});
     }
-    return .{ .syscalls = sc.all, .api_count = sc.api_count, .all_syscall_names = names, .defined = defined, .layers = layers };
+    return .{ .structs = structs.items, .syscalls = sc.all, .api_count = sc.api_count, .all_syscall_names = names, .defined = defined, .layers = layers };
+}
+
+/// The <struct> elements of an interface file: a struct type's member names,
+/// as many as its size in words (syscall_stub_gen.py parse_xml_file).
+fn parseStructs(c: *Ctx, root: *const xml.Element, out: *std.ArrayList(stubs.Struct)) Error!void {
+    for (try root.descendantsNamed(c.arena, "struct")) |e| {
+        const name = e.attr("name") orelse return c.fail(e.line, "<struct> without name", .{});
+        const ty = stubs.lookupType(name) orelse return c.fail(e.line, "unknown struct type '{s}'", .{name});
+        const n = ty.size_bits / 64;
+        var ms: std.ArrayList([]const u8) = .empty;
+        for (try e.childrenNamed(c.arena, "member")) |m| {
+            if (ms.items.len == n) break;
+            try ms.append(c.arena, m.attr("name") orelse return c.fail(m.line, "<member> without name", .{}));
+        }
+        if (ms.items.len != n) return c.fail(e.line, "struct '{s}' has fewer members than words", .{name});
+        try out.append(c.arena, .{ .name = name, .members = ms.items });
+    }
+}
+
+/// libsel4 client stubs for every method whose condition holds.
+fn emitStubs(c: *Ctx, w: *Writer, r: Result) !void {
+    try stubs.emitHeader(w);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stubs.types_x86_64) |t| try names.append(c.arena, t.name);
+    try stubs.emitTypeAliases(w, names.items);
+    for (r.layers) |layer| for (layer) |m| {
+        if (!m.cond.eval(r.defined)) continue;
+        var ins: std.ArrayList(stubs.Param) = .empty;
+        var outs: std.ArrayList(stubs.Param) = .empty;
+        const service = stubs.lookupType(m.interface) orelse return c.fail(0, "unknown interface type '{s}'", .{m.interface});
+        try ins.append(c.arena, .{ .name = "_service", .type = service });
+        for (m.params) |p| {
+            const t = stubs.lookupType(p.type) orelse return c.fail(0, "unknown type '{s}' in {s}_{s}", .{ p.type, m.interface, m.name });
+            const list = if (std.mem.eql(u8, p.dir, "in")) &ins else if (std.mem.eql(u8, p.dir, "out")) &outs else return c.fail(0, "bad dir '{s}'", .{p.dir});
+            try list.append(c.arena, .{ .name = p.name, .type = t });
+        }
+        try stubs.emitStub(c.arena, w, .{ .interface = m.interface, .method = m.name, .id = m.id, .inputs = ins.items, .outputs = outs.items }, r.structs);
+    };
 }
 
 fn emit(w: *Writer, r: Result) Writer.Error!void {
@@ -410,7 +462,7 @@ fn usage(why: []const u8) u8 {
         \\idlgen: {s}
         \\usage: idlgen [-D NAME[=VALUE]]... --syscalls <xml> --invocations <xml>
         \\              --sel4-arch-invocations <xml> --arch-invocations <xml>
-        \\              -o <out.zig> [--difftest <out_test.zig>]
+        \\              -o <out.zig> [--difftest <out_test.zig>] [--stubs <client.zig>]
         \\
     , .{why});
     return 2;

@@ -9,6 +9,8 @@
 
 const std = @import("std");
 const sel4 = @import("sel4.zig");
+const libsel4 = @import("sel4");
+const rt = @import("rt");
 const c = @import("common.zig");
 const Word = sel4.Word;
 const Msg = sel4.Msg;
@@ -47,7 +49,7 @@ pub fn faultEp() Word {
 var stacks: [max][16 * 1024]u8 align(4096) = undefined;
 /// Each worker's IPC buffer: 1 KiB each, all in one page.
 var ipc: [max]sel4.IPCBuffer align(4096) = undefined;
-var tls: [max]sel4.Tls = undefined;
+var tls: [max][4096]u8 align(64) = undefined;
 
 comptime {
     std.debug.assert(@sizeOf(sel4.IPCBuffer) == 1024);
@@ -224,33 +226,33 @@ export fn zel4_worker_entry() callconv(.naked) noreturn {
 
 /// The registers a worker starts with (seL4_UserContext order).
 pub fn startRegs(i: Word) [20]Word {
-    tls[i] = .{ .ipc_buffer = &ipc[i] };
+    // A fresh TLS block, whose __sel4_ipc_buffer is the worker's buffer.
+    const tp = rt.tlsInit(&tls[i]);
+    rt.tlsVarIn(tp, *sel4.IPCBuffer, &libsel4.sys.__sel4_ipc_buffer).* = &ipc[i];
     var regs: [20]Word = @splat(0);
     regs[0] = @intFromPtr(&zel4_worker_entry); // rip
     regs[1] = @intFromPtr(&stacks[i]) + stacks[i].len; // rsp
     regs[8] = i; // rdi
-    regs[18] = @intFromPtr(&tls[i]); // fs_base
+    regs[18] = tp; // fs_base
     return regs;
 }
 
+// Through libsel4's generated stubs (sel4.zig shows their whole reply).
+
 pub fn writeRegisters(tcb: Word, resume_target: bool, regs: []const Word) Msg {
-    var mrs: [22]Word = undefined;
-    mrs[0] = @intFromBool(resume_target);
-    mrs[1] = regs.len;
-    for (regs, 0..) |v, k| mrs[2 + k] = v;
-    return sel4.invoke(tcb, .TCBWriteRegisters, mrs[0 .. 2 + regs.len], &.{});
+    return sel4.tcbWriteRegisters(tcb, resume_target, regs);
 }
 
 pub fn readRegisters(tcb: Word, suspend_source: bool, count: Word) Msg {
-    return sel4.invoke(tcb, .TCBReadRegisters, &.{ @intFromBool(suspend_source), count }, &.{});
+    return sel4.tcbReadRegisters(tcb, suspend_source, count);
 }
 
 pub fn configure(tcb: Word, fault: Word, buffer: Word, buffer_frame: Word) Msg {
-    return sel4.invoke(tcb, .TCBConfigure, &.{ fault, 0, 0, buffer }, &.{ root, sel4.CapInitThreadVSpace, buffer_frame });
+    return sel4.tcbConfigure(tcb, fault, root, sel4.CapInitThreadVSpace, buffer, buffer_frame);
 }
 
 pub fn setPriority(tcb: Word, authority: Word, p: Word) Msg {
-    return sel4.invoke(tcb, .TCBSetPriority, &.{p}, &.{authority});
+    return sel4.tcbSetPriority(tcb, authority, p);
 }
 
 /// Make worker i: its TCB, command endpoint and badged report and fault

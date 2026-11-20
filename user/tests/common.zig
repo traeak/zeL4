@@ -62,25 +62,8 @@ pub fn expectEq(name: []const u8, got: Word, want: Word) void {
 
 // ---- bootinfo (libsel4 bootinfo_types.h, 230 untyped caps) ----
 
-pub const SlotRegion = extern struct { start: u64, end: u64 };
-pub const UntypedDesc = extern struct { paddr: u64, sizeBits: u8, isDevice: u8, padding: [6]u8 };
-pub const BootInfo = extern struct {
-    extraLen: u64,
-    nodeID: u64,
-    numNodes: u64,
-    numIOPTLevels: u64,
-    ipcBuffer: *sel4.IPCBuffer,
-    empty: SlotRegion,
-    sharedFrames: SlotRegion,
-    userImageFrames: SlotRegion,
-    userImagePaging: SlotRegion,
-    ioSpaceCaps: SlotRegion,
-    extraBIPages: SlotRegion,
-    initThreadCNodeSizeBits: u64,
-    initThreadDomain: u64,
-    untyped: SlotRegion,
-    untypedList: [230]UntypedDesc,
-};
+/// libsel4's (checked against the reference headers by test-libsel4).
+pub const BootInfo = @import("sel4").types.seL4_BootInfo;
 
 // ---- the root CNode ----
 
@@ -112,6 +95,19 @@ pub fn findUntyped() void {
     }
     if (ut == 0) @panic("no untyped above 16 MiB");
     print("test untyped: paddr={x} sizeBits={d}\n", .{ ut_paddr, ut_bits });
+}
+
+/// Print message register i of m, unless it is a register an unknown-syscall
+/// fault message reports that depends on timing: rcx, r11 and rsp hold
+/// either what the syscall saved or what an earlier timer interrupt left in
+/// the thread's saved context (seL4_UnknownSyscall_RCX, _R11, _RSP).
+pub fn printMR(m: Msg, i: usize) void {
+    const unknown_syscall = 2;
+    // Faults arrive with a worker's fault badge, 0x20 + n (workers.zig).
+    const is_fault = 0x20 <= m.badge and m.badge < 0x30;
+    if (is_fault and m.info.label == unknown_syscall and (i == 2 or i == 10 or i == 16)) {
+        print(" -", .{});
+    } else print(" {x}", .{m.mr[i]});
 }
 
 /// Report a step that must succeed: print only if it did not.

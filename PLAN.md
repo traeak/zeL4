@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M4 done (see Milestones).
+Status: M0 to M5 done (see Milestones).
 
 ## What this is and is not
 
@@ -509,6 +509,99 @@ Limits:
 **M5. Zig libsel4 and root task.** Generated stubs, bootinfo types, `user/rt`,
 `user/hello`. *Check: a Zig root task retypes an untyped, spawns a second
 thread and does an IPC round trip, on both kernels.*
+
+*Status: done.* libsel4 for x86_64 in
+Zig (BSD-2-Clause), as upstream's C names and representations: the raw layer
+a typed API will sit on.
+- `tools/idlgen` generates the client stubs (`sel4_client.h`) from the
+  interface XML, packed exactly as `syscall_stub_gen.py` packs them
+  (`tools/idlgen/stubs.zig`; installed as `zig-out/gen/sel4_client.zig`).
+- `libsel4/types.zig`: types, constants, object types, the IPC buffer,
+  bootinfo and fault definitions. `libsel4/sys.zig`: the IPC buffer
+  accessors (`__sel4_ipc_buffer` is thread-local, as in C) and every
+  syscall wrapper of this configuration, as inline asm. `libsel4/sel4.zig`
+  is the root (`types`, `sys`, `client`, `api`).
+- `user/rt`: entry, ELF TLS (variant II; `user/user.ld` now has `.tdata` and
+  `.tbss`), debug output, panic handler, and starting threads in the root
+  task's address space. `user/hello`: retypes an endpoint, notification
+  and TCB, starts a thread and does a call with 10 message words and a cap,
+  a reply, and a signal back; an initialised thread-local shows each thread
+  starts from its own copy of the TLS image.
+- `user/tests` now runs on libsel4 and rt: its message helpers use
+  libsel4's syscalls, its CNode, retype and TCB helpers the generated stubs
+  (through `user/tests/rec_sys.zig`, which records each stub's reply so the
+  tests still print all of it), its workers rt's TLS. A raw syscall path
+  remains for the malformed messages.
+
+Checks:
+- `zig build test-stubs`: every generated stub against the reference
+  build's `sel4_client.h`, translated by translate-c, with the syscall
+  primitives replaced on both sides by one recording mock. For 500 random
+  argument sets and kernel replies per stub (half of them successes, so the
+  output path runs), compared: invoked cap, tag, the four register words,
+  every IPC buffer word and cap written (sentinel-filled, so "not written"
+  differs from "wrote 0"), result and output structs. The two stub sets must
+  be equal. A planted bit-offset error and a planted cap-index swap each
+  fail on the first trial.
+- `zig build test-libsel4`: types.zig against the reference build's libsel4
+  headers: 225 constants by value, 78 types by size, alignment and every
+  field's offset and size, and both directions of name coverage (506 C
+  names) with listed exceptions. sys.zig must have every function upstream's
+  syscall and function headers define, except those listed with the
+  configuration that removes them (benchmarks, MCS, SMP, VT-x, dangerous MSR
+  access, code injection, the TLS-base syscall, error-IPC reporting).
+  Planted errors fail: a wrong constant, swapped fields, a deleted constant,
+  a dropped alignment, and a missing `seL4_Wait` (which the first version
+  of sys.zig did lack: the type oracle cannot see syscalls). The IPC buffer
+  accessors run on the host.
+- `zig build` compiles every libsel4 function for the user target
+  (`zig-out/libsel4-codegen.o`).
+- On the kernels: hello matches between zeL4 and the reference (61 lines;
+  60 under the emulator), and so does user/tests on libsel4 (755; 754),
+  with test-kernel and test-ref-cpus on all four CPU models, under KVM and
+  the emulator, in Debug and ReleaseSafe. Eight runs of each kernel, all at
+  once, give sixteen cross-paired comparisons that all match, for both
+  root tasks in Debug and in ReleaseSafe; under the emulator, six runs of
+  each give 36 matching comparisons for user/tests.
+
+Findings:
+- translate-c renders the C stubs' register loops
+  (`((seL4_Word *)&regs->rflags)[i]`) as indexing a single-item pointer,
+  which Zig rejects; the oracle build patches that one pattern. C's
+  `ReadRegisters`/`WriteRegisters` stubs read or write past
+  `seL4_UserContext` when `20 < count`; the Zig stubs stop at its end (the
+  kernel sees the same message).
+- The kernel does not write the message-info register for a signal
+  received on a notification or a failed non-blocking receive. The tests'
+  old raw path zeroed it first; libsel4, like the C, does not, so such
+  replies show whatever the caller had there (identical on both kernels).
+  A test that took a nonzero label from a non-blocking receive to mean "a
+  fault arrived" broke in ReleaseSafe; faults are now recognised by their
+  badge.
+- An unknown-syscall fault message reports the thread's rcx, r11 and rsp
+  as its saved context holds them: what the syscall entry saved, or what an
+  earlier timer interrupt left there. Which one is timing (a reference run
+  under the emulator differed from seven others), so user/tests hides those
+  three in such messages, as it already did for register dumps; the M4
+  output printed them and was stable only by luck.
+- An `export fn` in an imported file is not reliably analysed: a ReleaseSafe
+  tests image had no `_start` (and no loadable segments). `rt.panic` now
+  references `_start`, so installing rt's panic handler links the entry.
+- Upstream's non-MCS `seL4_Wait` returns nothing; `seL4_NBWait` exists only
+  under MCS.
+
+Limits:
+- The syscall asm is checked only by running it: every wrapper user/tests
+  and hello use (Call, CallWithMRs, Send, NBSend, Recv, NBRecv, Reply,
+  ReplyRecv, Signal, Wait, Poll, Yield, DebugPutChar, DebugHalt,
+  DebugDumpScheduler, DebugCapIdentify, DebugNameThread) runs on both
+  kernels; the other `*WithMRs` variants, DebugPutString and DebugSnapshot
+  do not.
+- Only the stubs user/tests and hello call (retype, the CNode operations,
+  TCB Configure, SetPriority, Read/WriteRegisters) run on a kernel; the
+  rest are checked against the C only.
+- No typed API yet (error unions, typed caps); that is the first item of
+  "Userspace, drivers and the GPU".
 
 **M6. Conformance.** Fetch sel4test and run it against zeL4. This needs the
 seL4 userland build (`repo`, seL4_tools, seL4_libs), which is not on this

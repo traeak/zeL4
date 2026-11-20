@@ -110,12 +110,18 @@ pub fn build(b: *std.Build) void {
         // Installed for reading: kernel code is written against these names.
         b.getInstallStep().dependOn(&b.addInstallFile(out, b.fmt("gen/{s}.zig", .{bf.name})).step);
     }
+    const shared_types_index = comptime for (zconfig.bitfields, 0..) |bf, i| {
+        if (std.mem.eql(u8, bf.name, "shared_types")) break i;
+    } else unreachable;
 
     // Syscall numbers and invocation labels from spec/libsel4 XML.
     const idl_run = idlgenRun(b, idlgen, defines);
     const api_zig = idl_run.addPrefixedOutputFileArg("-o", "api.zig");
     const api_module = b.createModule(.{ .root_source_file = api_zig });
     b.getInstallStep().dependOn(&b.addInstallFile(api_zig, "gen/api.zig").step);
+    // libsel4 client stubs (sel4_client.h in Zig), from the same XML.
+    const client_zig = idl_run.addPrefixedOutputFileArg("--stubs=", "sel4_client.zig");
+    b.getInstallStep().dependOn(&b.addInstallFile(client_zig, "gen/sel4_client.zig").step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -164,15 +170,94 @@ pub fn build(b: *std.Build) void {
     const kernel32 = k32.addOutputFileArg("zel4-kernel32.elf");
     b.getInstallStep().dependOn(&b.addInstallBinFile(kernel32, "zel4-kernel32.elf").step);
 
+    // ---- libsel4 (M5) -----------------------------------------------------
+    // Modules: sel4_types (libsel4/types.zig), sel4_sys (libsel4/sys.zig),
+    // sel4_client (the generated stubs) and sel4 (libsel4/sel4.zig, the
+    // root: types, sys, client, api). A user image takes
+    // `exe.root_module.addImport("sel4", libsel4.sel4)`. The modules take
+    // the target of the image that imports them.
+    // test-libsel4 checks types.zig against the reference build's headers
+    // (libsel4/check.zig) and runs the IPC buffer accessors on the host.
+    // `zig build` compiles every libsel4 function for user_target.
+    const libsel4 = blk: {
+        const arch_types_index = comptime for (zconfig.bitfields, 0..) |bf, i| {
+            if (std.mem.eql(u8, bf.name, "sel4_arch_types")) break i;
+        } else unreachable;
+        const types_m = b.createModule(.{
+            .root_source_file = b.path("libsel4/types.zig"),
+            .imports = &.{
+                .{ .name = "shared_types", .module = bitfield_modules[shared_types_index] },
+                .{ .name = "sel4_arch_types", .module = bitfield_modules[arch_types_index] },
+            },
+        });
+        const sys_m = b.createModule(.{
+            .root_source_file = b.path("libsel4/sys.zig"),
+            .imports = &.{
+                .{ .name = "sel4_types", .module = types_m },
+                .{ .name = "api", .module = api_module },
+            },
+        });
+        const client_m = b.createModule(.{
+            .root_source_file = client_zig,
+            .imports = &.{
+                .{ .name = "api", .module = api_module },
+                .{ .name = "sel4_types", .module = types_m },
+                .{ .name = "sel4_sys", .module = sys_m },
+            },
+        });
+        const sel4_m = b.createModule(.{
+            .root_source_file = b.path("libsel4/sel4.zig"),
+            .imports = &.{
+                .{ .name = "sel4_types", .module = types_m },
+                .{ .name = "sel4_sys", .module = sys_m },
+                .{ .name = "sel4_client", .module = client_m },
+                .{ .name = "api", .module = api_module },
+            },
+        });
+        break :blk .{ .types = types_m, .sys = sys_m, .client = client_m, .sel4 = sel4_m };
+    };
+
     // ---- root task images ----------------------------------------------
     // stub: prints a marker and halts. bidump: prints the bootinfo frame and
     // checks its state survives preemption.
     const stub = userImage(b, "stub-roottask", "user/stub/main.zig", user_target, optimize);
     const bidump = userImage(b, "bidump-roottask", "user/bidump/main.zig", user_target, optimize);
-    // tests: M4's system call and invocation tests (PLAN.md), compared
-    // between the kernels by test-bootlog.
+    // rt: the root task runtime (entry, TLS, output, threads) over libsel4.
+    const rt_module = b.createModule(.{
+        .root_source_file = b.path("user/rt/rt.zig"),
+        .imports = &.{.{ .name = "sel4", .module = libsel4.sel4 }},
+    });
+    // hello: M5's check, a libsel4 root task that spawns a thread and does
+    // IPC with it.
+    const hello = userImage(b, "hello-roottask", "user/hello/main.zig", user_target, optimize);
+    hello.root_module.addImport("sel4", libsel4.sel4);
+    hello.root_module.addImport("rt", rt_module);
+    // tests: the system call and invocation tests (M4, on libsel4 since M5),
+    // compared between the kernels by test-bootlog. They use their own
+    // instance of the generated stubs over rec_sys.zig, which records each
+    // stub's reply so the tests can print all of it.
     const tests = userImage(b, "tests-roottask", "user/tests/main.zig", user_target, optimize);
     tests.root_module.addImport("api", api_module);
+    tests.root_module.addImport("sel4", libsel4.sel4);
+    tests.root_module.addImport("rt", rt_module);
+    const rec_sys = b.createModule(.{
+        .root_source_file = b.path("user/tests/rec_sys.zig"),
+        .imports = &.{
+            .{ .name = "sel4_types", .module = libsel4.types },
+            .{ .name = "sel4_sys_real", .module = libsel4.sys },
+        },
+    });
+    tests.root_module.addImport("rec_sys", rec_sys);
+    // A copy: one file cannot be the root of two modules in one image.
+    const client_rec_zig = b.addWriteFiles().addCopyFile(client_zig, "sel4_client_rec.zig");
+    tests.root_module.addImport("client_rec", b.createModule(.{
+        .root_source_file = client_rec_zig,
+        .imports = &.{
+            .{ .name = "api", .module = api_module },
+            .{ .name = "sel4_types", .module = libsel4.types },
+            .{ .name = "sel4_sys", .module = rec_sys },
+        },
+    }));
 
     // ---- reference C kernel -----------------------------------------------
     // Built from upstream seL4 by tools/ref/build.sh into .ref/ (gitignored).
@@ -216,6 +301,7 @@ pub fn build(b: *std.Build) void {
         .{ .task = stub, .markers = &.{"ZEL4-STUB-OK"}, .zel4_markers = &.{"ZEL4-STUB-OK"} },
         .{ .task = bidump, .markers = &.{"ZEL4-PREEMPT-OK"}, .zel4_markers = &.{ "ZEL4-PREEMPT-OK", "ZEL4-USER-TICKS-OK" } },
         .{ .task = tests, .markers = &.{"ZEL4-TESTS-OK"}, .zel4_markers = &.{"ZEL4-TESTS-OK"} },
+        .{ .task = hello, .markers = &.{"ZEL4-HELLO-OK"}, .zel4_markers = &.{"ZEL4-HELLO-OK"} },
     };
 
     const test_kernel = b.step("test-kernel", "Boot zeL4 headless with each root task on each baseline CPU model");
@@ -335,9 +421,163 @@ pub fn build(b: *std.Build) void {
         test_bootlog.dependOn(&diff.step);
     }
 
+    const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
+    {
+        const tc = b.addTranslateC(.{
+            .root_source_file = b.path("libsel4/shim/types.h"),
+            .target = host,
+            .optimize = .Debug,
+        });
+        tc.step.dependOn(&ref_build.step);
+        for ([_][]const u8{
+            ".ref/build/gen_config",                       ".ref/build/libsel4/autoconf",
+            ".ref/build/libsel4/gen_config",               ".ref/build/libsel4/include",
+            ".ref/build/libsel4/sel4_arch_include/x86_64", ".ref/build/libsel4/arch_include/x86",
+        }) |dir| tc.addIncludePath(b.path(dir));
+        for ([_][]const u8{ "include", "arch_include/x86", "sel4_arch_include/x86_64", "sel4_plat_include/pc99", "mode_include/64" }) |dir|
+            tc.addIncludePath(.{ .cwd_relative = b.fmt("{s}/libsel4/{s}", .{ sel4_src, dir }) });
+        const t = b.addTest(.{
+            .name = "libsel4",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("libsel4/check.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "libsel4_c", .module = tc.createModule() },
+                    .{ .name = "sel4_types", .module = libsel4.types },
+                    .{ .name = "sel4_sys", .module = libsel4.sys },
+                },
+            }),
+        });
+        // Upstream's syscall and function headers, for the check that
+        // sys.zig has every function they define (libsel4/check.zig).
+        for ([_][]const u8{
+            "sel4_arch_include/x86_64/sel4/sel4_arch/syscalls.h",
+            "sel4_arch_include/x86_64/sel4/sel4_arch/syscalls_syscall.h",
+            "arch_include/x86/sel4/arch/syscalls.h",
+            "include/sel4/syscalls.h",
+            "include/sel4/syscalls_master.h",
+            "include/sel4/functions.h",
+        }, 0..) |h, i| t.root_module.addAnonymousImport(b.fmt("sys_header{d}", .{i}), .{
+            .root_source_file = .{ .cwd_relative = b.fmt("{s}/libsel4/{s}", .{ sel4_src, h }) },
+        });
+        test_libsel4.dependOn(&b.addRunArtifact(t).step);
+
+        // Code generation for the user target (Zig analyses lazily, and no
+        // image need use every function): an object exporting the address
+        // of every non-inline, non-generic function of the four modules.
+        const codegen_src = b.addWriteFiles().add("libsel4_codegen.zig",
+            \\const sel4 = @import("sel4");
+            \\fn isCode(comptime T: type, comptime name: []const u8) bool {
+            \\    const info = @typeInfo(@TypeOf(@field(T, name)));
+            \\    if (info != .@"fn") return false;
+            \\    return !info.@"fn".is_generic and info.@"fn".attrs.@"callconv" != .@"inline";
+            \\}
+            \\fn count(comptime T: type) usize {
+            \\    var n: usize = 0;
+            \\    for (@typeInfo(T).@"struct".decl_names) |name| {
+            \\        if (isCode(T, name)) n += 1;
+            \\    }
+            \\    return n;
+            \\}
+            \\fn table(comptime T: type) [count(T)]*const anyopaque {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var out: [count(T)]*const anyopaque = undefined;
+            \\    var i: usize = 0;
+            \\    for (@typeInfo(T).@"struct".decl_names) |name| {
+            \\        if (isCode(T, name)) {
+            \\            out[i] = @ptrCast(&@field(T, name));
+            \\            i += 1;
+            \\        }
+            \\    }
+            \\    return out;
+            \\}
+            \\export const libsel4_types_fns = table(sel4.types);
+            \\export const libsel4_sys_fns = table(sel4.sys);
+            \\export const libsel4_client_fns = table(sel4.client);
+            \\
+        );
+        const obj = b.addObject(.{
+            .name = "libsel4-codegen",
+            .root_module = b.createModule(.{
+                .root_source_file = codegen_src,
+                .target = user_target,
+                .optimize = optimize,
+                .red_zone = false,
+                .pic = false,
+                .imports = &.{.{ .name = "sel4", .module = libsel4.sel4 }},
+            }),
+            .use_llvm = true,
+        });
+        // Depending on the emitted object makes the step generate code.
+        const codegen = b.addInstallFile(obj.getEmittedBin(), "libsel4-codegen.o");
+        b.getInstallStep().dependOn(&codegen.step);
+        test_libsel4.dependOn(&codegen.step);
+    }
+
+    // libsel4 client stubs against the reference build's sel4_client.h.
+    const test_stubs = b.step("test-stubs", "Check the generated libsel4 stubs against upstream's sel4_client.h");
+    {
+        const run = idlgenRun(b, idlgen, defines);
+        _ = run.addPrefixedOutputFileArg("-o", "api.zig");
+        const stubs_zig = run.addPrefixedOutputFileArg("--stubs=", "sel4_client.zig");
+        const tc = b.addTranslateC(.{
+            .root_source_file = b.path("tools/idlgen/shim/client.h"),
+            .target = host,
+            .optimize = .Debug,
+        });
+        tc.step.dependOn(&ref_build.step);
+        const sel4_src_lib = b.fmt("{s}/libsel4", .{sel4_src});
+        for ([_][]const u8{
+            ".ref/build/gen_config",                       ".ref/build/libsel4/autoconf",
+            ".ref/build/libsel4/gen_config",               ".ref/build/libsel4/include",
+            ".ref/build/libsel4/sel4_arch_include/x86_64", ".ref/build/libsel4/arch_include/x86",
+        }) |dir| tc.addIncludePath(b.path(dir));
+        for ([_][]const u8{ "include", "arch_include/x86", "sel4_arch_include/x86_64", "sel4_plat_include/pc99", "mode_include/64" }) |dir|
+            tc.addIncludePath(.{ .cwd_relative = b.fmt("{s}/{s}", .{ sel4_src_lib, dir }) });
+        // translate-c renders C's ((seL4_Word *)&regs->rflags)[i] in the
+        // TCB register loops as indexing a single-item pointer, which Zig
+        // rejects; make those many-item pointers. Nothing else is changed.
+        const fix = b.addSystemCommand(&.{ "sed", "-E", "s/\\(&(regs\\.\\*\\.[a-z0-9_]+)\\)\\[/@as([*c]seL4_Word, @ptrCast(\\&\\1))[/g" });
+        fix.addFileArg(tc.getOutput());
+        const client_c = fix.captureStdOut(.{ .basename = "client.zig" });
+        const types_mod = libsel4.types;
+        const mock_mod = b.createModule(.{
+            .root_source_file = b.path("tools/idlgen/stubs_mock.zig"),
+            .imports = &.{.{ .name = "sel4_types", .module = types_mod }},
+        });
+        const stubs_mod = b.createModule(.{
+            .root_source_file = stubs_zig,
+            .imports = &.{
+                .{ .name = "api", .module = api_module },
+                .{ .name = "sel4_types", .module = types_mod },
+                .{ .name = "sel4_sys", .module = mock_mod },
+            },
+        });
+        const t = b.addTest(.{
+            .name = "stubs",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/idlgen/stubs_test.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "client_c", .module = b.createModule(.{ .root_source_file = client_c }) },
+                    .{ .name = "stubs", .module = stubs_mod },
+                    .{ .name = "sel4_sys", .module = mock_mod },
+                    .{ .name = "sel4_types", .module = types_mod },
+                },
+            }),
+        });
+        t.root_module.addAnonymousImport("sel4_client_h", .{ .root_source_file = b.path(".ref/build/libsel4/include/interfaces/sel4_client.h") });
+        t.step.dependOn(&ref_build.step);
+        test_stubs.dependOn(&b.addRunArtifact(t).step);
+    }
+
     const test_gen = b.step("test-gen", "Check all generators and the config against the reference build");
     test_gen.dependOn(test_bfgen);
     test_gen.dependOn(test_idlgen);
+    test_gen.dependOn(test_stubs);
+    test_gen.dependOn(test_libsel4);
     test_gen.dependOn(test_config);
 
     // ---- host unit tests --------------------------------------------------

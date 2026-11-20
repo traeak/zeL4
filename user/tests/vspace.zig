@@ -42,7 +42,9 @@ fn workerRead(name: []const u8, a: Word) void {
     expect("let worker run", w.setPriority(sel4.CapInitThreadTCB, sel4.CapInitThreadTCB, 50), sel4.NoError);
     expect("root back up", w.setPriority(sel4.CapInitThreadTCB, sel4.CapInitThreadTCB, 255), sel4.NoError);
     const f = sel4.nbRecv(w.faultEp());
-    if (f.info.label != 0) {
+    // A fault carries the worker's fault badge; a failed non-blocking
+    // receive has badge 0 (and no defined message info).
+    if (f.badge != 0) {
         showMsg(name, f);
         const regs = w.startRegs(0);
         expect("restart", w.writeRegisters(w.tcbSlot(0), false, &regs), sel4.NoError);
@@ -57,7 +59,9 @@ fn workerWrite(name: []const u8, a: Word, v: Word) void {
     expect("let worker run", w.setPriority(sel4.CapInitThreadTCB, sel4.CapInitThreadTCB, 50), sel4.NoError);
     expect("root back up", w.setPriority(sel4.CapInitThreadTCB, sel4.CapInitThreadTCB, 255), sel4.NoError);
     const f = sel4.nbRecv(w.faultEp());
-    if (f.info.label != 0) {
+    // A fault carries the worker's fault badge; a failed non-blocking
+    // receive has badge 0 (and no defined message info).
+    if (f.badge != 0) {
         showMsg(name, f);
         const regs = w.startRegs(0);
         expect("restart", w.writeRegisters(w.tcbSlot(0), false, &regs), sel4.NoError);

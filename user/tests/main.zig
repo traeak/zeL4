@@ -11,35 +11,21 @@
 // - Threads are ordered by priority and blocking, never by the timer, and
 //   only the root task prints while more than one thread is runnable.
 
-const std = @import("std");
-const sel4 = @import("sel4.zig");
 const c = @import("common.zig");
+const rt = @import("rt");
 const print = c.print;
 
-pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
-    print("tests panic: {s}\n", .{msg});
-    sel4.halt();
+pub const panic = rt.panic;
+
+comptime {
+    _ = rt; // links in rt's _start
 }
 
-// ---- entry ----
+/// Debug builds give every temporary its own stack slot, and the test
+/// functions have hundreds of message temporaries.
+pub const rt_stack_size: usize = 1024 * 1024;
 
-var root_tls: sel4.Tls = undefined;
-
-export fn _start() callconv(.naked) noreturn {
-    asm volatile (
-        \\leaq stack+1048576(%%rip), %%rsp
-        \\call %[main:P]
-        \\ud2
-        :
-        : [main] "X" (&main),
-    );
-}
-
-export var stack: [1024 * 1024]u8 align(16) = undefined;
-
-fn main(bi: *const c.BootInfo) callconv(.c) noreturn {
-    root_tls = .{ .ipc_buffer = bi.ipcBuffer };
-    sel4.setTls(&root_tls);
+pub fn main(bi: *const c.BootInfo) void {
     print("ZEL4-TESTS-BEGIN\n", .{});
     c.bi = bi;
     c.findUntyped();
@@ -53,5 +39,4 @@ fn main(bi: *const c.BootInfo) callconv(.c) noreturn {
 
     print("ZEL4-TESTS-END failures={d}\n", .{c.failures});
     if (c.failures == 0) print("ZEL4-TESTS-OK\n", .{});
-    sel4.halt();
 }

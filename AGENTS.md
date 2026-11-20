@@ -1,0 +1,116 @@
+# AGENTS.md
+
+Guidance for coding agents working on zeL4. `PLAN.md` is the project plan
+and record (milestones, status, findings, limits); read it before starting.
+
+## What zeL4 is
+
+A Zig port of the seL4 microkernel (upstream: `../seL4` at `c98d70adf`),
+its in-kernel drivers, `libsel4` and a Zig userspace, for modern x86_64
+(AMD Zen 1 / Intel Skylake and later; baseline x86-64-v3 plus FSGSBASE,
+SMEP, SMAP, XSAVEC). No C is compiled into zeL4. The upstream C kernel is
+built only as a test reference, into `.ref/`.
+
+Correctness is established by comparison with the reference kernel, not by
+proof: the same root tasks run on both kernels under QEMU and their output
+must match line for line.
+
+## Toolchain
+
+- Zig 0.17.1 (`~/.zigup/0.17.1`; std at `~/.zigup/0.17.1/lib/std`). APIs
+  differ from older Zig; check the std source rather than memory. Known
+  0.17 details: `@typeInfo` of a function has `param_types`, of a struct
+  `field_names`/`field_types`; `std.meta.declarations` yields names;
+  `std.zig.Ast.parse(gpa, src, .{})`.
+- Freestanding images (kernel, root tasks) use the LLVM backend.
+- QEMU (`qemu-system-x86_64`) with KVM on the dev host; `-Dkvm=false` uses
+  the emulator.
+- The reference build needs a Python venv; `tools/ref/build.sh` makes it.
+
+## Layout
+
+```
+build.zig, build/config.zig   build and kernel configuration
+spec/                         .bf and .xml inputs copied from upstream
+tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs)
+tools/qemu-check              headless QEMU run that passes on marker strings
+tools/bootlog-diff            compares zeL4's output with the reference's
+kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
+libsel4/                      Zig libsel4 (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-Clause)
+.ref/                         reference build output (gitignored)
+```
+
+## Commands
+
+| Command | What it checks |
+|---|---|
+| `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
+| `zig build test` | host unit tests (tools) |
+| `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config) |
+| `zig build test-kernel` | each root task on zeL4, four CPU models |
+| `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
+| `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
+
+A change is done when all of these pass under KVM and under the emulator
+(`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`
+builds the reference kernel; the reference-comparing steps build it on
+demand.
+
+## Rules
+
+- **Comparisons:** write ordering comparisons only with `<` or `<=`, never
+  `>` or `>=` (flip the operands: `a > b` becomes `b < a`). This covers
+  code, comments and code emitted by generators. The one exception is
+  kernel output text ported from upstream (`userError`/`printf` messages
+  such as "start > end"), which must stay byte-identical.
+- **Porting:** function for function, same names, order and control flow
+  as upstream, so the Zig reads against the C. A function goes in the Zig
+  file mirroring the upstream `.c` that defines it (`src/object/cnode.c` ->
+  `kernel/object/cnode.zig`); header inlines go with their `.c`
+  counterpart, structures-header inlines in `kernel/object/structures.zig`.
+  Keep upstream's explanatory comments. Copy the upstream copyright lines
+  into the file header.
+- **Arithmetic on user values:** C wraps; safe-mode Zig panics. Use `+%`,
+  `-%`, `*%` where C relies on wrapping, guard shifts, and never let a
+  user-controlled value panic the kernel.
+- **Kernel output** (`userError`, fault reports, scheduler dumps) must match
+  the reference kernel byte for byte: format strings are translated to
+  produce the same bytes (`%p` is `0x` plus minimal hex, or `0`).
+- **Inline asm:** never use the `"m"` constraint (it passes a pointer's
+  address); use registers. Multiple outputs work in 0.17.
+- **Globals** that upstream leaves in zeroed BSS are zero-initialised
+  explicitly, not `undefined`.
+- **Generated code** comes from `spec/` through `tools/`; never edit
+  `zig-out/gen/`. Generators are checked against upstream's generators'
+  output (`test-gen`), including planted-bug checks.
+- **Licences:** `kernel/` is GPL-2.0-only (derived from the kernel);
+  `libsel4/`, `user/` and `tools/` are BSD-2-Clause. Don't derive BSD code
+  from GPL code.
+- **Not ported** (fail loudly where reachable): MCS, SMP, VT-x, IOMMU,
+  capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
+
+## Tests that compare with the reference
+
+- Output must not depend on timing or on which kernel runs it: take
+  objects from an untyped found by physical address (16 MiB or above; the
+  lower untypeds differ between the kernels), don't print slot numbers
+  taken from the bootinfo, order threads by priority and blocking (never by
+  the timer), and let only one runnable thread print.
+- Run a new test on the reference kernel first and on several CPU models
+  and accelerators; anything that varies is a test bug.
+- Plant a bug to show a new check can fail, then restore.
+- `bootlog-diff` masks only what must differ (image-dependent addresses,
+  `userError` function/line, the idle thread's IP); widening a mask needs a
+  reason in `PLAN.md`.
+
+## Workflow
+
+- Commit only when asked; milestones are committed one at a time after the
+  user agrees. Commit messages end with the attribution line the
+  environment specifies.
+- Record status, findings, differences from upstream and untested areas in
+  `PLAN.md` under the milestone.
+- Don't use `pkill -f` with a pattern that also matches the running shell.
+- Zig build steps with side effects share an output directory: give their
+  outputs distinct names.

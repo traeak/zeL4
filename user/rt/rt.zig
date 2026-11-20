@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// Minimal runtime for zeL4 root tasks: entry point, thread-local storage,
+// debug output, panic handler, and starting more threads in the same
+// address space and CSpace.
+//
+// A root task's root source file declares
+//
+//     pub const panic = rt.panic;
+//     pub fn main(bi: *const sel4.types.seL4_BootInfo) void { ... }
+//
+// and optionally `pub const rt_stack_size: usize` (default 64 KiB).
+//
+// (the panic handler also pulls in `_start`). When main returns the
+// runtime halts the system through seL4_DebugHalt.
+//
+// TLS follows the x86_64 ELF variant II layout: the thread pointer (FS
+// base) points just past the thread's TLS block and holds its own address;
+// thread-local variables sit below it. libsel4 keeps each thread's IPC
+// buffer address in the thread-local `__sel4_ipc_buffer`.
+
+const std = @import("std");
+const root = @import("root");
+const sel4 = @import("sel4");
+const t = sel4.types;
+const sys = sel4.sys;
+const client = sel4.client;
+
+// ---- linker-script symbols (user/user.ld) ----
+
+extern const __image_start: u8;
+extern const __tdata_start: u8;
+extern const __tdata_end: u8;
+extern const __tbss_end: u8;
+extern const __tls_align: u8;
+
+pub fn imageStart() usize {
+    return @intFromPtr(&__image_start);
+}
+
+// ---- thread-local storage ----
+
+/// The space a thread's TLS needs: its block, the self pointer at the
+/// thread pointer, and slack to align the block.
+pub fn tlsSize() usize {
+    return tlsBlockSize() + 16 + tlsAlign();
+}
+
+fn tlsAlign() usize {
+    return @max(@intFromPtr(&__tls_align), 16);
+}
+
+/// The TLS segment's size rounded up to its alignment: how far below the
+/// thread pointer the block starts (what the linker assumes for variant II).
+fn tlsBlockSize() usize {
+    const memsz = @intFromPtr(&__tbss_end) - @intFromPtr(&__tdata_start);
+    return std.mem.alignForward(usize, memsz, tlsAlign());
+}
+
+/// Lay out a TLS block in `mem` and return its thread pointer.
+pub fn tlsInit(mem: []u8) usize {
+    std.debug.assert(tlsSize() <= mem.len);
+    const block = std.mem.alignForward(usize, @intFromPtr(mem.ptr), tlsAlign());
+    const tp = block + tlsBlockSize();
+    const tdata_len = @intFromPtr(&__tdata_end) - @intFromPtr(&__tdata_start);
+    const dst: [*]u8 = @ptrFromInt(block);
+    const src: [*]const u8 = @ptrCast(&__tdata_start);
+    @memcpy(dst[0..tdata_len], src[0..tdata_len]);
+    @memset(dst[tdata_len..tlsBlockSize()], 0);
+    const self: *usize = @ptrFromInt(tp);
+    self.* = tp;
+    return tp;
+}
+
+pub fn setThreadPointer(tp: usize) void {
+    asm volatile ("wrfsbase %[tp]"
+        :
+        : [tp] "r" (tp),
+        : .{ .memory = true });
+}
+
+fn threadPointer() usize {
+    return asm volatile ("rdfsbase %[tp]"
+        : [tp] "=r" (-> usize),
+    );
+}
+
+/// Where a thread-local variable of this thread lives in the thread whose
+/// thread pointer is `tp` (the same offset from the thread pointer).
+pub fn tlsVarIn(tp: usize, comptime T: type, this_threads: *T) *T {
+    const offset = @intFromPtr(this_threads) -% threadPointer();
+    return @ptrFromInt(tp +% offset);
+}
+
+// ---- output ----
+
+fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    for (w.buffer[0..w.end]) |c| sys.seL4_DebugPutChar(c);
+    w.end = 0;
+    var n: usize = 0;
+    for (data[0 .. data.len - 1]) |chunk| {
+        for (chunk) |c| sys.seL4_DebugPutChar(c);
+        n += chunk.len;
+    }
+    const last = data[data.len - 1];
+    for (0..splat) |_| for (last) |c| sys.seL4_DebugPutChar(c);
+    return n + last.len * splat;
+}
+
+/// Debug output (seL4_DebugPutChar). One writer for all threads: print only
+/// from one thread at a time.
+var out_buf: [256]u8 = undefined;
+var out: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &out_buf };
+
+pub fn print(comptime fmt: []const u8, args: anytype) void {
+    out.print(fmt, args) catch {};
+    out.flush() catch {};
+}
+
+pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
+    // Every root task installs this handler; referencing the entry point
+    // here makes sure it is analysed and linked (an export in an imported
+    // file is not otherwise guaranteed to be).
+    _ = &_start;
+    print("panic: {s}\n", .{msg});
+    sys.seL4_DebugHalt();
+    while (true) {}
+}
+
+// ---- entry ----
+
+/// The initial thread's stack: 64 KiB, or `rt_stack_size` if the root
+/// source file declares it.
+const stack_size: usize = if (@hasDecl(root, "rt_stack_size")) root.rt_stack_size else 64 * 1024;
+export var zel4_rt_initial_stack: [stack_size]u8 align(16) = undefined;
+var initial_tls: [4096]u8 align(64) = undefined;
+
+export fn _start() callconv(.naked) noreturn {
+    // seL4 starts the root task with no stack; rdi holds the bootinfo
+    // frame's address.
+    asm volatile (std.fmt.comptimePrint(
+            \\leaq zel4_rt_initial_stack+{d}(%%rip), %%rsp
+            \\call %[start:P]
+            \\ud2
+        , .{stack_size})
+        :
+        : [start] "X" (&start),
+    );
+}
+
+fn start(bi: *const t.seL4_BootInfo) callconv(.c) noreturn {
+    if (initial_tls.len < tlsSize()) {
+        // No TLS yet, so no IPC buffer: print and halt only.
+        for ("rt: TLS image too large\n") |c| sys.seL4_DebugPutChar(c);
+        sys.seL4_DebugHalt();
+    }
+    setThreadPointer(tlsInit(&initial_tls));
+    sys.seL4_SetIPCBuffer(bi.ipcBuffer);
+    root.main(bi);
+    sys.seL4_DebugHalt();
+    while (true) {}
+}
+
+// ---- threads ----
+
+/// A thread sharing the root task's address space and CSpace.
+pub const Thread = struct {
+    tcb: t.seL4_CPtr,
+    tp: usize,
+
+    pub const Config = struct {
+        /// An unconfigured TCB.
+        tcb: t.seL4_CPtr,
+        /// Where its faults go (a cap in the root CNode), or 0.
+        fault_ep: t.seL4_CPtr = 0,
+        priority: t.seL4_Word,
+        /// Its IPC buffer: 1 KiB-aligned memory in the root task image, and
+        /// the cap to the frame holding it.
+        ipc_buffer: *t.seL4_IPCBuffer,
+        ipc_buffer_frame: t.seL4_CPtr,
+        stack: []align(16) u8,
+        /// At least tlsSize() bytes.
+        tls: []u8,
+        entry: *const fn (arg: usize) callconv(.c) noreturn,
+        arg: usize = 0,
+        name: ?[*:0]const u8 = null,
+    };
+
+    /// Configure the TCB and start it running `entry(arg)`.
+    pub fn start(c: Config) t.seL4_Error {
+        var err = client.seL4_TCB_Configure(c.tcb, c.fault_ep, t.seL4_CapInitThreadCNode, 0, t.seL4_CapInitThreadVSpace, 0, @intFromPtr(c.ipc_buffer), c.ipc_buffer_frame);
+        if (err != .seL4_NoError) return err;
+        err = client.seL4_TCB_SetPriority(c.tcb, t.seL4_CapInitThreadTCB, c.priority);
+        if (err != .seL4_NoError) return err;
+        if (c.name) |n| sys.seL4_DebugNameThread(c.tcb, n);
+        const tp = tlsInit(c.tls);
+        // The new thread's __sel4_ipc_buffer, at the same offset from its
+        // thread pointer as ours.
+        tlsVarIn(tp, *t.seL4_IPCBuffer, &sys.__sel4_ipc_buffer).* = c.ipc_buffer;
+        var regs = std.mem.zeroes(t.seL4_UserContext);
+        regs.rip = @intFromPtr(c.entry);
+        // As if called: the return address slot below a 16-byte aligned top.
+        regs.rsp = std.mem.alignBackward(usize, @intFromPtr(c.stack.ptr) + c.stack.len, 16) - 8;
+        regs.rdi = c.arg;
+        regs.fs_base = tp;
+        return client.seL4_TCB_WriteRegisters(c.tcb, 1, 0, @sizeOf(t.seL4_UserContext) / @sizeOf(t.seL4_Word), &regs);
+    }
+};
+
+/// The cap to the root task image frame holding `vaddr`: the kernel hands
+/// out the image's frames in address order from the image's start.
+pub fn imageFrameCap(bi: *const t.seL4_BootInfo, vaddr: usize) t.seL4_CPtr {
+    return bi.userImageFrames.start + (vaddr - imageStart()) / 4096;
+}

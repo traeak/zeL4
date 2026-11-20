@@ -621,6 +621,30 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(check_gen).step);
+
+    // ---- comparison rule (AGENTS.md) ----------------------------------------
+    // Ordering comparisons only with < and <=, in the sources and in what the
+    // generators emit.
+    const cmpcheck = b.addExecutable(.{
+        .name = "cmpcheck",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/cmpcheck/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+        }),
+    });
+    const cmpcheck_run = b.addRunArtifact(cmpcheck);
+    cmpcheck_run.setName("cmpcheck");
+    // The source directories are not tracked as inputs, so always run.
+    cmpcheck_run.has_side_effects = true;
+    for ([_][]const u8{ "build.zig", "build", "kernel", "libsel4", "user", "tools" }) |p| cmpcheck_run.addArg(p);
+    for (bitfield_modules) |m| cmpcheck_run.addFileArg(m.root_source_file.?);
+    cmpcheck_run.addFileArg(api_zig);
+    cmpcheck_run.addFileArg(client_zig);
+    const check_style = b.step("check-style", "Check that ordering comparisons use only < and <=");
+    check_style.dependOn(&cmpcheck_run.step);
+    test_step.dependOn(check_style);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cmpcheck.root_module })).step);
 }
 
 /// A bfgen run for one specification with the include path and config

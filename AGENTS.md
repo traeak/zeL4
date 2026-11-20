@@ -35,6 +35,7 @@ spec/                         .bf and .xml inputs copied from upstream
 tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs)
 tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's
+tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
 user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-Clause)
@@ -46,7 +47,8 @@ user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-
 | Command | What it checks |
 |---|---|
 | `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
-| `zig build test` | host unit tests (tools) |
+| `zig build test` | host unit tests (tools), and `check-style` |
+| `zig build check-style` | the comparison rule, in sources and generated code (`tools/cmpcheck`) |
 | `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config) |
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
@@ -63,7 +65,9 @@ demand.
   `>` or `>=` (flip the operands: `a > b` becomes `b < a`). This covers
   code, comments and code emitted by generators. The one exception is
   kernel output text ported from upstream (`userError`/`printf` messages
-  such as "start > end"), which must stay byte-identical.
+  such as "start > end"), which must stay byte-identical. `check-style`
+  enforces this: it rejects `>`/`>=` in code (via the parser) and in
+  comments; string literals and backquoted text in comments are exempt.
 - **Porting:** function for function, same names, order and control flow
   as upstream, so the Zig reads against the C. A function goes in the Zig
   file mirroring the upstream `.c` that defines it (`src/object/cnode.c` ->

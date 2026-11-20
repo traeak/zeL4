@@ -231,7 +231,8 @@ pub const Preprocessor = struct {
     }
 
     // ---- #if expressions: integers, identifiers (0 if undefined), defined(),
-    // ! ~ unary -, * / %, + -, < <= > >=, == !=, &&, ||, parentheses.
+    // `!` `~` unary `-`, `*` `/` `%`, `+` `-`, `<` `<=` `>` `>=`, `==` `!=`, `&&`,
+    // `||`, parentheses.
 
     fn evalCondition(pp: *Preprocessor, origin: Origin, expr: []const u8) Error!bool {
         var p: ExprParser = .{ .pp = pp, .origin = origin, .src = expr };

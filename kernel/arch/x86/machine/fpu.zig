@@ -94,7 +94,7 @@ pub fn Arch_initFpu() bool {
     m.write_xcr0(desired_features);
     // validate the xsave buffer size and instruction
     const needed = m.x86_cpuid_ebx(0x0d, 0x0);
-    if (needed > config.xsave_size) {
+    if (config.xsave_size < needed) {
         io.printf("XSAVE buffer set set to {d}, but needs to be at least {d}\n", .{ config.xsave_size, needed });
         return false;
     }

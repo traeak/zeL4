@@ -69,7 +69,7 @@ fn parse_bool(cmdline_in: [*:0]const u8, opt: []const u8) bool {
 fn str_to_long(s: []const u8) i64 {
     var base: u8 = 10;
     var str = s;
-    if (str.len >= 2 and str[0] == '0' and (str[1] == 'x' or str[1] == 'X')) {
+    if (2 <= str.len and str[0] == '0' and (str[1] == 'x' or str[1] == 'X')) {
         base = 16;
         str = str[2..];
     }
@@ -82,7 +82,7 @@ fn str_to_long(s: []const u8) i64 {
             'A'...'F' => c - 'A' + 10,
             else => return -1,
         };
-        if (d >= base) return -1;
+        if (base <= d) return -1;
         val = val * base + d;
     }
     return val;

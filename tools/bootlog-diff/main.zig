@@ -136,7 +136,7 @@ fn normalizeUntypeds(arena: std.mem.Allocator, a: *[]const []const u8, b: *[]con
     const ea = reservedEnd(a.*) orelse return;
     const eb = reservedEnd(b.*) orelse return;
     const lo = @max(ea, eb);
-    // The first RAM untyped address >= lo present in both logs.
+    // The first RAM untyped address a, lo <= a, present in both logs.
     var threshold: ?u64 = null;
     for (a.*) |la| {
         const ua = parseUntyped(la) orelse continue;
@@ -157,7 +157,7 @@ fn normalizeUntypeds(arena: std.mem.Allocator, a: *[]const []const u8, b: *[]con
     // Size-aligned chunks cannot straddle the next power of two above both
     // images, so both decompositions agree from there at the latest: a higher
     // threshold means a real difference is being masked.
-    if (th > std.math.ceilPowerOfTwoAssert(u64, lo)) return error.UntypedMaskTooHigh;
+    if (std.math.ceilPowerOfTwoAssert(u64, lo) < th) return error.UntypedMaskTooHigh;
     try checkDropped(a.*, ea, th);
     try checkDropped(b.*, eb, th);
     for ([_]*[]const []const u8{ a, b }) |lines| {
@@ -194,10 +194,10 @@ fn checkDropped(lines: []const []const u8, reserved_end: u64, threshold: u64) !v
     var free_next: ?u64 = null;
     for (lines) |l| {
         const u = parseUntyped(l) orelse continue;
-        if (!u.ram or u.paddr >= threshold) continue;
+        if (!u.ram or threshold <= u.paddr) continue;
         const end = u.paddr + (@as(u64, 1) << u.size_bits);
         if (u.paddr < reserved_end) {
-            if (u.paddr != boot_next or end > reserved_end) return error.BootUntypedsNotContiguous;
+            if (u.paddr != boot_next or reserved_end < end) return error.BootUntypedsNotContiguous;
             boot_next = end;
         } else {
             if (free_next) |n| if (u.paddr != n) return error.FreeUntypedsNotContiguous;
@@ -219,7 +219,7 @@ fn maskReserved(arena: std.mem.Allocator, lines: []const []const u8) ![]const []
         }
         if (in_list) {
             const t = std.mem.trim(u8, l, " ");
-            if (t.len > 0 and t[0] == '[') {
+            if (0 < t.len and t[0] == '[') {
                 if (std.mem.indexOf(u8, l, "..")) |dots| {
                     try out.append(arena, try std.fmt.allocPrint(arena, "{s}..*)", .{l[0..dots]}));
                     continue;

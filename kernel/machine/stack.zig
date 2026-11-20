@@ -22,7 +22,7 @@ pub fn paint() void {
     );
     const bottom = @intFromPtr(&kernel_stack_alloc);
     const limit = sp - 256;
-    if (limit <= bottom or sp > bottom + size) return;
+    if (limit <= bottom or bottom + size < sp) return;
     @memset(kernel_stack_alloc[0 .. limit - bottom], pattern);
     setCanary();
 }

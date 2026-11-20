@@ -55,7 +55,7 @@ fn checkPrio(prio: st.prio_t, auth: *tcb_t) exception_t {
     std.debug.assert(mcp <= sel4.seL4_MaxPrio);
 
     // can't assign a priority greater than our own mcp
-    if (prio > mcp) {
+    if (mcp < prio) {
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = sel4.seL4_MinPrio;
         f.current_syscall_error.rangeErrorMax = mcp;
@@ -66,7 +66,7 @@ fn checkPrio(prio: st.prio_t, auth: *tcb_t) exception_t {
 }
 
 pub inline fn ready_queues_index(dom: t.word_t, prio: t.word_t) t.word_t {
-    if (ks.numDomains > 1) return dom * config.num_priorities + prio;
+    if (1 < ks.numDomains) return dom * config.num_priorities + prio;
     std.debug.assert(dom == 0);
     return prio;
 }
@@ -337,7 +337,7 @@ pub fn lookupExtraCaps(thread: *tcb_t, bufferPtr_in: ?[*]word_t, info: seL4_Mess
 /// (when there is one) the IPC buffer. Returns the next offset, or
 /// n_msgRegisters when the buffer is missing.
 pub inline fn setMR(receiver: *tcb_t, receiveIPCBuffer: ?[*]word_t, offset: word_t, reg: word_t) word_t {
-    if (offset >= mode.n_msgRegisters) {
+    if (mode.n_msgRegisters <= offset) {
         if (receiveIPCBuffer) |buf| {
             buf[offset + 1] = reg;
             return offset + 1;
@@ -442,7 +442,7 @@ fn decodeSetFlags(cap: cap_t, length: word_t, call: bool, buffer: ?[*]word_t) ex
 // functions directly. This is a significant deviation from the Haskell
 // spec.
 pub fn decodeTCBInvocation(invLabel: word_t, length: word_t, cap: cap_t, slot: *cte_t, call: bool, buffer: ?[*]word_t) exception_t {
-    switch (@as(api.invocation_label_t, @enumFromInt(invLabel))) {
+    switch (@as(api.invocation_label_t, @fromBackingInt(@intCast(invLabel)))) {
         // Second level of decoding
         .TCBReadRegisters => return decodeReadRegisters(cap, length, call, buffer),
         .TCBWriteRegisters => return decodeWriteRegisters(cap, length, buffer),
@@ -535,7 +535,7 @@ pub fn decodeReadRegisters(cap: cap_t, length: word_t, call: bool, buffer: ?[*]w
     const flags = syscall.getSyscallArg(0, buffer);
     const n = syscall.getSyscallArg(1, buffer);
 
-    if (n < 1 or n > mode.n_frameRegisters + mode.n_gpRegisters) {
+    if (n < 1 or mode.n_frameRegisters + mode.n_gpRegisters < n) {
         io.userError(@src(), "TCB ReadRegisters: Attempted to read an invalid number of registers ({d}).", .{cInt(n)});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 1;
@@ -1211,7 +1211,7 @@ pub fn invokeTCB_WriteRegisters(dest: *tcb_t, resumeTarget: bool, n_in: word_t, 
     }
 
     var n = n_in;
-    if (n > mode.n_frameRegisters + mode.n_gpRegisters) {
+    if (mode.n_frameRegisters + mode.n_gpRegisters < n) {
         n = mode.n_frameRegisters + mode.n_gpRegisters;
     }
 

@@ -24,7 +24,7 @@ pub const seL4_WordBits = 64;
 pub const seL4_WordSizeBits = 3;
 pub const seL4_PageBits = 12;
 pub const seL4_SlotBits = 5;
-pub const seL4_TCBBits = if (config.xsave_size >= 832) 12 else 11;
+pub const seL4_TCBBits = if (832 <= config.xsave_size) 12 else 11;
 pub const seL4_EndpointBits = 4;
 pub const seL4_NotificationBits = if (config.kernel_mcs) 6 else 5;
 pub const seL4_PageTableBits = 12;
@@ -259,7 +259,7 @@ pub fn messageInfoFromWord_raw(w: seL4_Word) @import("shared_types").seL4_Messag
 pub fn messageInfoFromWord(w: seL4_Word) @import("shared_types").seL4_MessageInfo_t {
     var mi: @import("shared_types").seL4_MessageInfo_t = .{ .words = .{w} };
     const len = mi.get_length();
-    if (len > seL4_MsgMaxLength) {
+    if (seL4_MsgMaxLength < len) {
         mi = mi.set_length(seL4_MsgMaxLength);
     }
     return mi;

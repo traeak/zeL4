@@ -49,7 +49,7 @@ fn single_ioapic_init(ioapic: t.word_t) void {
     ioapic_write(ioapic, IOAPIC_REGSEL, IOAPIC_REG_IOAPICVER);
     const nirqs: u32 = ((ioapic_read(ioapic, IOAPIC_WINDOW) & IOAPICVER_MRE_MASK) >> 16) + 1;
     // The MRE field can only express up to 240 lines.
-    if (nirqs > hw.IOAPIC_IRQ_LINES) {
+    if (hw.IOAPIC_IRQ_LINES < nirqs) {
         io.printf("single_ioapic_init: ioapic {d} has {d} IRQs,\nwhich is greater than the max handled ({d})\n", .{ ioapic, nirqs, hw.IOAPIC_IRQ_LINES });
         m.halt();
     }
@@ -72,14 +72,14 @@ pub fn ioapic_decode_map_pin_to_vector(ioapic: t.word_t, pin: t.word_t, level: t
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (ioapic >= num_ioapics) {
+    if (num_ioapics <= ioapic) {
         io.userError(@src(), "Invalid IOAPIC {d}, only have {d}", .{ @as(i64, @bitCast(ioapic)), num_ioapics });
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
         f.current_syscall_error.rangeErrorMax = num_ioapics - 1;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (pin >= ioapic_nirqs[ioapic]) {
+    if (ioapic_nirqs[ioapic] <= pin) {
         io.userError(@src(), "Invalid IOAPIC pin {d}, there are {d} pins", .{ @as(i64, @bitCast(pin)), ioapic_nirqs[ioapic] });
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
@@ -125,7 +125,7 @@ pub fn ioapic_map_pin_to_vector(ioapic: t.word_t, pin: t.word_t, level: t.word_t
 pub fn ioapic_mask(mask: bool, ioapic: u32, pin: u32) void {
     const index = ioapic * hw.IOAPIC_IRQ_LINES + pin;
     // silently ignore requests to non existent parts of the interrupt space
-    if (ioapic >= num_ioapics or pin >= ioapic_nirqs[ioapic]) return;
+    if (num_ioapics <= ioapic or ioapic_nirqs[ioapic] <= pin) return;
     if (mask) {
         ioredtbl_state[index] |= IOREDTBL_LOW_INTERRUPT_MASK;
     } else {

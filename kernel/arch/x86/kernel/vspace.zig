@@ -1153,7 +1153,7 @@ fn createSafeMappingEntries_PDE(base: t.paddr_t, vaddr: t.word_t, vmRights: vm_r
 
 pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
     var cap = cap_in;
-    const label: invocation_label_t = @enumFromInt(invLabel);
+    const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
     switch (label) {
         .X86PageMap => { // Map
             if (length < 3 or tcbo.current_extra_caps.excaprefs[0] == null) {
@@ -1201,7 +1201,7 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
                 const vtop = vaddr +% t.BIT(st.pageBitsForSize(frameSize));
 
                 // check vaddr and vtop against USER_TOP to catch case where vaddr + frame_size wrapped around
-                if (vaddr > hw.USER_TOP or vtop > hw.USER_TOP) {
+                if (hw.USER_TOP < vaddr or hw.USER_TOP < vtop) {
                     io.userError(@src(), "X86Frame: Mapping address too high.", .{});
                     f.current_syscall_error.type = f.seL4_InvalidArgument;
                     f.current_syscall_error.invalidArgumentNumber = 0;
@@ -1302,7 +1302,7 @@ fn performX86PageTableInvocationMap(cap: cap_t, ctSlot: *cte_t, pde: s.pde_t, pd
 
 fn decodeX86PageTableInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
     var cap = cap_in;
-    const label: invocation_label_t = @enumFromInt(invLabel);
+    const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
 
     if (label == .X86PageTableUnmap) {
         if (!cnode.isFinalCapability(cte)) {
@@ -1346,7 +1346,7 @@ fn decodeX86PageTableInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
     const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
     const asid = st.cap_get_capMappedASID(vspaceCap);
 
-    if (vaddr > hw.USER_TOP) {
+    if (hw.USER_TOP < vaddr) {
         io.userError(@src(), "X86PageTable: Mapping address too high.", .{});
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         f.current_syscall_error.invalidArgumentNumber = 0;
@@ -1401,7 +1401,7 @@ pub fn decodeX86MMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word
         .page_table_cap => return decodeX86PageTableInvocation(invLabel, length, cte, cap, buffer),
 
         .asid_control_cap => {
-            if (@as(invocation_label_t, @enumFromInt(invLabel)) != .X86ASIDControlMakePool) {
+            if (@as(invocation_label_t, @fromBackingInt(@intCast(invLabel))) != .X86ASIDControlMakePool) {
                 f.current_syscall_error.type = f.seL4_IllegalOperation;
                 return .EXCEPTION_SYSCALL_ERROR;
             }
@@ -1457,7 +1457,7 @@ pub fn decodeX86MMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word
         },
 
         .asid_pool_cap => {
-            if (@as(invocation_label_t, @enumFromInt(invLabel)) != .X86ASIDPoolAssign) {
+            if (@as(invocation_label_t, @fromBackingInt(@intCast(invLabel))) != .X86ASIDPoolAssign) {
                 f.current_syscall_error.type = f.seL4_IllegalOperation;
                 return .EXCEPTION_SYSCALL_ERROR;
             }
@@ -1732,7 +1732,7 @@ fn performX64PageDirectoryInvocationMap(cap: cap_t, ctSlot: *cte_t, pdpte: s.pdp
 
 fn decodeX64PageDirectoryInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
     var cap = cap_in;
-    const label: invocation_label_t = @enumFromInt(invLabel);
+    const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
 
     if (label == .X86PageDirectoryUnmap) {
         if (!cnode.isFinalCapability(cte)) {
@@ -1776,7 +1776,7 @@ fn decodeX64PageDirectoryInvocation(invLabel: t.word_t, length: t.word_t, cte: *
     const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
     const asid = st.cap_get_capMappedASID(vspaceCap);
 
-    if (vaddr > hw.USER_TOP) {
+    if (hw.USER_TOP < vaddr) {
         io.userError(@src(), "X64PageDirectory: Mapping address too high.", .{});
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         f.current_syscall_error.invalidArgumentNumber = 0;
@@ -1858,7 +1858,7 @@ fn performX64PDPTInvocationMap(cap: cap_t, ctSlot: *cte_t, pml4e: s.pml4e_t, pml
 
 fn decodeX64PDPTInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, buffer: ?[*]t.word_t) exception_t {
     var cap = cap_in;
-    const label: invocation_label_t = @enumFromInt(invLabel);
+    const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
 
     if (label == .X86PDPTUnmap) {
         if (!cnode.isFinalCapability(cte)) {
@@ -1902,7 +1902,7 @@ fn decodeX64PDPTInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, ca
     const vspace: *vspace_root_t = @ptrFromInt(st.pptr_of_cap(vspaceCap));
     const asid = st.cap_get_capMappedASID(vspaceCap);
 
-    if (vaddr > hw.USER_TOP) {
+    if (hw.USER_TOP < vaddr) {
         io.userError(@src(), "X64PDPT: Mapping address too high.", .{});
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         f.current_syscall_error.invalidArgumentNumber = 0;
@@ -2017,7 +2017,7 @@ pub fn decodeX86ModeMapPage(invLabel: t.word_t, page_size: t.word_t, cte: *cte_t
 
         thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
 
-        switch (@as(invocation_label_t, @enumFromInt(invLabel))) {
+        switch (@as(invocation_label_t, @fromBackingInt(@intCast(invLabel)))) {
             .X86PageMap => return performX64ModeMap(cap, cte, map_ret.pdpte, map_ret.pdptSlot.?, vroot),
             else => {
                 f.current_syscall_error.type = f.seL4_IllegalOperation;

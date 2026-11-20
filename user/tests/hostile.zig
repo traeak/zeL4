@@ -65,7 +65,7 @@ pub fn run() void {
         const buf = sel4.ipcBuffer();
         buf.caps_or_badges = .{ root, root, root };
         var r: sel4.Regs = .{ .rdi = root };
-        r.rsi = @bitCast(sel4.MessageInfo{ .label = @intFromEnum(sel4.Label.CNodeCopy), .length = 127, .extraCaps = 3, .capsUnwrapped = 7 });
+        r.rsi = @bitCast(sel4.MessageInfo{ .label = @backingInt(sel4.Label.CNodeCopy), .length = 127, .extraCaps = 3, .capsUnwrapped = 7 });
         r.mr = .{ slot(500), depth, sel4.CapInitThreadTCB, depth };
         for (4..120) |k| buf.msg[k] = sel4.AllRights;
         sel4.sys(.SysCall, &r);

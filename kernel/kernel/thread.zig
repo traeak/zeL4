@@ -78,7 +78,7 @@ pub fn getHighestPrio(dom: t.word_t) st.prio_t {
 }
 
 pub fn isHighestPrio(dom: t.word_t, prio: st.prio_t) bool {
-    return ks.ksReadyQueuesL1Bitmap[dom] == 0 or prio >= getHighestPrio(dom);
+    return ks.ksReadyQueuesL1Bitmap[dom] == 0 or getHighestPrio(dom) <= prio;
 }
 
 /// The pending scheduler action as a TCB (only when it names one).
@@ -184,7 +184,7 @@ pub fn doNormalTransfer(sender: *tcb_t, sendBuffer: ?[*]word_t, ep: ?*s.endpoint
 
 pub fn doFaultTransfer(badge: word_t, sender: *tcb_t, receiver: *tcb_t, receiverIPCBuffer: ?[*]word_t) void {
     const sent = faults.setMRs_fault(sender, receiver, receiverIPCBuffer);
-    const msgInfo = seL4_MessageInfo_t.new(@intFromEnum(sender.tcbFault.get_seL4_FaultType()), 0, 0, sent);
+    const msgInfo = seL4_MessageInfo_t.new(@backingInt(sender.tcbFault.get_seL4_FaultType()), 0, 0, sent);
     sd.setRegister(receiver, sd.msgInfoRegister, sel4.wordFromMessageInfo(msgInfo));
     sd.setRegister(receiver, sd.badgeRegister, badge);
 }
@@ -312,7 +312,7 @@ pub fn schedule() void {
 }
 
 pub fn chooseThread() void {
-    const dom: t.word_t = if (ks.numDomains > 1) ks.ksCurDomain else 0;
+    const dom: t.word_t = if (1 < ks.numDomains) ks.ksCurDomain else 0;
     if (ks.ksReadyQueuesL1Bitmap[dom] != 0) {
         const prio = getHighestPrio(dom);
         const thread = ks.ksReadyQueues[tcbq.ready_queues_index(dom, prio)].head.?;
@@ -396,7 +396,7 @@ pub fn timerTick() void {
     const cur = ks.ksCurThread;
     const ts = cur.tcbState.get_tsType();
     if (ts == st.ThreadState_Running or (config.vtx and ts == st.ThreadState_RunningVM)) {
-        if (cur.tcbTimeSlice > 1) {
+        if (1 < cur.tcbTimeSlice) {
             cur.tcbTimeSlice -= 1;
         } else {
             cur.tcbTimeSlice = config.time_slice;
@@ -404,7 +404,7 @@ pub fn timerTick() void {
             rescheduleRequired();
         }
     }
-    if (ks.numDomains > 1) {
+    if (1 < ks.numDomains) {
         ks.ksDomainTime -= 1;
         if (ks.ksDomainTime == 0) rescheduleRequired();
     }

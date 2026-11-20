@@ -172,7 +172,7 @@ pub fn lex(arena: Allocator, diag: *Diag, input: pp.Output) Error![]Token {
             return fail(arena, diag, origin, "unexpected character '{c}'", .{c});
         }
     }
-    const end_origin: pp.Origin = if (input.origins.items.len > 0) input.origins.items[input.origins.items.len - 1] else .{ .file = "<input>", .line = 0 };
+    const end_origin: pp.Origin = if (0 < input.origins.items.len) input.origins.items[input.origins.items.len - 1] else .{ .file = "<input>", .line = 0 };
     try toks.append(arena, .{ .kind = .eof, .text = "", .origin = end_origin });
     return toks.items;
 }
@@ -180,14 +180,14 @@ pub fn lex(arena: Allocator, diag: *Diag, input: pp.Output) Error![]Token {
 /// INTLIT ::= ([1-9][0-9]* | 0[oO]?[0-7]+ | 0[xX][0-9a-fA-F]+ | 0[bB][01]+ | 0) [lL]?
 fn parseIntLit(text: []const u8) ?i64 {
     var t = text;
-    if (t.len > 1 and (t[t.len - 1] == 'l' or t[t.len - 1] == 'L')) t = t[0 .. t.len - 1];
-    if (t.len > 2 and t[0] == '0') switch (t[1]) {
+    if (1 < t.len and (t[t.len - 1] == 'l' or t[t.len - 1] == 'L')) t = t[0 .. t.len - 1];
+    if (2 < t.len and t[0] == '0') switch (t[1]) {
         'x', 'X' => return std.fmt.parseInt(i64, t[2..], 16) catch null,
         'b', 'B' => return std.fmt.parseInt(i64, t[2..], 2) catch null,
         'o', 'O' => return std.fmt.parseInt(i64, t[2..], 8) catch null,
         else => {},
     };
-    if (t.len > 1 and t[0] == '0') return std.fmt.parseInt(i64, t[1..], 8) catch null;
+    if (1 < t.len and t[0] == '0') return std.fmt.parseInt(i64, t[1..], 8) catch null;
     for (t) |ch| if (!std.ascii.isDigit(ch)) return null;
     return std.fmt.parseInt(i64, t, 10) catch null;
 }

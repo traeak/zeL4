@@ -167,7 +167,7 @@ comptime {
     std.debug.assert(@sizeOf(tcb_queue_t) == 16);
     // compile_asserts from structures.h
     std.debug.assert(TCB_CNODE_SIZE_BITS <= TCB_SIZE_BITS);
-    std.debug.assert(1 << TCB_SIZE_BITS >= @sizeOf(tcb_t));
+    std.debug.assert(@sizeOf(tcb_t) <= 1 << TCB_SIZE_BITS);
     std.debug.assert(1 << (TCB_SIZE_BITS - 1) < @sizeOf(tcb_t));
     std.debug.assert(@sizeOf(s.endpoint_t) == 1 << sel4.seL4_EndpointBits);
     std.debug.assert(@sizeOf(s.notification_t) == 1 << sel4.seL4_NotificationBits);
@@ -252,7 +252,7 @@ comptime {
 
 /// Odd cap types are architecture-specific.
 pub inline fn isArchCap(cap: cap_t) bool {
-    return @intFromEnum(cap.get_capType()) % 2 != 0;
+    return @backingInt(cap.get_capType()) % 2 != 0;
 }
 
 /// The object a cap refers to (seL4 cap_get_capPtr), for the cap types the

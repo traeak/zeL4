@@ -66,7 +66,7 @@ pub var intStateIRQTable: [INT_STATE_ARRAY_SIZE]st.irq_state_t = @splat(0);
 pub var intStateIRQNode: [1 << IRQ_CNODE_SLOT_BITS]st.cte_t align(1 << (IRQ_CNODE_SLOT_BITS + sel4.seL4_SlotBits)) = std.mem.zeroes([1 << IRQ_CNODE_SLOT_BITS]st.cte_t);
 
 comptime {
-    std.debug.assert(@sizeOf(@TypeOf(intStateIRQNode)) >= INT_STATE_ARRAY_SIZE * @sizeOf(st.cte_t));
+    std.debug.assert(INT_STATE_ARRAY_SIZE * @sizeOf(st.cte_t) <= @sizeOf(@TypeOf(intStateIRQNode)));
 }
 
 // ---- domains ----
@@ -131,7 +131,7 @@ pub const kernel_entry_t = packed struct(u64) {
     _pad: u32 = 0,
 
     pub fn setPath(e: *kernel_entry_t, p: entry_type_t) void {
-        e.path = @intFromEnum(p);
+        e.path = @backingInt(p);
     }
     pub fn word(e: kernel_entry_t) u26 {
         return @truncate(e.rest >> 3);

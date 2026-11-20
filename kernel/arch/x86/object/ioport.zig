@@ -55,7 +55,7 @@ fn ensurePortOperationAllowed(cap: cap_t, start_port: u32, size: u32) exception_
     std.debug.assert(first_allowed <= last_allowed);
     std.debug.assert(start_port <= end_port);
 
-    if (start_port < first_allowed or end_port > last_allowed) {
+    if (start_port < first_allowed or last_allowed < end_port) {
         io.userError(@src(), "IOPort: Ports {d}--{d} fall outside permitted range {d}--{d}.", .{
             start_port, end_port, first_allowed, last_allowed,
         });
@@ -113,7 +113,7 @@ pub fn decodeX86PortControlInvocation(invLabel: t.word_t, length: t.word_t, cptr
     _ = cptr;
     _ = cap;
 
-    if (@as(invocation_label_t, @enumFromInt(invLabel)) != .X86IOPortControlIssue) {
+    if (@as(invocation_label_t, @fromBackingInt(@intCast(invLabel))) != .X86IOPortControlIssue) {
         io.userError(@src(), "IOPortControl: Unknown operation.", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
@@ -197,7 +197,7 @@ pub fn decodeX86PortInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.wor
     _ = cptr;
     _ = slot;
     var ret: exception_t = .EXCEPTION_NONE;
-    const label: invocation_label_t = @enumFromInt(invLabel);
+    const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
 
     if (label == .X86IOPortIn8 or label == .X86IOPortIn16 or label == .X86IOPortIn32) {
         if (length < 1) {

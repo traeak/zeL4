@@ -88,10 +88,10 @@ fn init_irqs(root_cnode_cap: st.cap_t) void {
         } else if (i == 2 and !config.irq_ioapic) {
             // cascaded legacy PIC
             interrupt.setIRQState(st.IRQReserved, i);
-        } else if (i >= hw.irq_isa_min and i <= hw.irq_isa_max) {
+        } else if (hw.irq_isa_min <= i and i <= hw.irq_isa_max) {
             // Inactive with CONFIG_IRQ_PIC; only the IOAPIC is ported.
             interrupt.setIRQState(st.IRQReserved, i);
-        } else if (i >= hw.irq_user_min and i <= hw.irq_user_max) {
+        } else if (hw.irq_user_min <= i and i <= hw.irq_user_max) {
             interrupt.setIRQState(if (config.irq_ioapic) st.IRQInactive else st.IRQReserved, i);
         } else {
             interrupt.setIRQState(st.IRQReserved, i);
@@ -161,7 +161,7 @@ pub fn init_sys_state(
     // The region of the initial thread is the user image + ipcbuf and boot info.
     const it_v_reg: t.v_region_t = .{
         .start = ui_v_reg.start,
-        .end = t.ROUND_UP(extra_bi_frame_vptr + (if (extra_bi_size_bits > 0) t.BIT(extra_bi_size_bits) else 0), t.PAGE_BITS),
+        .end = t.ROUND_UP(extra_bi_frame_vptr + (if (0 < extra_bi_size_bits) t.BIT(extra_bi_size_bits) else 0), t.PAGE_BITS),
     };
 
     if (!arch_init_freemem(ui_info.p_reg, it_v_reg, mem_p_regs, extra_bi_size_bits)) {
@@ -187,7 +187,7 @@ pub fn init_sys_state(
     kboot.populate_bi_frame(0, ks.ksNumCPUs, ipcbuf_vptr, extra_bi_size);
     const extra_bi_region: t.region_t = .{
         .start = kboot.rootserver.extra_bi,
-        .end = kboot.rootserver.extra_bi + (if (extra_bi_size_bits > 0) t.BIT(extra_bi_size_bits) else 0),
+        .end = kboot.rootserver.extra_bi + (if (0 < extra_bi_size_bits) t.BIT(extra_bi_size_bits) else 0),
     };
     const extra: [*]u8 = @ptrFromInt(kboot.rootserver.extra_bi);
 

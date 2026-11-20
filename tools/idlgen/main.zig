@@ -63,7 +63,7 @@ pub const Cond = union(enum) {
             .all, .any => |xs| {
                 try w.writeAll("(");
                 for (xs, 0..) |x, i| {
-                    if (i > 0) try w.writeAll(if (c == .all) " && " else " || ");
+                    if (0 < i) try w.writeAll(if (c == .all) " && " else " || ");
                     try w.print("{f}", .{x});
                 }
                 try w.writeAll(")");
@@ -122,7 +122,7 @@ fn parseCondExpr(c: *Ctx, e: *const xml.Element) Error!Cond {
 fn conditionOf(c: *Ctx, e: *const xml.Element) Error!Cond {
     const conds = try e.childrenNamed(c.arena, "condition");
     if (conds.len == 0) return .always;
-    if (conds.len > 1) return c.fail(e.line, "more than one <condition>", .{});
+    if (1 < conds.len) return c.fail(e.line, "more than one <condition>", .{});
     const cond = conds[0];
     if (cond.children.len == 0) return .always;
     if (cond.children.len != 1) return c.fail(cond.line, "<condition> takes one expression", .{});
@@ -235,11 +235,11 @@ pub fn main(init: std.process.Init) !u8 {
         for (opts) |o| {
             if (std.mem.eql(u8, a, o.flag)) {
                 i += 1;
-                if (i >= args.len) return usage("missing value");
+                if (args.len <= i) return usage("missing value");
                 o.slot.* = args[i];
                 handled = true;
-            } else if (std.mem.startsWith(u8, a, o.flag) and a.len > o.flag.len and (o.flag.len == 2 or a[o.flag.len] == '=')) {
-                o.slot.* = a[o.flag.len + @intFromBool(o.flag.len > 2) ..];
+            } else if (std.mem.startsWith(u8, a, o.flag) and o.flag.len < a.len and (o.flag.len == 2 or a[o.flag.len] == '=')) {
+                o.slot.* = a[o.flag.len + @intFromBool(2 < o.flag.len) ..];
                 handled = true;
             }
             if (handled) break;
@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (handled) continue;
         if (std.mem.eql(u8, a, "-D")) {
             i += 1;
-            if (i >= args.len) return usage("missing value");
+            if (args.len <= i) return usage("missing value");
             try define(arena, &defined, args[i]);
         } else if (std.mem.startsWith(u8, a, "-D")) {
             try define(arena, &defined, a[2..]);
@@ -301,7 +301,7 @@ fn run(c: *Ctx, io: std.Io, defined: *const std.StringHashMapUnmanaged([]const u
         layers[k] = try parseMethods(c, root);
         // The first label of the sel4_arch and arch layers is assigned the
         // previous layer's count in C, which cannot be conditional.
-        if (k > 0 and layers[k].len > 0 and layers[k][0].cond != .always)
+        if (0 < k and 0 < layers[k].len and layers[k][0].cond != .always)
             return c.fail(0, "first {s} invocation label cannot be conditional", .{if (k == 1) "sel4_arch" else "arch"});
     }
     return .{ .syscalls = sc.all, .api_count = sc.api_count, .all_syscall_names = names, .defined = defined, .layers = layers };

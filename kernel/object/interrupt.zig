@@ -34,7 +34,7 @@ const cap_t = st.cap_t;
 pub var zel4_user_timer_ticks: u64 = 0;
 
 pub fn decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, srcSlot: *cte_t, buffer: ?[*]t.word_t) f.exception_t {
-    if (invLabel == @intFromEnum(api.invocation_label_t.IRQIssueIRQHandler)) {
+    if (invLabel == @backingInt(api.invocation_label_t.IRQIssueIRQHandler)) {
         if (length < 3 or tcbo.current_extra_caps.excaprefs[0] == null) {
             f.current_syscall_error.type = f.seL4_TruncatedMessage;
             return .EXCEPTION_SYSCALL_ERROR;
@@ -90,12 +90,12 @@ pub fn invokeIRQControl(irq_v: irq_t, handlerSlot: *cte_t, controlSlot: *cte_t) 
 
 pub fn decodeIRQHandlerInvocation(invLabel: t.word_t, irq_v: irq_t) f.exception_t {
     switch (invLabel) {
-        @intFromEnum(api.invocation_label_t.IRQAckIRQ) => {
+        @backingInt(api.invocation_label_t.IRQAckIRQ) => {
             thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
             invokeIRQHandler_AckIRQ(irq_v);
             return .EXCEPTION_NONE;
         },
-        @intFromEnum(api.invocation_label_t.IRQSetIRQHandler) => {
+        @backingInt(api.invocation_label_t.IRQSetIRQHandler) => {
             if (tcbo.current_extra_caps.excaprefs[0] == null) {
                 f.current_syscall_error.type = f.seL4_TruncatedMessage;
                 return .EXCEPTION_SYSCALL_ERROR;
@@ -120,7 +120,7 @@ pub fn decodeIRQHandlerInvocation(invLabel: t.word_t, irq_v: irq_t) f.exception_
             invokeIRQHandler_SetIRQHandler(irq_v, ntfnCap, slot);
             return .EXCEPTION_NONE;
         },
-        @intFromEnum(api.invocation_label_t.IRQClearIRQHandler) => {
+        @backingInt(api.invocation_label_t.IRQClearIRQHandler) => {
             thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
             invokeIRQHandler_ClearIRQHandler(irq_v);
             return .EXCEPTION_NONE;
@@ -158,7 +158,7 @@ pub fn deletedIRQHandler(irq_v: irq_t) void {
 }
 
 pub fn handleInterrupt(irq_v: irq_t) void {
-    if (irq_v > hw.maxIRQ) {
+    if (hw.maxIRQ < irq_v) {
         // The interrupt number is out of range. Pretend it did not happen by
         // handling it like an inactive interrupt (mask and ack).
         io.printf("Received IRQ {d}, which is above the platforms maxIRQ of {d}\n", .{ @as(i32, @bitCast(@as(u32, @truncate(irq_v)))), hw.maxIRQ });

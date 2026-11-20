@@ -142,7 +142,7 @@ comptime {
 }
 
 pub fn sys(n: Sys, r: *Regs) void {
-    r.rdx = @bitCast(@as(i64, @intFromEnum(n)));
+    r.rdx = @bitCast(@as(i64, @backingInt(n)));
     zel4_sys(r);
 }
 
@@ -302,7 +302,7 @@ pub fn poll(cap: CPtr) Word {
 
 /// Invoke a kernel object: seL4_Call on its cap with an invocation label.
 pub fn invoke(cap: CPtr, label: Label, mrs: []const Word, caps: []const CPtr) Msg {
-    return call(cap, @intFromEnum(label), mrs, caps);
+    return call(cap, @backingInt(label), mrs, caps);
 }
 
 // ---- object invocations (argument order as in sel4_client.h) ----

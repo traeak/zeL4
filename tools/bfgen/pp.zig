@@ -77,7 +77,7 @@ pub const Preprocessor = struct {
     pub fn processText(pp: *Preprocessor, path: []const u8, text: []const u8) Error!void {
         pp.depth += 1;
         defer pp.depth -= 1;
-        if (pp.depth > 32) return pp.fail(.{ .file = path, .line = 0 }, "#include nesting too deep", .{});
+        if (32 < pp.depth) return pp.fail(.{ .file = path, .line = 0 }, "#include nesting too deep", .{});
 
         var conds: std.ArrayList(Cond) = .empty;
         var line_no: u32 = 0;
@@ -296,11 +296,11 @@ pub const Preprocessor = struct {
                 if (p.eat("<=")) {
                     v = @intFromBool(v <= try p.parseAdd());
                 } else if (p.eat(">=")) {
-                    v = @intFromBool(v >= try p.parseAdd());
+                    v = @intFromBool(try p.parseAdd() <= v);
                 } else if (p.eat("<")) {
                     v = @intFromBool(v < try p.parseAdd());
                 } else if (p.eat(">")) {
-                    v = @intFromBool(v > try p.parseAdd());
+                    v = @intFromBool(try p.parseAdd() < v);
                 } else return v;
             }
         }
@@ -345,7 +345,7 @@ pub const Preprocessor = struct {
                 if (!p.eat(")")) return p.pp.fail(p.origin, "missing ) in #if", .{});
                 return v;
             }
-            if (p.pos >= p.src.len) return p.pp.fail(p.origin, "incomplete #if expression", .{});
+            if (p.src.len <= p.pos) return p.pp.fail(p.origin, "incomplete #if expression", .{});
             const c = p.src[p.pos];
             if (std.ascii.isDigit(c)) {
                 const start = p.pos;
@@ -367,7 +367,7 @@ pub const Preprocessor = struct {
                     return @intFromBool(p.pp.defines.contains(name));
                 }
                 const value = p.pp.defines.get(word) orelse return 0;
-                if (p.depth > 16) return p.pp.fail(p.origin, "macro expansion too deep in #if", .{});
+                if (16 < p.depth) return p.pp.fail(p.origin, "macro expansion too deep in #if", .{});
                 var sub: ExprParser = .{ .pp = p.pp, .origin = p.origin, .src = value, .depth = p.depth + 1 };
                 if (std.mem.trim(u8, value, " \t").len == 0) return 0;
                 const v = try sub.parseOr();
@@ -382,9 +382,9 @@ pub const Preprocessor = struct {
 
 fn parseCInt(s: []const u8) ?i64 {
     var t = s;
-    while (t.len > 0 and (t[t.len - 1] == 'u' or t[t.len - 1] == 'U' or t[t.len - 1] == 'l' or t[t.len - 1] == 'L')) t = t[0 .. t.len - 1];
+    while (0 < t.len and (t[t.len - 1] == 'u' or t[t.len - 1] == 'U' or t[t.len - 1] == 'l' or t[t.len - 1] == 'L')) t = t[0 .. t.len - 1];
     if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) return std.fmt.parseInt(i64, t[2..], 16) catch null;
-    if (t.len > 1 and t[0] == '0') return std.fmt.parseInt(i64, t[1..], 8) catch null;
+    if (1 < t.len and t[0] == '0') return std.fmt.parseInt(i64, t[1..], 8) catch null;
     return std.fmt.parseInt(i64, t, 10) catch null;
 }
 

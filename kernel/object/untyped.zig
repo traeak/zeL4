@@ -82,7 +82,7 @@ pub fn decodeUntypedInvocation(
     _ = call;
 
     // Ensure operation is valid.
-    if (invLabel != @intFromEnum(api.invocation_label_t.UntypedRetype)) {
+    if (invLabel != @backingInt(api.invocation_label_t.UntypedRetype)) {
         io.userError(@src(), "Untyped cap: Illegal operation attempted.", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
@@ -105,7 +105,7 @@ pub fn decodeUntypedInvocation(
     const rootSlot = tcbo.current_extra_caps.excaprefs[0].?;
 
     // Is the requested object type valid?
-    if (newType >= sel4.seL4_ObjectTypeCount) {
+    if (sel4.seL4_ObjectTypeCount <= newType) {
         io.userError(@src(), "Untyped Retype: Invalid object type.", .{});
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         f.current_syscall_error.invalidArgumentNumber = 0;
@@ -118,7 +118,7 @@ pub fn decodeUntypedInvocation(
     // userObjSize is close to 2^wordBits, which is nonsensical in any case,
     // so we check that this did not happen. userObjSize will always need to
     // be less than wordBits.
-    if (userObjSize >= t.seL4_WordBits or objectSize > sel4.seL4_MaxUntypedBits) {
+    if (t.seL4_WordBits <= userObjSize or sel4.seL4_MaxUntypedBits < objectSize) {
         io.userError(@src(), "Untyped Retype: Invalid object size.", .{});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
@@ -167,21 +167,21 @@ pub fn decodeUntypedInvocation(
 
     // Is the region where the user wants to put the caps valid?
     const nodeSize = t.BIT(nodeCap.cnode_cap_get_capCNodeRadix());
-    if (nodeOffset > nodeSize - 1) {
+    if (nodeSize - 1 < nodeOffset) {
         io.userError(@src(), "Untyped Retype: Destination node offset #{d} too large.", .{cInt(nodeOffset)});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
         f.current_syscall_error.rangeErrorMax = nodeSize - 1;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (nodeWindow < 1 or nodeWindow > config.retype_fan_out_limit) {
+    if (nodeWindow < 1 or config.retype_fan_out_limit < nodeWindow) {
         io.userError(@src(), "Untyped Retype: Number of requested objects ({d}) too small or large.", .{cInt(nodeWindow)});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 1;
         f.current_syscall_error.rangeErrorMax = config.retype_fan_out_limit;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (nodeWindow > nodeSize - nodeOffset) {
+    if (nodeSize - nodeOffset < nodeWindow) {
         io.userError(@src(), "Untyped Retype: Requested destination window overruns size of node.", .{});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 1;
@@ -232,7 +232,7 @@ pub fn decodeUntypedInvocation(
     if ((untypedFreeBytes >> @intCast(objectSize)) < nodeWindow) {
         io.userError(@src(), "Untyped Retype: Insufficient memory ({d} * {d} bytes needed, {d} bytes available).", .{
             nodeWindow,
-            if (objectSize >= t.seL4_WordBits) std.math.maxInt(t.word_t) else t.BIT(objectSize),
+            if (t.seL4_WordBits <= objectSize) std.math.maxInt(t.word_t) else t.BIT(objectSize),
             untypedFreeBytes,
         });
         f.current_syscall_error.type = f.seL4_NotEnoughMemory;

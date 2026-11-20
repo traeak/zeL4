@@ -117,7 +117,7 @@ var report_buf: [sel4.MsgMaxLength]Word = undefined;
 fn handle(id: Word, m: Msg) Msg {
     var r: Msg = .{};
     r.info.label = m.info.label;
-    switch (@as(Cmd, @enumFromInt(m.info.label))) {
+    switch (@as(Cmd, @fromBackingInt(@intCast(m.info.label)))) {
         .hello => print("worker {d}: hello\n", .{id}),
         .echo => {
             r = m;
@@ -276,7 +276,7 @@ pub fn createShared() void {
 
 /// Send worker i a command without waiting for its report.
 pub fn start(i: Word, cmd: Cmd, mrs: []const Word) void {
-    sel4.send(cmdSlot(i), @intFromEnum(cmd), mrs, &.{});
+    sel4.send(cmdSlot(i), @backingInt(cmd), mrs, &.{});
 }
 
 /// Receive the next report. The badge says which worker sent it.

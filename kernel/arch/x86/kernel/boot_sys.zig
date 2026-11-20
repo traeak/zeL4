@@ -125,7 +125,7 @@ fn find_load_paddr(min_paddr: t.paddr_t, image_size: t.word_t) t.paddr_t {
         const end = r.end;
         // As upstream: unsigned, so a region below min_paddr wraps and passes.
         const region_size = end -% start;
-        if (region_size >= image_size) return start;
+        if (image_size <= region_size) return start;
     }
     return 0;
 }
@@ -148,11 +148,11 @@ fn load_boot_module(boot_module_start: t.word_t, boot_module_end: t.word_t, load
         io.printf("Userland image virtual start address must be 4KB-aligned\n", .{});
         return 0;
     }
-    if (v_reg.end + 2 * t.BIT(t.PAGE_BITS) > hw.USER_TOP) {
+    if (hw.USER_TOP < v_reg.end + 2 * t.BIT(t.PAGE_BITS)) {
         io.printf("Userland image virtual end address too high\n", .{});
         return 0;
     }
-    if (entry < v_reg.start or entry >= v_reg.end) {
+    if (entry < v_reg.start or v_reg.end <= entry) {
         io.printf("Userland image entry point does not lie within userland image\n", .{});
         return 0;
     }
@@ -176,7 +176,7 @@ fn load_boot_module(boot_module_start: t.word_t, boot_module_end: t.word_t, load
 fn add_mem_p_regs(reg_in: t.p_region_t) bool {
     var reg = reg_in;
     if (reg.start == reg.end) return true;
-    if (reg.end > hw.PADDR_TOP and reg.start >= hw.PADDR_TOP) {
+    if (hw.PADDR_TOP < reg.end and hw.PADDR_TOP <= reg.start) {
         // Memory outside the kernel window is left to be device memory.
         return true;
     }
@@ -184,7 +184,7 @@ fn add_mem_p_regs(reg_in: t.p_region_t) bool {
         io.printf("Dropping memory region 0x{x}-0x{x}, try increasing MAX_NUM_FREEMEM_REG\n", .{ reg.start, reg.end });
         return false;
     }
-    if (reg.end > hw.PADDR_TOP) {
+    if (hw.PADDR_TOP < reg.end) {
         std.debug.assert(reg.start < hw.PADDR_TOP);
         reg.end = hw.PADDR_TOP;
     }
@@ -203,7 +203,7 @@ fn parse_mem_map(mmap_length: u32, mmap_addr: u32) bool {
         const mem_length = @as(*align(1) const u64, @ptrFromInt(mmap + 12)).*;
         const mtype = @as(*align(1) const u32, @ptrFromInt(mmap + 20)).*;
         io.printf("\tPhysical Memory Region from {x} size {x} type {d}\n", .{ mem_start, mem_length, mtype });
-        if (mtype == MULTIBOOT_MMAP_USEABLE_TYPE and mem_start >= HIGHMEM_PADDR and mem_length >= t.BIT(t.PAGE_BITS)) {
+        if (mtype == MULTIBOOT_MMAP_USEABLE_TYPE and HIGHMEM_PADDR <= mem_start and t.BIT(t.PAGE_BITS) <= mem_length) {
             if (!add_mem_p_regs(.{
                 .start = t.ROUND_UP(mem_start, t.PAGE_BITS),
                 .end = t.ROUND_DOWN(mem_start + mem_length, t.PAGE_BITS),
@@ -285,7 +285,7 @@ fn try_boot_sys() bool {
     }
 
     const mods_end_paddr = t.ROUND_UP(boot_state.mods_end_paddr, t.PAGE_BITS);
-    std.debug.assert(mods_end_paddr > boot_state.ki_p_reg.end);
+    std.debug.assert(boot_state.ki_p_reg.end < mods_end_paddr);
     io.printf("ELF-loading userland images from boot modules:\n", .{});
     const load_paddr = load_boot_module(boot_state.boot_module_start, boot_state.boot_module_end, mods_end_paddr);
     if (load_paddr == 0) return false;
@@ -348,7 +348,7 @@ fn try_boot_sys_mbi1(mbi: MultibootInfo) bool {
         if (!parse_mem_map(mbi.mmap_length(), mbi.mmap_addr())) return false;
         var multiboot_mmap_length: u32 = mbi.mmap_length();
         const max_len = sel4.SEL4_MULTIBOOT_MAX_MMAP_ENTRIES * @sizeOf(sel4.seL4_X86_mb_mmap_t);
-        if (multiboot_mmap_length > max_len) {
+        if (max_len < multiboot_mmap_length) {
             io.printf("Warning: Multiboot has reported more memory map entries, {d}, " ++
                 "than the max amount that will be passed in the bootinfo, {d}. " ++
                 "These extra regions will still be turned into untyped caps.", .{ multiboot_mmap_length / @sizeOf(sel4.seL4_X86_mb_mmap_t), sel4.SEL4_MULTIBOOT_MAX_MMAP_ENTRIES });

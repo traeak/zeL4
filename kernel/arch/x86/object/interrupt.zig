@@ -39,7 +39,7 @@ pub const PCI_FUNC_MAX = 7;
 
 /// For x86, IRQIssueIRQHandler is only allowed to issue a handler for IRQs
 /// 0-15, the ISA IRQs, and only with the legacy PIC. Use
-/// getIRQHandlerIOAPIC and getIRQHandlerMSI for the IRQs >= 16.
+/// getIRQHandlerIOAPIC and getIRQHandlerMSI for the IRQs 16 <= irq.
 pub fn Arch_checkIRQ(irq_w: t.word_t) f.exception_t {
     _ = irq_w;
     // (CONFIG_IRQ_PIC is off, CONFIG_IRQ_IOAPIC is on.)
@@ -73,8 +73,8 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
     // (CONFIG_IRQ_IOAPIC is on.)
 
     // ensure we have a valid invocation before continuing any decoding
-    if (invLabel != @intFromEnum(api.invocation_label_t.X86IRQIssueIRQHandlerIOAPIC) and
-        invLabel != @intFromEnum(api.invocation_label_t.X86IRQIssueIRQHandlerMSI))
+    if (invLabel != @backingInt(api.invocation_label_t.X86IRQIssueIRQHandlerIOAPIC) and
+        invLabel != @backingInt(api.invocation_label_t.X86IRQIssueIRQHandlerMSI))
     {
         io.userError(@src(), "IRQControl: Illegal operation", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
@@ -92,7 +92,7 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
     const depth = syscall.getSyscallArg(1, buffer);
     const cnodeCap = tcbo.current_extra_caps.excaprefs[0].?.cap;
     var irq_v: irq_t = syscall.getSyscallArg(6, buffer);
-    if (irq_v > hw.irq_user_max - hw.irq_user_min) {
+    if (hw.irq_user_max - hw.irq_user_min < irq_v) {
         io.userError(@src(), "IRQControl: Invalid irq {d} should be between 0-{d}", .{
             @as(i64, @bitCast(irq_v)), hw.irq_user_max - hw.irq_user_min,
         });
@@ -124,7 +124,7 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
     }
 
     switch (invLabel) {
-        @intFromEnum(api.invocation_label_t.X86IRQIssueIRQHandlerIOAPIC) => {
+        @backingInt(api.invocation_label_t.X86IRQIssueIRQHandlerIOAPIC) => {
             const ioapic = syscall.getSyscallArg(2, buffer);
             const pin = syscall.getSyscallArg(3, buffer);
             const level = syscall.getSyscallArg(4, buffer);
@@ -138,7 +138,7 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
             thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
             return invokeIssueIRQHandlerIOAPIC(irq_v, ioapic, pin, level, polarity, vector, destSlot, srcSlot);
         },
-        @intFromEnum(api.invocation_label_t.X86IRQIssueIRQHandlerMSI) => {
+        @backingInt(api.invocation_label_t.X86IRQIssueIRQHandlerMSI) => {
             const pci_bus = syscall.getSyscallArg(2, buffer);
             const pci_dev = syscall.getSyscallArg(3, buffer);
             const pci_func = syscall.getSyscallArg(4, buffer);
@@ -146,21 +146,21 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
             // until we support msi interrupt remapping through vt-d we
             // ignore the vector and trust the user
 
-            if (pci_bus > PCI_BUS_MAX) {
+            if (PCI_BUS_MAX < pci_bus) {
                 f.current_syscall_error.type = f.seL4_RangeError;
                 f.current_syscall_error.rangeErrorMin = 0;
                 f.current_syscall_error.rangeErrorMax = PCI_BUS_MAX;
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            if (pci_dev > PCI_DEV_MAX) {
+            if (PCI_DEV_MAX < pci_dev) {
                 f.current_syscall_error.type = f.seL4_RangeError;
                 f.current_syscall_error.rangeErrorMin = 0;
                 f.current_syscall_error.rangeErrorMax = PCI_DEV_MAX;
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            if (pci_func > PCI_FUNC_MAX) {
+            if (PCI_FUNC_MAX < pci_func) {
                 f.current_syscall_error.type = f.seL4_RangeError;
                 f.current_syscall_error.rangeErrorMin = 0;
                 f.current_syscall_error.rangeErrorMax = PCI_FUNC_MAX;

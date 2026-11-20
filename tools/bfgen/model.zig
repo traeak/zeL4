@@ -125,7 +125,7 @@ pub fn build(arena: Allocator, entities: []const parse.Entity, diag: *?[]const u
             }
             if (base != 8 and base != 16 and base != 32 and base != 64)
                 return c.fail(.{ .file = "<base>", .line = 0 }, "invalid base size {d}", .{base});
-            if (bits <= 0 or bits > base) return c.fail(.{ .file = "<base>", .line = 0 }, "canonical size {d} out of range for base {d}", .{ bits, base });
+            if (bits <= 0 or base < bits) return c.fail(.{ .file = "<base>", .line = 0 }, "canonical size {d} out of range for base {d}", .{ bits, base });
             if (sign != 0 and sign != 1) return c.fail(.{ .file = "<base>", .line = 0 }, "sign extension flag must be 0 or 1", .{});
             current = .{ .base = @intCast(base), .bits = @intCast(bits), .sign_extend = sign == 1 };
         },
@@ -172,7 +172,7 @@ fn buildBlock(c: Ctx, b: parse.Block, base: BaseInfo) Error!*Block {
         sizes[i] = try c.eval(b.origin, f.size, consts);
         if (f.name) |name| {
             if (sizes[i] <= 0) return c.fail(b.origin, "field {s} in block {s} has non-positive size {d}", .{ name, b.name, sizes[i] });
-            if (sizes[i] > base.base) return c.fail(b.origin, "field {s} in block {s} is larger than the base size", .{ name, b.name });
+            if (base.base < sizes[i]) return c.fail(b.origin, "field {s} in block {s} is larger than the base size", .{ name, b.name });
         } else if (sizes[i] < 0) {
             return c.fail(b.origin, "padding in block {s} has negative size {d}", .{ b.name, sizes[i] });
         }
@@ -227,8 +227,8 @@ fn buildBlock(c: Ctx, b: parse.Block, base: BaseInfo) Error!*Block {
 }
 
 fn buildUnion(c: Ctx, u: parse.Union, base: BaseInfo, blocks: *std.StringArrayHashMapUnmanaged(*Block)) Error!*Union {
-    if (u.slices.len > 1) return c.fail(u.origin, "tagged_union {s}: tag slices are not supported yet", .{u.name});
-    if (u.masks.len > 0) return c.fail(u.origin, "tagged_union {s}: tag masks are not supported yet", .{u.name});
+    if (1 < u.slices.len) return c.fail(u.origin, "tagged_union {s}: tag slices are not supported yet", .{u.name});
+    if (0 < u.masks.len) return c.fail(u.origin, "tagged_union {s}: tag masks are not supported yet", .{u.name});
     if (u.tags.len == 0) return c.fail(u.origin, "tagged_union {s} has no tags", .{u.name});
 
     var tags: std.ArrayList(Tag) = .empty;
@@ -254,7 +254,7 @@ fn buildUnion(c: Ctx, u: parse.Union, base: BaseInfo, blocks: *std.StringArrayHa
         if (f.size != tag_size.?) return c.fail(t.origin, "none defined for a field of {d} bits (tag masks are not supported yet)", .{f.size});
         if (t.values.len != 1) return c.fail(t.origin, "tag value for element {s} of tagged union {s} must be a single value", .{ t.name, u.name });
         const v = try c.eval(t.origin, t.values[0], null);
-        if (v < 0 or v >= (@as(i64, 1) << @intCast(f.size)))
+        if (v < 0 or (@as(i64, 1) << @intCast(f.size)) <= v)
             return c.fail(t.origin, "the value for element {s} of tagged union {s} exceeds the field bounds", .{ t.name, u.name });
         for (tags.items) |prev| {
             if (std.mem.eql(u8, prev.name, t.name)) return c.fail(t.origin, "duplicate tag name {s}", .{t.name});

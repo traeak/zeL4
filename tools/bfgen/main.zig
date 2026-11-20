@@ -52,17 +52,17 @@ pub fn main(init: std.process.Init) !u8 {
             if (std.mem.eql(u8, a, o)) {
                 opt = o;
                 i += 1;
-                if (i >= args.len) return usage("missing value for option");
+                if (args.len <= i) return usage("missing value for option");
                 value = args[i];
                 break;
             }
-            const long = o.len > 2;
-            if (long and a.len > o.len and std.mem.startsWith(u8, a, o) and a[o.len] == '=') {
+            const long = 2 < o.len;
+            if (long and o.len < a.len and std.mem.startsWith(u8, a, o) and a[o.len] == '=') {
                 opt = o;
                 value = a[o.len + 1 ..];
                 break;
             }
-            if (!long and a.len > 2 and std.mem.startsWith(u8, a, o)) {
+            if (!long and 2 < a.len and std.mem.startsWith(u8, a, o)) {
                 opt = o;
                 value = a[2..];
                 break;
@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
             } else {
                 depfile = v;
             }
-        } else if (a.len > 0 and a[0] == '-') {
+        } else if (0 < a.len and a[0] == '-') {
             return usage("unknown option");
         } else if (input == null) {
             input = a;

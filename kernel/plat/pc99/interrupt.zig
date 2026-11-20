@@ -69,10 +69,10 @@ pub fn updateIRQState(irq: irq_t, state: s.x86_irq_state_t) void {
 }
 
 pub fn maskInterrupt(disable: bool, irq: irq_t) void {
-    if (irq >= hw.irq_isa_min and irq <= hw.irq_isa_max) {
+    if (hw.irq_isa_min <= irq and irq <= hw.irq_isa_max) {
         // Only CONFIG_IRQ_IOAPIC is ported: interrupts in the PIC range should
         // not arrive, but soldier on.
-    } else if (irq >= hw.irq_user_min and irq <= hw.irq_user_max) {
+    } else if (hw.irq_user_min <= irq and irq <= hw.irq_user_max) {
         var state = sd.x86KSIRQState[irq];
         switch (state.get_irqType()) {
             .irq_ioapic => {

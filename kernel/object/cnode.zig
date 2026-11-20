@@ -42,14 +42,14 @@ const finaliseSlot_ret_t = struct {
 const CNODE_LAST_INVOCATION = L.CNodeSaveCaller;
 
 inline fn label(l: L) t.word_t {
-    return @intFromEnum(l);
+    return @backingInt(l);
 }
 
 pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, buffer: ?[*]t.word_t) f.exception_t {
     // Haskell error: "decodeCNodeInvocation: invalid cap"
     std.debug.assert(cap.get_capType() == .cnode_cap);
 
-    if (invLabel < label(L.CNodeRevoke) or invLabel > label(CNODE_LAST_INVOCATION)) {
+    if (invLabel < label(L.CNodeRevoke) or label(CNODE_LAST_INVOCATION) < invLabel) {
         io.userError(@src(), "CNodeCap: Illegal Operation attempted.", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
@@ -70,7 +70,7 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
     }
     const destSlot = lu_ret.slot.?;
 
-    if (invLabel >= label(L.CNodeCopy) and invLabel <= label(L.CNodeMutate)) {
+    if (label(L.CNodeCopy) <= invLabel and invLabel <= label(L.CNodeMutate)) {
         var newCap: cap_t = undefined;
         var isMove: bool = undefined;
 
@@ -569,7 +569,7 @@ fn reduceZombie(slot: *cte_t, immediate: bool) f.exception_t {
     const @"type" = slot.cap.zombie_cap_get_capZombieType();
 
     // Haskell error: "reduceZombie: expected unremovable zombie"
-    std.debug.assert(n > 0);
+    std.debug.assert(0 < n);
 
     if (immediate) {
         const endSlot = st.CTE_PTR(ptr + (n - 1) * @sizeOf(cte_t));

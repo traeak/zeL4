@@ -113,7 +113,7 @@ pub fn acpi_validate_rsdp(rsdp: *const acpi_rsdp_t) bool {
         io.printf("BIOS: ACPIv1 information corrupt\n", .{});
         return false;
     }
-    if (rsdp.revision() > 0 and acpi_calc_checksum(&rsdp.bytes) != 0) {
+    if (0 < rsdp.revision() and acpi_calc_checksum(&rsdp.bytes) != 0) {
         io.printf("BIOS: ACPIv2 information corrupt\n", .{});
         return false;
     }
@@ -122,7 +122,7 @@ pub fn acpi_validate_rsdp(rsdp: *const acpi_rsdp_t) bool {
     const rsdt_mapped = acpi_table_init(rsdt);
     io.printf("ACPI: RSDT vaddr=0x{x}\n", .{rsdt_mapped});
     const len = read32(rsdt_mapped + HDR_LENGTH);
-    std.debug.assert(len > 0);
+    std.debug.assert(0 < len);
     if (acpi_calc_checksum(bytesAt(rsdt_mapped, len)) != 0) {
         io.printf("ACPI: RSDT checksum failure\n", .{});
         return false;
@@ -134,7 +134,7 @@ pub fn acpi_validate_rsdp(rsdp: *const acpi_rsdp_t) bool {
 fn rsdtEntries(rsdp: *const acpi_rsdp_t) struct { base: t.word_t, count: usize } {
     const rsdt = acpi_table_init(rsdp.rsdt_address());
     const len = read32(rsdt + HDR_LENGTH);
-    std.debug.assert(len >= HDR_SIZE);
+    std.debug.assert(HDR_SIZE <= len);
     return .{ .base = rsdt + HDR_SIZE, .count = (len - HDR_SIZE) / 4 };
 }
 

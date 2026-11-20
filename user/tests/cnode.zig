@@ -164,4 +164,3 @@ pub fn run() void {
     expect("retype too much after two", retype(sel4.UntypedObject, c.ut_bits - 1, 2, 2), sel4.NotEnoughMemory);
     expect("revoke for later", sel4.cnodeRevoke(root, c.ut, depth), sel4.NoError);
 }
-

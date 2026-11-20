@@ -58,7 +58,7 @@ pub const finaliseCap_ret_t = struct {
 // ---- src/object/objecttype.c ----
 
 pub fn getObjectSize(t_: t.word_t, userObjSize: t.word_t) t.word_t {
-    if (t_ >= sel4.seL4_NonArchObjectTypeCount) {
+    if (sel4.seL4_NonArchObjectTypeCount <= t_) {
         return arch_ot.Arch_getObjectSize(t_);
     } else {
         return switch (t_) {
@@ -66,7 +66,7 @@ pub fn getObjectSize(t_: t.word_t, userObjSize: t.word_t) t.word_t {
             sel4.seL4_EndpointObject => sel4.seL4_EndpointBits,
             sel4.seL4_NotificationObject => sel4.seL4_NotificationBits,
             // Wraps for nonsensical user sizes; decodeUntypedInvocation
-            // rejects userObjSize >= wordBits afterwards.
+            // rejects wordBits <= userObjSize afterwards.
             sel4.seL4_CapTableObject => sel4.seL4_SlotBits +% userObjSize,
             sel4.seL4_UntypedObject => userObjSize,
             else => @panic("Invalid object type"),
@@ -321,7 +321,7 @@ pub fn updateCapData(preserve: bool, newData: t.word_t, cap: cap_t) cap_t {
 
             const guardSize = w.get_guardSize();
 
-            if (guardSize + cap.cnode_cap_get_capCNodeRadix() > t.seL4_WordBits) {
+            if (t.seL4_WordBits < guardSize + cap.cnode_cap_get_capCNodeRadix()) {
                 return cap_t.null_cap_new();
             } else {
                 const guard = w.get_guard() & t.MASK(guardSize);
@@ -382,7 +382,7 @@ pub fn maskCapRights(cap_rights: shared.seL4_CapRights_t, cap: cap_t) cap_t {
 
 pub fn createObject(t_: t.word_t, regionBase: *anyopaque, userSize: t.word_t, deviceMemory: bool) cap_t {
     // Handle architecture-specific objects.
-    if (t_ >= sel4.seL4_NonArchObjectTypeCount) {
+    if (sel4.seL4_NonArchObjectTypeCount <= t_) {
         return arch_ot.Arch_createObject(t_, @intFromPtr(regionBase), userSize, deviceMemory);
     }
 

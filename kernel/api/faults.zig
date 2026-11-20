@@ -26,15 +26,15 @@ const setMR = tcbo.setMR;
 
 comptime {
     // consistency with libsel4
-    std.debug.assert(@intFromEnum(s.lookup_fault_tag_t.invalid_root) + 1 == sel4.seL4_InvalidRoot);
-    std.debug.assert(@intFromEnum(s.lookup_fault_tag_t.missing_capability) + 1 == sel4.seL4_MissingCapability);
-    std.debug.assert(@intFromEnum(s.lookup_fault_tag_t.depth_mismatch) + 1 == sel4.seL4_DepthMismatch);
-    std.debug.assert(@intFromEnum(s.lookup_fault_tag_t.guard_mismatch) + 1 == sel4.seL4_GuardMismatch);
+    std.debug.assert(@backingInt(s.lookup_fault_tag_t.invalid_root) + 1 == sel4.seL4_InvalidRoot);
+    std.debug.assert(@backingInt(s.lookup_fault_tag_t.missing_capability) + 1 == sel4.seL4_MissingCapability);
+    std.debug.assert(@backingInt(s.lookup_fault_tag_t.depth_mismatch) + 1 == sel4.seL4_DepthMismatch);
+    std.debug.assert(@backingInt(s.lookup_fault_tag_t.guard_mismatch) + 1 == sel4.seL4_GuardMismatch);
 }
 
 pub fn setMRs_lookup_failure(receiver: *tcb_t, receiveIPCBuffer: ?[*]word_t, luf: s.lookup_fault_t, offset: word_t) word_t {
     const lufType = luf.get_lufType();
-    const i = setMR(receiver, receiveIPCBuffer, offset, @intFromEnum(lufType) + 1);
+    const i = setMR(receiver, receiveIPCBuffer, offset, @backingInt(lufType) + 1);
 
     // check constants match libsel4
     if (offset == sel4.seL4_CapFault_LookupFailureType) {
@@ -116,7 +116,7 @@ pub fn handleFaultReply(receiver: *tcb_t, sender: *tcb_t) bool {
             copyMRsFaultReply(sender, receiver, rs.MessageID_Exception, @min(length, mode.n_exceptionMessage));
             return label == 0;
         },
-        else => return afaults.Arch_handleFaultReply(receiver, sender, @intFromEnum(fault.get_seL4_FaultType())),
+        else => return afaults.Arch_handleFaultReply(receiver, sender, @backingInt(fault.get_seL4_FaultType())),
     }
 }
 
@@ -137,6 +137,6 @@ pub fn setMRs_fault(sender: *tcb_t, receiver: *tcb_t, receiveIPCBuffer: ?[*]word
             _ = setMR(receiver, receiveIPCBuffer, mode.n_exceptionMessage, sender.tcbFault.UserException_get_number());
             return setMR(receiver, receiveIPCBuffer, mode.n_exceptionMessage + 1, sender.tcbFault.UserException_get_code());
         },
-        else => return afaults.Arch_setMRs_fault(sender, receiver, receiveIPCBuffer, @intFromEnum(sender.tcbFault.get_seL4_FaultType())),
+        else => return afaults.Arch_setMRs_fault(sender, receiver, receiveIPCBuffer, @backingInt(sender.tcbFault.get_seL4_FaultType())),
     }
 }

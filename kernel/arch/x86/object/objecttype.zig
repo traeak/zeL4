@@ -135,7 +135,7 @@ pub fn Arch_sameRegionAs(cap_a: cap_t, cap_b: cap_t) bool {
                 const botB = cap_b.frame_cap_get_capFBasePtr();
                 const topA = botA +% t.MASK(st.pageBitsForSize(cap_a.frame_cap_get_capFSize()));
                 const topB = botB +% t.MASK(st.pageBitsForSize(cap_b.frame_cap_get_capFSize()));
-                return botA <= botB and topA >= topB and botB <= topB;
+                return botA <= botB and topB <= topA and botB <= topB;
             }
         },
 

@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (expects.items.len == 0) return usage();
     const markers = expects.items;
-    if (i >= args.len) return usage();
+    if (args.len <= i) return usage();
     const argv: []const []const u8 = @ptrCast(args[i..]);
 
     var child = try std.process.spawn(io, .{
@@ -88,7 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
             break;
         };
     }
-    if (found and linger_ms > 0) {
+    if (found and 0 < linger_ms) {
         const linger: Io.Timeout = .{ .deadline = .fromNow(io, .{
             .raw = Io.Duration.fromMilliseconds(linger_ms),
             .clock = .awake,

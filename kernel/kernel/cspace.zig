@@ -52,7 +52,7 @@ pub fn lookupSlotForCNodeOp(isSource: bool, root: cap_t, capptr: t.word_t, depth
         return ret;
     }
 
-    if (depth < 1 or depth > t.seL4_WordBits) {
+    if (depth < 1 or t.seL4_WordBits < depth) {
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 1;
         f.current_syscall_error.rangeErrorMax = t.seL4_WordBits;
@@ -115,12 +115,12 @@ pub fn resolveAddressBits(nodeCap_in: cap_t, capptr: t.word_t, n_bits_in: t.word
         // The MASK(wordRadix) avoids shifting by wordBits when n_bits is
         // wordBits and guardBits is 0.
         const guard = (capptr >> @intCast((n_bits -% guardBits) & t.MASK(ks.wordRadix))) & t.MASK(guardBits);
-        if (guardBits > n_bits or guard != capGuard) {
+        if (n_bits < guardBits or guard != capGuard) {
             f.current_lookup_fault = s.lookup_fault_t.guard_mismatch_new(capGuard, n_bits, guardBits);
             ret.status = .EXCEPTION_LOOKUP_FAULT;
             return ret;
         }
-        if (levelBits > n_bits) {
+        if (n_bits < levelBits) {
             f.current_lookup_fault = s.lookup_fault_t.depth_mismatch_new(levelBits, n_bits);
             ret.status = .EXCEPTION_LOOKUP_FAULT;
             return ret;

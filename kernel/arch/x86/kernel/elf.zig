@@ -64,14 +64,14 @@ pub fn elf_checkFile(elf: *const Elf_Header_t, max_length: t.word_t) bool {
     }
     // Overflow-safe check that the program table fits within the file.
     const table_size: t.word_t = @as(t.word_t, elf.e_phnum) * @sizeOf(Elf_Phdr_t);
-    if (elf.e_phoff > max_length or table_size > max_length - elf.e_phoff) return false;
+    if (max_length < elf.e_phoff or max_length - elf.e_phoff < table_size) return false;
     // Overflow-safe checks that segments lie within the file and that
     // p_vaddr + p_memsz does not overflow.
     for (phdrs(elf)) |ph| {
         if (ph.p_type != PT_LOAD) continue;
-        if (ph.p_offset > max_length or ph.p_filesz > ph.p_memsz or
-            ph.p_filesz > max_length - ph.p_offset or
-            ph.p_memsz > ~@as(u64, 0) - ph.p_vaddr) return false;
+        if (max_length < ph.p_offset or ph.p_memsz < ph.p_filesz or
+            max_length - ph.p_offset < ph.p_filesz or
+            ~@as(u64, 0) - ph.p_vaddr < ph.p_memsz) return false;
     }
     return true;
 }
@@ -79,7 +79,7 @@ pub fn elf_checkFile(elf: *const Elf_Header_t, max_length: t.word_t) bool {
 pub fn elf_getMemoryBounds(elf: *const Elf_Header_t) t.v_region_t {
     var reg: t.v_region_t = .{ .start = ~@as(u64, 0), .end = 0 };
     for (phdrs(elf)) |ph| {
-        if (ph.p_type == PT_LOAD and ph.p_memsz > 0) {
+        if (ph.p_type == PT_LOAD and 0 < ph.p_memsz) {
             reg.start = @min(reg.start, ph.p_vaddr);
             reg.end = @max(reg.end, ph.p_vaddr + ph.p_memsz);
         }

@@ -107,7 +107,7 @@ fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_
     const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
     ks.ksKernelEntry.setPath(.Entry_Syscall);
     ks.ksKernelEntry.setSyscallNo(0 -% sys);
-    ks.ksKernelEntry.setCapType(@intFromEnum(lu_ret.cap.get_capType()));
+    ks.ksKernelEntry.setCapType(@backingInt(lu_ret.cap.get_capType()));
     ks.ksKernelEntry.setInvocationTag(info.get_label());
 }
 
@@ -115,7 +115,7 @@ fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_
 /// SYSCALL_MIN/MAX, the same range as these signed comparisons).
 fn slowpath(sys: i64) noreturn {
     // check for undefined syscall
-    if (sys < api.SYSCALL_MIN or sys > api.SYSCALL_MAX) {
+    if (sys < api.SYSCALL_MIN or api.SYSCALL_MAX < sys) {
         // ksKernelEntry.word is already the syscall number
         ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
         // Contrary to the name, this handles all non-standard syscalls,
@@ -123,7 +123,7 @@ fn slowpath(sys: i64) noreturn {
         _ = syscall.handleUnknownSyscall(@bitCast(sys));
     } else {
         ks.ksKernelEntry.setIsFastpath(false);
-        _ = syscall.handleSyscall(@enumFromInt(sys));
+        _ = syscall.handleSyscall(@fromBackingInt(@intCast(sys)));
     }
     restore_user_context();
 }

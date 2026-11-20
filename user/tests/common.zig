@@ -31,7 +31,6 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     out.flush() catch {};
 }
 
-
 pub var failures: u32 = 0;
 
 /// Print a syscall's reply: label (the error code for a kernel reply),
@@ -105,7 +104,7 @@ pub var bi: *const BootInfo = undefined;
 pub fn findUntyped() void {
     const n = bi.untyped.end - bi.untyped.start;
     for (bi.untypedList[0..n], 0..) |u, i| {
-        if (u.isDevice == 0 and u.paddr >= 0x1000000 and u.sizeBits >= 22 and u.sizeBits > ut_bits) {
+        if (u.isDevice == 0 and 0x1000000 <= u.paddr and 22 <= u.sizeBits and ut_bits < u.sizeBits) {
             ut = bi.untyped.start + i;
             ut_paddr = u.paddr;
             ut_bits = u.sizeBits;
@@ -132,4 +131,3 @@ pub fn retypeAt(ty: Word, size_bits: Word, dest: Word) Msg {
 pub fn retype(ty: Word, size_bits: Word, offset: Word, num: Word) Msg {
     return sel4.untypedRetype(ut, ty, size_bits, root, 0, 0, slot_base + offset, num);
 }
-

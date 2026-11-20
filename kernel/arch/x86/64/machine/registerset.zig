@@ -25,8 +25,8 @@ pub const n_syscallMessage = 18;
 
 /// SYSCALL_MESSAGE, indexed by seL4_UnknownSyscall_*.
 pub const SYSCALL_MESSAGE = [n_syscallMessage]register_t{
-    sd.RAX, sd.RBX, sd.RCX, sd.RDX, sd.RSI, sd.RDI, sd.RBP,
-    sd.R8,  sd.R9,  sd.R10, sd.R11, sd.R12, sd.R13, sd.R14,
+    sd.RAX, sd.RBX,     sd.RCX, sd.RDX,   sd.RSI, sd.RDI, sd.RBP,
+    sd.R8,  sd.R9,      sd.R10, sd.R11,   sd.R12, sd.R13, sd.R14,
     sd.R15, sd.FaultIP, sd.RSP, sd.FLAGS,
 };
 
@@ -57,7 +57,7 @@ pub fn Mode_sanitiseRegister(reg: register_t, v_in: t.word_t) t.word_t {
     var v = v_in;
     if (reg == sd.FaultIP or reg == sd.NextIP or reg == sd.FS_BASE or reg == sd.GS_BASE) {
         // ensure instruction address is canonical
-        if (v > 0x00007fffffffffff and v < 0xffff800000000000) {
+        if (0x00007fffffffffff < v and v < 0xffff800000000000) {
             // no way to guess what the user wanted so give them zero
             v = 0;
         }

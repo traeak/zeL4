@@ -83,17 +83,17 @@ pub fn convert(gpa: std.mem.Allocator, in: []const u8) Error![]u8 {
     const eh = std.mem.bytesToValue(Elf64Ehdr, in[0..@sizeOf(Elf64Ehdr)]);
     if (!std.mem.eql(u8, eh.ident[0..4], "\x7fELF") or eh.ident[4] != ELFCLASS64) return error.NotElf64;
     if (eh.machine != EM_X86_64) return error.NotX86_64;
-    if (eh.entry > std.math.maxInt(u32)) return error.AddressAbove4G;
+    if (std.math.maxInt(u32) < eh.entry) return error.AddressAbove4G;
 
     var loads: std.ArrayList(Elf64Phdr) = .empty;
     defer loads.deinit(gpa);
     for (0..eh.phnum) |n| {
         const off = eh.phoff + n * eh.phentsize;
-        if (off + @sizeOf(Elf64Phdr) > in.len) return error.Truncated;
+        if (in.len < off + @sizeOf(Elf64Phdr)) return error.Truncated;
         const ph = std.mem.bytesToValue(Elf64Phdr, in[off..][0..@sizeOf(Elf64Phdr)]);
         if (ph.type != PT_LOAD) continue;
-        if (ph.offset + ph.filesz > in.len) return error.Truncated;
-        if (ph.paddr + ph.memsz > std.math.maxInt(u32)) return error.AddressAbove4G;
+        if (in.len < ph.offset + ph.filesz) return error.Truncated;
+        if (std.math.maxInt(u32) < ph.paddr + ph.memsz) return error.AddressAbove4G;
         try loads.append(gpa, ph);
     }
 

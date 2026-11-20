@@ -45,7 +45,7 @@ fn decodeDomainSetSetInvocation(length: t.word_t, buffer: ?[*]t.word_t) f.except
         return .EXCEPTION_SYSCALL_ERROR;
     } else {
         domain = syscall.getSyscallArg(0, buffer);
-        if (domain >= ks.numDomains) {
+        if (ks.numDomains <= domain) {
             io.userError(@src(), "Domain Configure: invalid domain ({d} >= {d}).", .{ domain, ks.numDomains });
             f.current_syscall_error.type = f.seL4_InvalidArgument;
             f.current_syscall_error.invalidArgumentNumber = 0;
@@ -86,21 +86,21 @@ fn decodeDomainScheduleConfigure(length: t.word_t, buffer: ?[*]t.word_t) f.excep
     const duration = mode_parseTimeArg(2, buffer);
 
     // Last entry must stay an end marker, hence the -1:
-    if (index >= domScheduleLength - 1) {
+    if (domScheduleLength - 1 <= index) {
         io.userError(@src(), "Domain Schedule Configure: Invalid index.", .{});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
         f.current_syscall_error.rangeErrorMax = domScheduleLength - 2;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (domain >= ks.numDomains) {
+    if (ks.numDomains <= domain) {
         io.userError(@src(), "Domain Schedule Configure: Invalid domain.", .{});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
         f.current_syscall_error.rangeErrorMax = ks.numDomains - 1;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    if (duration > ks.DSCHED_MAX_DURATION) {
+    if (ks.DSCHED_MAX_DURATION < duration) {
         io.userError(@src(), "Domain Schedule Configure: Duration must fit in 56 bits.", .{});
         f.current_syscall_error.invalidArgumentNumber = 2;
         f.current_syscall_error.type = f.seL4_InvalidArgument;
@@ -140,7 +140,7 @@ fn decodeDomainScheduleSetStart(length: t.word_t, buffer: ?[*]t.word_t) f.except
     }
     const index = syscall.getSyscallArg(0, buffer);
 
-    if (index >= domScheduleLength) {
+    if (domScheduleLength <= index) {
         io.userError(@src(), "Domain Schedule Set Start: Invalid index.", .{});
         f.current_syscall_error.type = f.seL4_RangeError;
         f.current_syscall_error.rangeErrorMin = 0;
@@ -160,9 +160,9 @@ fn decodeDomainScheduleSetStart(length: t.word_t, buffer: ?[*]t.word_t) f.except
 
 pub fn decodeDomainInvocation(invLabel: t.word_t, length: t.word_t, buffer: ?[*]t.word_t) f.exception_t {
     return switch (invLabel) {
-        @intFromEnum(api.invocation_label_t.DomainSetSet) => decodeDomainSetSetInvocation(length, buffer),
-        @intFromEnum(api.invocation_label_t.DomainScheduleConfigure) => decodeDomainScheduleConfigure(length, buffer),
-        @intFromEnum(api.invocation_label_t.DomainScheduleSetStart) => decodeDomainScheduleSetStart(length, buffer),
+        @backingInt(api.invocation_label_t.DomainSetSet) => decodeDomainSetSetInvocation(length, buffer),
+        @backingInt(api.invocation_label_t.DomainScheduleConfigure) => decodeDomainScheduleConfigure(length, buffer),
+        @backingInt(api.invocation_label_t.DomainScheduleSetStart) => decodeDomainScheduleSetStart(length, buffer),
         else => blk: {
             f.current_syscall_error.type = f.seL4_IllegalOperation;
             break :blk .EXCEPTION_SYSCALL_ERROR;

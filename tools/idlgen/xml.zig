@@ -102,7 +102,7 @@ pub const Parser = struct {
 
     pub fn parseDocument(p: *Parser) Error!*Element {
         try p.skipMisc();
-        if (p.pos >= p.src.len) return p.fail("no root element");
+        if (p.src.len <= p.pos) return p.fail("no root element");
         const root = try p.parseElement();
         try p.skipMisc();
         if (p.pos != p.src.len) return p.fail("content after root element");
@@ -141,7 +141,7 @@ pub const Parser = struct {
             if (!p.startsWith("=")) return p.fail("expected '=' after attribute name");
             p.advance(1);
             p.skipSpace();
-            if (p.pos >= p.src.len) return p.fail("unterminated attribute");
+            if (p.src.len <= p.pos) return p.fail("unterminated attribute");
             const q = p.src[p.pos];
             if (q != '"' and q != '\'') return p.fail("attribute value must be quoted");
             p.advance(1);
@@ -153,7 +153,7 @@ pub const Parser = struct {
         var children: std.ArrayList(*Element) = .empty;
         while (true) {
             try p.skipMisc();
-            if (p.pos >= p.src.len) return p.fail("unterminated element");
+            if (p.src.len <= p.pos) return p.fail("unterminated element");
             if (p.startsWith("</")) {
                 p.advance(2);
                 const close = try p.name();

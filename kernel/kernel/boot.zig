@@ -111,7 +111,7 @@ fn merge_regions() void {
             ndks_boot.reserved[top] = ndks_boot.reserved[i];
         }
     }
-    ndks_boot.resv_count = if (ndks_boot.resv_count > 0) top + 1 else 0;
+    ndks_boot.resv_count = if (0 < ndks_boot.resv_count) top + 1 else 0;
 }
 
 pub fn reserve_region(reg: t.p_region_t) bool {
@@ -133,13 +133,13 @@ pub fn reserve_region(reg: t.p_region_t) bool {
             return true;
         }
         // Otherwise find where it goes.
-        if (ndks_boot.reserved[i].start > reg.end) {
-            if (ndks_boot.resv_count + 1 >= MAX_NUM_RESV_REG) {
+        if (reg.end < ndks_boot.reserved[i].start) {
+            if (MAX_NUM_RESV_REG <= ndks_boot.resv_count + 1) {
                 io.printf("Can't mark region 0x{x}-0x{x} as reserved, try increasing MAX_NUM_RESV_REG (currently {d})\n", .{ reg.start, reg.end, MAX_NUM_RESV_REG });
                 return false;
             }
             var j = ndks_boot.resv_count;
-            while (j > i) : (j -= 1) ndks_boot.reserved[j] = ndks_boot.reserved[j - 1];
+            while (i < j) : (j -= 1) ndks_boot.reserved[j] = ndks_boot.reserved[j - 1];
             ndks_boot.reserved[i] = reg;
             ndks_boot.resv_count += 1;
             return true;
@@ -196,14 +196,14 @@ fn calculate_rootserver_size(it_v_reg: t.v_region_t, extra_bi_size_bits: t.word_
     size += t.BIT(sel4.seL4_PageBits); // ipc buf
     size += t.BIT(sel4.seL4_BootInfoFrameBits); // boot info
     size += t.BIT(sel4.seL4_ASIDPoolBits);
-    size += if (extra_bi_size_bits > 0) t.BIT(extra_bi_size_bits) else 0;
+    size += if (0 < extra_bi_size_bits) t.BIT(extra_bi_size_bits) else 0;
     size += t.BIT(sel4.seL4_VSpaceBits); // root vspace
     // seL4_PageTableBits is the size of all non-top-level paging structures
     return size + vspace.arch_get_n_paging(it_v_reg) * t.BIT(sel4.seL4_PageTableBits);
 }
 
 fn maybe_alloc_extra_bi(cmp_size_bits: t.word_t, extra_bi_size_bits: t.word_t) void {
-    if (extra_bi_size_bits >= cmp_size_bits and rootserver.extra_bi == 0) {
+    if (cmp_size_bits <= extra_bi_size_bits and rootserver.extra_bi == 0) {
         rootserver.extra_bi = alloc_rootserver_obj(extra_bi_size_bits, 1);
     }
 }
@@ -221,7 +221,7 @@ fn create_rootserver_objects(start: t.pptr_t, it_v_reg: t.v_region_t, extra_bi_s
     maybe_alloc_extra_bi(max, extra_bi_size_bits);
 
     // The root cnode is at least 4k, so it could be larger or smaller than a pd.
-    if (cnode_size_bits > sel4.seL4_VSpaceBits) {
+    if (sel4.seL4_VSpaceBits < cnode_size_bits) {
         rootserver.cnode = alloc_rootserver_obj(cnode_size_bits, 1);
         maybe_alloc_extra_bi(sel4.seL4_VSpaceBits, extra_bi_size_bits);
         rootserver.vspace = alloc_rootserver_obj(sel4.seL4_VSpaceBits, 1);
@@ -241,7 +241,7 @@ fn create_rootserver_objects(start: t.pptr_t, it_v_reg: t.v_region_t, extra_bi_s
     comptime std.debug.assert(sel4.seL4_BootInfoFrameBits == sel4.seL4_PageBits);
     rootserver.boot_info = alloc_rootserver_obj(sel4.seL4_BootInfoFrameBits, 1);
 
-    if (sel4.seL4_TCBBits >= sel4.seL4_PageTableBits) {
+    if (sel4.seL4_PageTableBits <= sel4.seL4_TCBBits) {
         rootserver.tcb = alloc_rootserver_obj(sel4.seL4_TCBBits, 1);
     }
 
@@ -270,11 +270,11 @@ pub fn write_slot(slot_ptr: *st.cte_t, cap: cap_t) void {
 comptime {
     // The root CNode must fit all the initial caps and not cover all of memory.
     std.debug.assert(config.root_cnode_size_bits < 32 - sel4.seL4_SlotBits and
-        (1 << config.root_cnode_size_bits) >= sel4.seL4_NumInitialCaps and
-        config.root_cnode_size_bits >= sel4.seL4_PageBits - sel4.seL4_SlotBits);
+        sel4.seL4_NumInitialCaps <= (1 << config.root_cnode_size_bits) and
+        sel4.seL4_PageBits - sel4.seL4_SlotBits <= config.root_cnode_size_bits);
     // Domain scheduler assumptions.
-    std.debug.assert(config.num_domains >= 1 and config.num_domains <= 256);
-    std.debug.assert(config.num_priorities >= 1 and config.num_priorities <= 256);
+    std.debug.assert(1 <= config.num_domains and config.num_domains <= 256);
+    std.debug.assert(1 <= config.num_priorities and config.num_priorities <= 256);
 }
 
 pub fn create_root_cnode() cap_t {
@@ -313,7 +313,7 @@ pub fn calculate_extra_bi_size_bits(extra_size: t.word_t) t.word_t {
     const clzl_ret = @clz(t.ROUND_UP(extra_size, sel4.seL4_PageBits));
     var msb = sel4.seL4_WordBits - 1 - clzl_ret;
     // If the region is bigger than a page, overallocate rather than under.
-    if (extra_size > t.BIT(msb)) msb += 1;
+    if (t.BIT(msb) < extra_size) msb += 1;
     return msb;
 }
 
@@ -343,7 +343,7 @@ pub fn populate_bi_frame(node_id: t.word_t, num_nodes: t.word_t, ipcbuf_vptr: t.
 }
 
 pub fn provide_cap(root_cnode_cap: cap_t, cap: cap_t) bool {
-    if (ndks_boot.slot_pos_cur >= t.BIT(config.root_cnode_size_bits)) {
+    if (t.BIT(config.root_cnode_size_bits) <= ndks_boot.slot_pos_cur) {
         io.printf("ERROR: can't add another cap, all {d} (=2^CONFIG_ROOT_CNODE_SIZE_BITS) slots used\n", .{t.BIT(config.root_cnode_size_bits)});
         return false;
     }
@@ -456,14 +456,14 @@ pub fn init_core_state(scheduler_action: *tcb_t) void {
 
 /// Necessary but not sufficient: it checks the interval, not for holes.
 fn pptr_in_kernel_window(pptr: t.pptr_t) bool {
-    return pptr >= hw.PPTR_BASE and pptr < hw.PPTR_TOP;
+    return hw.PPTR_BASE <= pptr and pptr < hw.PPTR_TOP;
 }
 
 /// Create an untyped cap, store it in the root CNode and record it in the
 /// bootinfo frame.
 fn provide_untyped_cap(root_cnode_cap: cap_t, device_memory: bool, pptr: t.pptr_t, size_bits: t.word_t, first_untyped_slot: sel4.seL4_SlotPos) bool {
     // Bounds check for size parameter
-    if (size_bits > sel4.seL4_MaxUntypedBits or size_bits < sel4.seL4_MinUntypedBits) {
+    if (sel4.seL4_MaxUntypedBits < size_bits or size_bits < sel4.seL4_MinUntypedBits) {
         io.printf("Kernel init: Invalid untyped size {d}\n", .{size_bits});
         return false;
     }
@@ -508,15 +508,15 @@ fn create_untypeds_for_region(root_cnode_cap: cap_t, device_memory: bool, reg_in
         // the alignment, which the code below reduces.
         var size_bits: t.word_t = sel4.seL4_WordBits - 1 - @clz(reg.end -% reg.start);
         // The size can't exceed the largest possible untyped size.
-        if (size_bits > sel4.seL4_MaxUntypedBits) size_bits = sel4.seL4_MaxUntypedBits;
+        if (sel4.seL4_MaxUntypedBits < size_bits) size_bits = sel4.seL4_MaxUntypedBits;
         // Start 0 satisfies any alignment; otherwise don't exceed the
         // region's alignment.
         if (reg.start != 0) {
             const align_bits: t.word_t = @ctz(reg.start);
-            if (size_bits > align_bits) size_bits = align_bits;
+            if (align_bits < size_bits) size_bits = align_bits;
         }
         // Only provide caps for regions large enough to retype later.
-        if (size_bits >= sel4.seL4_MinUntypedBits) {
+        if (sel4.seL4_MinUntypedBits <= size_bits) {
             if (!provide_untyped_cap(root_cnode_cap, device_memory, reg.start, size_bits, first_untyped_slot)) return false;
         }
         reg.start +%= t.BIT(size_bits);
@@ -590,7 +590,7 @@ fn check_available_memory(available: []const t.p_region_t) bool {
     for (available, 0..) |*r, i| {
         io.printf("  [{x}..{x})\n", .{ r.start, r.end });
         // Available regions must not wrap
-        if (r.start > r.end) {
+        if (r.end < r.start) {
             io.printf("ERROR: memory region {d} has start > end\n", .{i});
             return false;
         }
@@ -600,7 +600,7 @@ fn check_available_memory(available: []const t.p_region_t) bool {
             return false;
         }
         // Regions must be ordered and must not overlap.
-        if (i > 0 and r.start < available[i - 1].end) {
+        if (0 < i and r.start < available[i - 1].end) {
             io.printf("ERROR: memory region {d} in wrong order\n", .{i});
             return false;
         }
@@ -616,14 +616,14 @@ var avail_reg: [MAX_NUM_FREEMEM_REG]t.region_t = @splat(REG_EMPTY);
 fn init_avail_reg(available: []const t.p_region_t) t.word_t {
     var cnt: t.word_t = 0;
     for (available) |*r| {
-        if (r.start >= hw.PADDR_TOP or r.end <= hw.PADDR_BASE) {
+        if (hw.PADDR_TOP <= r.start or r.end <= hw.PADDR_BASE) {
             io.printf("  region [{x}..{x}) is outside the kernel window, only potentially available as device untypeds\n", .{ r.start, r.end });
         } else {
             const usable_reg: t.p_region_t = .{
                 .start = @max(r.start, hw.PADDR_BASE),
                 .end = @min(r.end, hw.PADDR_TOP),
             };
-            if (cnt >= avail_reg.len) {
+            if (avail_reg.len <= cnt) {
                 io.printf("  WARNING: cannot use region [{x}..{x}), avail_reg[] is full\n", .{ r.start, r.end });
                 std.debug.assert(false);
             } else {
@@ -641,12 +641,12 @@ fn check_reserved_memory(reserved: []const t.region_t) bool {
     for (reserved, 0..) |*r, i| {
         io.printf("  [{x}..{x})\n", .{ r.start, r.end });
         // Reserved regions must be sane, the size is allowed to be zero.
-        if (r.start > r.end) {
+        if (r.end < r.start) {
             io.printf("ERROR: reserved region {d} has start > end\n", .{i});
             return false;
         }
         // Regions must be ordered and must not overlap.
-        if (i > 0 and r.start < reserved[i - 1].end) {
+        if (0 < i and r.start < reserved[i - 1].end) {
             io.printf("ERROR: reserved region {d} in wrong order\n", .{i});
             return false;
         }
@@ -678,14 +678,14 @@ pub fn init_freemem(available: []const t.p_region_t, reserved: []const t.region_
         if (reserved[r].start == reserved[r].end) {
             // reserved region is empty - skip it
             r += 1;
-        } else if (avail_reg[a].start >= avail_reg[a].end) {
+        } else if (avail_reg[a].end <= avail_reg[a].start) {
             // skip the entire region - it's empty now after trimming
             a += 1;
         } else if (reserved[r].end <= avail_reg[a].start) {
             // the reserved region is below the available region - skip it
             _ = reserve_region(pptr_to_paddr_reg(reserved[r]));
             r += 1;
-        } else if (reserved[r].start >= avail_reg[a].end) {
+        } else if (avail_reg[a].end <= reserved[r].start) {
             // the reserved region is above the available region - take the whole thing
             _ = insert_region(avail_reg[a]);
             a += 1;
@@ -703,7 +703,7 @@ pub fn init_freemem(available: []const t.p_region_t, reserved: []const t.region_
                 var m = avail_reg[a];
                 m.end = reserved[r].start;
                 _ = insert_region(m);
-                if (avail_reg[a].end > reserved[r].end) {
+                if (reserved[r].end < avail_reg[a].end) {
                     avail_reg[a].start = reserved[r].end;
                 } else {
                     a += 1;
@@ -732,13 +732,13 @@ pub fn init_freemem(available: []const t.p_region_t, reserved: []const t.region_
         return false;
     }
     // skip any empty regions
-    while (i >= 0 and is_reg_empty(ndks_boot.freemem[@intCast(i)])) : (i -= 1) {}
+    while (0 <= i and is_reg_empty(ndks_boot.freemem[@intCast(i)])) : (i -= 1) {}
 
     // Try to grab the last available region for the root server objects,
     // keeping any leftover memory as an extra region.
     const size = calculate_rootserver_size(it_v_reg, extra_bi_size_bits);
     const max = rootserver_max_size_bits(extra_bi_size_bits);
-    while (i >= 0) : (i -= 1) {
+    while (0 <= i) : (i -= 1) {
         const ui: usize = @intCast(i);
         // Invariants: region i is the current candidate, region i + 1 is
         // empty, regions above are empty or too small, and all non-empty
@@ -752,7 +752,7 @@ pub fn init_freemem(available: []const t.p_region_t, reserved: []const t.region_
         const start = t.ROUND_DOWN(unaligned_start, max);
         // if unaligned_start didn't underflow, and start fits in the
         // region, then the root server objects fit here.
-        if (unaligned_start <= ndks_boot.freemem[ui].end and start >= ndks_boot.freemem[ui].start) {
+        if (unaligned_start <= ndks_boot.freemem[ui].end and ndks_boot.freemem[ui].start <= start) {
             create_rootserver_objects(start, it_v_reg, extra_bi_size_bits);
             // Shuffle the leftover after the objects up to the empty slot.
             ndks_boot.freemem[empty_index] = .{ .start = start + size, .end = ndks_boot.freemem[ui].end };

@@ -14,7 +14,7 @@
 //   - from user mode (CPL 3): saves registers into ksCurThread's context and
 //     calls c_x64_handle_interrupt;
 //   - from kernel mode, vector < 32: a kernel exception (halt with a dump);
-//   - from kernel mode, vector >= 32 with saved RSP 0: an interrupt in the idle
+//   - from kernel mode, 32 <= vector with saved RSP 0: an interrupt in the idle
 //     thread, handled like one from user mode;
 //   - otherwise: a nested interrupt, recorded and returned from.
 

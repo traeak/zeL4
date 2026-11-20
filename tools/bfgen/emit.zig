@@ -266,7 +266,7 @@ fn emitBlock(w: *Writer, b: *const model.Block) Writer.Error!void {
     try w.writeAll("        return r;\n    }\n");
 
     try w.print("\n    pub fn ptr_new(self: *{s}", .{tname});
-    if (b.visible_order.len > 0) try w.writeAll(", ");
+    if (0 < b.visible_order.len) try w.writeAll(", ");
     try emitParams(w, wt, b.visible_order, null);
     try w.writeAll(") void {\n");
     try emitInits(w, "self", b, b.base, null);
@@ -308,7 +308,7 @@ fn emitUnion(w: *Writer, u: *const model.Union) Writer.Error!void {
         try w.writeAll("        return r;\n    }\n");
 
         try w.print("\n    pub fn {s}_ptr_new(self: *{s}", .{ t.name, tname });
-        if (b.visible_order.len > 1) try w.writeAll(", ");
+        if (1 < b.visible_order.len) try w.writeAll(", ");
         try emitParams(w, wt, b.visible_order, u.tagname);
         try w.writeAll(") void {\n");
         try emitInits(w, "self", b, u.base, .{ .name = u.tagname, .value = t.value });

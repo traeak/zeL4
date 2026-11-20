@@ -42,7 +42,7 @@ fn measure_tsc_khz() u32 {
         pit.pit_wait_wraparound();
         const new_ticks = m.x86_rdtsc();
         const diff = new_ticks -% old_ticks;
-        if (@as(u32, @truncate(diff)) == diff and new_ticks > old_ticks) {
+        if (@as(u32, @truncate(diff)) == diff and old_ticks < new_ticks) {
             return @as(u32, @truncate(diff)) / pit.PIT_WRAPAROUND_MS;
         }
         io.printf("warning: TSC frequency too high ({d} retries remaining)\n", .{TSC_FREQ_RETRIES - i - 1});
@@ -52,7 +52,7 @@ fn measure_tsc_khz() u32 {
 
 /// The TSC frequency in MHz.
 pub fn tsc_init() u32 {
-    if (config.pc99_tsc_frequency > 0) return @intCast(config.pc99_tsc_frequency / 1000000);
+    if (0 < config.pc99_tsc_frequency) return @intCast(config.pc99_tsc_frequency / 1000000);
 
     const model_info = cpuid.x86_cpuid_get_model_info();
     const valid_models = [_]u8{

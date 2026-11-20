@@ -86,7 +86,7 @@ pub const Config = struct {
     }
 
     pub fn enableSmpSupport(c: Config) bool {
-        return c.max_num_nodes > 1;
+        return 1 < c.max_num_nodes;
     }
 
     /// Defines as seL4's generated config headers would provide them: enabled

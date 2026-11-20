@@ -22,7 +22,7 @@ pub fn preemptionPoint() f.exception_t {
     // checked for preemption, and there is an interrupt pending, handle the
     // interrupt. Checking for pending IRQs on every call would be slow, as
     // callers tend to call us in a tight loop.
-    if (ks.ksWorkUnitsCompleted >= config.max_num_work_units_per_preemption) {
+    if (config.max_num_work_units_per_preemption <= ks.ksWorkUnitsCompleted) {
         ks.ksWorkUnitsCompleted = 0;
         if (irq.isIRQPending()) {
             return .EXCEPTION_PREEMPTED;

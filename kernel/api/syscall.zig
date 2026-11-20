@@ -42,7 +42,7 @@ const word_t = t.word_t;
 
 /// A syscall number as the word user space passes.
 inline fn sysWord(sys: api.syscall_t) word_t {
-    return @bitCast(@as(i64, @intFromEnum(sys)));
+    return @bitCast(@as(i64, @backingInt(sys)));
 }
 
 // ---- include/api/syscall.h ----
@@ -107,7 +107,7 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
         if (w == sysWord(.SysDebugCapIdentify)) {
             const cptr = sd.getRegister(ks.ksCurThread, sd.capRegister);
             const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
-            const cap_type: word_t = @intFromEnum(lu_ret.cap.get_capType());
+            const cap_type: word_t = @backingInt(lu_ret.cap.get_capType());
             sd.setRegister(ks.ksCurThread, sd.capRegister, cap_type);
             return .EXCEPTION_NONE;
         }
@@ -210,7 +210,7 @@ fn handleInvocation(isCall: bool, isBlocking: bool) f.exception_t {
 
     // Syscall error/Preemptible section
     var length = info.get_length();
-    if (length > mode_rs.n_msgRegisters and buffer == null) {
+    if (mode_rs.n_msgRegisters < length and buffer == null) {
         // If no IPC buffer is present the kernel truncates the maximum
         // message length to n_msgRegisters. The kernel truncates rather than
         // returns because not all message transfer points in the kernel are
@@ -367,7 +367,7 @@ pub fn halt() noreturn {
             io.printf("\nzeL4: {d} timer ticks in user threads; kernel stack high water {d} of {d} bytes\n", .{
                 interrupt.zel4_user_timer_ticks, stack.highWater(), stack.size,
             });
-            if (interrupt.zel4_user_timer_ticks > 0) io.printf("ZEL4-USER-TICKS-OK\n", .{});
+            if (0 < interrupt.zel4_user_timer_ticks) io.printf("ZEL4-USER-TICKS-OK\n", .{});
         }
     }
     asm volatile ("jmp idle_thread");
@@ -396,7 +396,7 @@ fn fmtPtr(v: word_t) PtrFmt {
 pub fn debug_printKernelEntryReason() void {
     const e = ks.ksKernelEntry;
     io.printf("\nKernel entry via ", .{});
-    switch (@as(ks.entry_type_t, @enumFromInt(e.path))) {
+    switch (@as(ks.entry_type_t, @fromBackingInt(@intCast(e.path)))) {
         .Entry_Interrupt => io.printf("Interrupt, irq {d}\n", .{e.word()}),
         .Entry_UnknownSyscall => io.printf("Unknown syscall, word: {d}", .{e.word()}),
         .Entry_VMFault => io.printf("VM Fault, fault type: {d}\n", .{e.word()}),
@@ -404,7 +404,7 @@ pub fn debug_printKernelEntryReason() void {
         .Entry_Syscall => {
             io.printf("Syscall, number: {d}, {s}\n", .{ e.syscallNo(), syscallName(e.syscallNo()) });
             const n: i64 = -@as(i64, e.syscallNo());
-            if (n == @intFromEnum(api.syscall_t.SysSend) or n == @intFromEnum(api.syscall_t.SysNBSend) or n == @intFromEnum(api.syscall_t.SysCall)) {
+            if (n == @backingInt(api.syscall_t.SysSend) or n == @backingInt(api.syscall_t.SysNBSend) or n == @backingInt(api.syscall_t.SysCall)) {
                 io.printf("Cap type: {d}, Invocation tag: {d}\n", .{ e.capType(), e.invocationTag() });
             }
         },
@@ -418,7 +418,7 @@ pub fn debug_printKernelEntryReason() void {
 fn syscallName(no: u4) []const u8 {
     const info = @typeInfo(api.syscall_t).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        if (value >= api.SYSCALL_MIN and value <= api.SYSCALL_MAX and -value == no) return name[3..];
+        if (api.SYSCALL_MIN <= value and value <= api.SYSCALL_MAX and -value == no) return name[3..];
     }
     return "(null)";
 }
@@ -444,7 +444,7 @@ pub fn debug_printTCB(tcb: *tcb_t) void {
     io.printf("{s:<40}   {s:<16}   {f}   {d:>4}", .{
         tcbq.threadName(tcb), state, PtrFmt18{ .v = athread.getRestartPC(tcb) }, tcb.tcbPriority,
     });
-    if (config.num_domains > 1) io.printf("   {d:>4}", .{tcb.tcbDomain});
+    if (1 < config.num_domains) io.printf("   {d:>4}", .{tcb.tcbDomain});
     io.printf("\n", .{});
 }
 
@@ -467,12 +467,12 @@ pub fn debug_dumpScheduler() void {
     io.printf("Dumping all tcbs!\n", .{});
     // keep in sync with debug_printTCB
     io.printf("{s:<40}   {s:<16}   {s:<18}   {s:<4}", .{ "Name", "State", "IP", "Prio" });
-    if (config.num_domains > 1) io.printf("   {s:>4}", .{"Dom"});
+    if (1 < config.num_domains) io.printf("   {s:>4}", .{"Dom"});
     io.printf("\n", .{});
 
     // unfortunately the number of '-' here needs to be manually kept in sync with above
     io.printf("----------------------------------------------------------------------------------------{s}\n", .{
-        if (config.num_domains > 1) "-------" else "",
+        if (1 < config.num_domains) "-------" else "",
     });
     var curr = ks.ksDebugTCBs;
     while (curr) |c| : (curr = st.TCB_PTR_DEBUG_PTR(c).tcbDebugNext) {

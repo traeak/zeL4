@@ -22,7 +22,7 @@ Ported from upstream seL4 at `c98d70adf`:
 | M3. Object model and boot; the root task runs in user mode | done |
 | M4. All system calls, invocations and IPC | done |
 | M5. Zig libsel4, root-task runtime, first Zig root task | done |
-| M6. seL4's own test suite (sel4test) | planned |
+| M6. seL4's own test suite (sel4test) | done |
 | M7. Real hardware (GRUB/UEFI) | planned |
 | M8. SMP | planned |
 | M9. IOMMU (AMD-Vi, then Intel VT-d) | planned |
@@ -76,6 +76,7 @@ as QEMU's `-kernel`). A root task is passed as the first boot module.
 | `zig build test-kernel` | each root task on zeL4, on four CPU models |
 | `zig build test-ref-cpus` | each root task on the reference kernel, on four CPU models |
 | `zig build test-bootlog` | zeL4's output equals the reference kernel's, from the first boot message to the halt |
+| `zig build test-sel4test` | seL4's test suite gives the same result for every test on zeL4 as on the reference kernel (opt-in: it fetches sel4test and its libraries from GitHub on first use) |
 
 The root tasks used as tests are in `user/`:
 

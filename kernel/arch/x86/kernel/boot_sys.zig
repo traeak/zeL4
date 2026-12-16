@@ -296,7 +296,10 @@ fn try_boot_sys() bool {
     io.printf("Moving loaded userland images to final location: from=0x{x} to=0x{x} size=0x{x}\n", .{ mods_end_paddr, ui_start, ui_size });
     const dst: [*]u8 = @ptrFromInt(ui_start);
     const src: [*]const u8 = @ptrFromInt(mods_end_paddr);
-    @memcpy(dst[0..ui_size], src[0..ui_size]);
+    // The regions overlap when the images are larger than the gap between
+    // the kernel and the modules' end; dst is below src, so a forward copy
+    // (what upstream's memcpy does) is correct. @memcpy forbids overlap.
+    std.mem.copyForwards(u8, dst[0..ui_size], src[0..ui_size]);
     boot_state.ui_info.p_reg.start -= mods_end_paddr - ui_start;
     boot_state.ui_info.p_reg.end -= mods_end_paddr - ui_start;
     boot_state.ui_info.pv_offset -= @intCast(mods_end_paddr - ui_start);

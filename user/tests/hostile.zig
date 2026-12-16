@@ -131,6 +131,6 @@ pub fn run() void {
     print("  receive slot type: {d}\n", .{sel4.capIdentify(slot(504))});
     _ = w.report();
     sel4.ipcBuffer().receiveIndex = 0;
-    tryCmd("bufferless call to empty slot", 2, .call, &.{ slot(0x7ff1), 0 });
+    tryCmd("bufferless call to empty slot", 2, .call, &.{ slot(0xff1), 0 });
     tryCmd("bufferless ud2", 2, .ud2, &.{});
 }

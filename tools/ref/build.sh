@@ -36,6 +36,7 @@ cmake -S "$src" -B "$out/build" -G Ninja \
         -DKernelSkimWindow=OFF \
         -DKernelIOMMU=OFF \
         -DKernelMaxNumNodes=1 \
+        -DKernelRootCNodeSizeBits=13 \
         -DKernelMaxNumBootinfoUntypedCaps=230 \
         -DKernelXSave=XSAVEOPT \
         -DKernelXSaveFeatureSet=7 \

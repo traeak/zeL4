@@ -35,6 +35,8 @@ spec/                         .bf and .xml inputs copied from upstream
 tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs)
 tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's
+tools/sel4test-diff           compares sel4test results test by test
+tools/ref                     reference kernel and sel4test fetch and build scripts
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
@@ -53,6 +55,7 @@ user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
+| `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 
 A change is done when all of these pass under KVM and under the emulator
 (`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`

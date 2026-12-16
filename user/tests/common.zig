@@ -70,8 +70,10 @@ pub const BootInfo = @import("sel4").types.seL4_BootInfo;
 pub const root = sel4.CapInitThreadCNode;
 pub const depth = sel4.WordBits;
 
-/// Slots for test objects, well inside the root CNode's empty region.
-pub const slot_base: Word = 0x40000;
+/// Slots for test objects, well inside the root CNode's empty region (the
+/// root CNode has 2^13 slots; the bootinfo's empty region starts below
+/// 0x200 and the tests use fewer than 0x400 slots).
+pub const slot_base: Word = 0x1000;
 pub fn slot(i: Word) Word {
     return slot_base + i;
 }

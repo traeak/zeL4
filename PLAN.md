@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M5 done (see Milestones).
+Status: M0 to M6 done (see Milestones).
 
 ## What this is and is not
 
@@ -607,6 +607,75 @@ Limits:
 seL4 userland build (`repo`, seL4_tools, seL4_libs), which is not on this
 machine; it is the first step that pulls in outside code. *Check: sel4test
 passes with the same skips as the C kernel.*
+
+*Status: done.* `zig build test-sel4test` (opt-in) fetches sel4test, builds
+it, runs it on the reference kernel and on zeL4, and compares the results
+test by test.
+- `tools/ref/sel4test-fetch.sh` clones each project of sel4test-manifest
+  48936c9 (the revision that pins seL4 at c98d70adf) at its pinned commit
+  into `.ref/sel4test`, without `repo`; the kernel is the local `../seL4`,
+  which must be clean at c98d70adf. opensbi (RISC-V) is skipped.
+- `tools/ref/sel4test-build.sh` builds it for x86_64 pc99 with sel4test's
+  own settings overridden and every `Kernel*` option given; the build fails
+  unless its `gen_config.json` equals the reference build's. Simulation
+  test settings are on (no cache tests, no hardware debug API).
+- Both kernels boot the same `sel4test-driver` image with the QEMU command
+  of the other tests, except the machine and memory: `-machine pc -m 3G`,
+  as sel4test's own `simulate` script. `tools/sel4test-diff` reduces each
+  log to the tests started and a pass/fail result for each, and requires
+  the same tests, in the same order, with the same results, and both runs
+  reaching the summary. Output is not compared line by line: it carries
+  timings and addresses. `--flaky NAME` reports a difference in a named
+  test without failing; nothing uses it at present.
+
+Checks:
+- 127 tests run (the 16 domains enable the domain tests); both kernels pass
+  all 127, in Debug and ReleaseSafe, under KVM and the emulator.
+- Before the final machine settings (q35, 512 MiB): 4 runs per kernel on
+  each of the four CPU models under KVM, and Debug and ReleaseSafe zeL4 and
+  the reference under the emulator; both kernels passed 126 and failed
+  FRAMEEXPORTS0001, and the reference also failed PREEMPT_REVOKE in about
+  a third of KVM runs (see findings). With `pc` and 3 GiB: 6 runs of each
+  kernel (and 6 of ReleaseSafe zeL4) under KVM, all 127 passing.
+- The suite takes about 25 to 30 s under KVM; under the emulator, about
+  35 s for the reference and ReleaseSafe zeL4, 110 s for Debug zeL4.
+
+Findings:
+- **Root CNode size.** The reference config came from upstream's
+  `X64_verified.cmake`, with a 2^19-slot root CNode. With it, the
+  sel4test driver aborts before any test starts, on the C kernel too
+  (`allocman_utspace_add_uts failed` in `handle_device_untyped_cap`; the
+  cause inside allocman was not traced). With 13 bits, sel4test's
+  simulation value and otherwise the same config, it runs; zeL4 and the
+  reference now use 13 bits. `user/tests` put its objects at slot 0x40000
+  and assumed 19 bits; it now uses slot 0x1000 and reads the size from the
+  bootinfo.
+- **Bug: overlapping image move.** At boot the loaded user image is moved
+  down to the end of the kernel image. When the image is bigger than the
+  boot module (a large .bss), source and destination overlap; upstream's
+  memcpy copies forwards, which is correct for dst < src, but Zig's
+  @memcpy forbids overlap and zeL4 panicked. Now `std.mem.copyForwards`.
+  `user/hello` has an 8 MiB stack so `test-bootlog` covers this (checked by
+  restoring @memcpy: zeL4 panics).
+- **FRAMEEXPORTS0001** maps every frame size it can allocate, 1 GiB
+  included. On q35 (512 MiB to 3 GiB) no 1 GiB frame is left to the test
+  and it fails on both kernels; on `pc` with 3 GiB it passes on both.
+- **PREEMPT_REVOKE** doubles a CNode until revoking it is preempted twice,
+  leaking memory each round. With 512 MiB it sometimes ran out of memory
+  first: the reference in 8 of 10 named KVM runs, ReleaseSafe zeL4 in 2 of
+  10 and in 6 of 12, Debug zeL4 (slower, so preempted sooner) never. The
+  failures differed after the out-of-memory point (the reference failed a
+  stack allocation, zeL4 a TCB allocation); zeL4's image is about 5.9 MiB
+  smaller, leaving more memory, and with 506 MiB of guest memory zeL4
+  failed exactly as the reference does. With 3 GiB it does not run out.
+- QEMU's Skylake-Client model lacks 1 GiB pages, which both kernels require
+  ("Huge page not supported"); the tests add `+pdpe1gb`, as before.
+
+Not yet covered:
+- The SMP, MCS, IOMMU, hardware debug and benchmark test sets (not ported),
+  and sel4test's Release and verification configurations.
+- Only the default test set; sel4test's regex and halt-on-failure options
+  are unused so far.
 
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*

@@ -17,6 +17,12 @@ const client = sel4.client;
 pub const panic = rt.panic;
 const print = rt.print;
 
+/// A large stack (in .bss) makes the loaded image larger than the boot
+/// module, so the kernel's move of the loaded image down to the end of the
+/// kernel copies between overlapping regions (sel4test's driver image does
+/// this; it once panicked zeL4's @memcpy).
+pub const rt_stack_size = 8 << 20;
+
 comptime {
     _ = rt;
 }

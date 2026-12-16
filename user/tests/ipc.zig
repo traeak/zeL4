@@ -211,7 +211,7 @@ pub fn run() void {
     showMsg("after unknown syscall", w.report());
     // An empty slot is an error reply; a failed lookup (guard mismatch) is
     // a cap fault.
-    showMsg("call empty slot", w.run(0, .call, &.{ slot(0x7ff0), 0 }));
+    showMsg("call empty slot", w.run(0, .call, &.{ slot(0xff0), 0 }));
     w.start(0, .call, &.{ 1 << 40, 0 });
     faultAndRestart("cap fault", 0);
     w.start(0, .call, &.{ sel4.CapInitThreadTCB, 0 });

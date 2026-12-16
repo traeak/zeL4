@@ -421,6 +421,56 @@ pub fn build(b: *std.Build) void {
         test_bootlog.dependOn(&diff.step);
     }
 
+    // ---- sel4test (M6) ------------------------------------------------------
+    // seL4's own test suite, fetched and built by tools/ref/sel4test-*.sh into
+    // .ref/sel4test with the reference kernel's exact config, run on both
+    // kernels and compared test by test. Opt-in: it needs a network fetch the
+    // first time, and sel4test's userland is C built with the host compiler.
+    const sel4test_diff = b.addExecutable(.{
+        .name = "sel4test-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/sel4test-diff/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+        }),
+    });
+    const test_sel4test = b.step("test-sel4test", "Run sel4test on the reference kernel and zeL4 and compare the results");
+    {
+        const fetch = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-fetch.sh", sel4_src, ".ref/sel4test" });
+        fetch.has_side_effects = true;
+        const build_st = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test", ".ref" });
+        build_st.has_side_effects = true;
+        build_st.step.dependOn(&fetch.step);
+        // Its config check reads the reference build's gen_config.json.
+        build_st.step.dependOn(&ref_build.step);
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("sel4test {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.step.dependOn(&build_st.step);
+            // The suite takes about 30 s under KVM; the emulator is slower.
+            run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            // As sel4test's own simulate script: the `pc` machine with 3 GiB.
+            // FRAMEEXPORTS0001 needs a 1 GiB frame, which q35's memory
+            // layout (and smaller memory) does not leave to the test.
+            var args = qemuArgs(qemu_cpu, kvm);
+            args[1] = "pc";
+            args[5] = "3G";
+            run.addArgs(&args);
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArgs(&.{ "-initrd", ".ref/sel4test/build/images/sel4test-driver-image-x86_64-pc99" });
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test.dependOn(&diff.step);
+    }
+
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
     {
         const tc = b.addTranslateC(.{
@@ -590,6 +640,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(idlgen_tests).step);
     const bootlog_tests = b.addTest(.{ .root_module = bootlog_diff.root_module });
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
 
     // Generated code is only analysed when referenced, so reference all of it.
     var check_src: std.ArrayList(u8) = .empty;

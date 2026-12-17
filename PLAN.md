@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 5 done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5 and the reference framebuffer console done (see Milestones).
 
 ## What this is and is not
 
@@ -680,7 +680,7 @@ Not yet covered:
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*
 
-*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a, 4 and 5 done.* Sub-steps below. Steps 1 to 4 run in QEMU and
+*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a, 4 and 5 and the reference framebuffer console done.* Sub-steps below. Steps 1 to 4 run in QEMU and
 stay comparable with the reference; steps 5 and 6 are on the test machine.
 
 Spike (2026-12-16, QEMU q35, OVMF `edk2-x86_64-code.fd`, GRUB 2.12 built with
@@ -1031,8 +1031,8 @@ Proposed steps:
      the firmware's MTRRs through the kernel window's write-back PAT entry;
      if the firmware leaves the framebuffer write-back, output could stay
      in the cache. Also a root task that maps the framebuffer (it is still
-     device untyped memory, as upstream), and the reference has no console
-     yet (the separate reference patch, below).
+     device untyped memory, as upstream). The reference's console is the
+     separate reference patch (below; `test-fbcon-ref-grub`).
 5. **USB stick** (decided 2026-12-16; *done 2026-12-17*): the ESP layout from step 3 (GRUB
    standalone EFI, `grub.cfg`, kernel, root task) on a FAT32 stick. A
    `zig build` step writes the tree into a directory; copying it to the
@@ -1056,8 +1056,11 @@ Proposed steps:
      With the console terminal, `keep` booted the kernel in GRUB's text
      mode with no framebuffer tag (found in `test-usb`; the step 3 runs
      used the serial terminal, where it did not matter).
-   - No reference kernel entries: without its own console (the separate
-     reference patch, not started) it would show a blank screen.
+   - Reference kernel entries: at first none, since without its own
+     console the reference would show a blank screen. With the reference
+     framebuffer console (below) the menu has the same five entries for
+     it after zeL4's ("reference: stub" and so on, booting
+     `boot/zel4/kernel-ref`, built from `.ref/build-patched-fb`).
    - `zig build test-usb` (part of `test-grub`) boots the tree itself, one
      run per entry, choosing it with a `boot/zel4/test.cfg` (`set
      default=N`, `timeout=0`) that `grub.cfg` sources if present and only
@@ -1066,7 +1069,7 @@ Proposed steps:
      `sel4test-diff` against the reference's `test-sel4test-grub` log.
      Planted bug: the `stub` entry loading `bidump` failed exactly that
      run; restored. Without `test.cfg`, a screendump shows the menu with
-     the five entries waiting.
+     the five entries waiting (before the reference entries were added).
    - Results (2026-12-17): the full set of steps (`test-grub` now with
      `test-usb`) passes under KVM and the emulator, in Debug and
      ReleaseSafe (4.8, 4.4, 13.9 and 7.1 minutes). One earlier ReleaseSafe
@@ -1103,14 +1106,55 @@ output (see open questions):
 - PIT-based TSC calibration on a board where the PIT may be gated.
 - GRUB placing the kernel at 1 MiB when the firmware has reserved memory
   there.
-- sel4test tests that depend on timing; on hardware there is no reference
-  run to compare with unless the reference gets the same console.
+- sel4test tests that depend on timing; on hardware there is no captured
+  log, but the reference with the same console runs from the stick, so the
+  two kernels' screens can be compared by eye.
 
 - **Reference framebuffer console** (decided 2026-12-16): the same console
   as a C patch applied by `tools/ref` to a separate reference build, used
   only for the hardware runs; the QEMU comparisons keep the unpatched
   reference. On the test machine both kernels are then run and their
   screens compared.
+  Result (2026-12-17):
+  - `tools/ref/fb-patches/0001-pc99-framebuffer-console.patch`
+    (GPL-2.0-only; the font header in it is Spleen's, BSD-2-Clause): a C
+    copy of `kernel/plat/pc99/fbcon.zig` in
+    `src/plat/pc99/machine/fbcon.c` (same model, limits, state and
+    functions, `fbcon_` prefixed; a `fbcon_start` helper holds the
+    checks that Zig's `setup` leaves with `return` under a `defer`), with
+    the font as `include/plat/pc99/plat/machine/fbcon_font.h`, generated
+    from `font.zig`. Hooks at zeL4's points: `kernel_putDebugChar` draws
+    when `x86KSdebugPort` is set, before `uart_console_putchar`'s CR
+    insertion; `cmdline_parse` reads `fb_console` with `parse_bool`
+    after `disable_iommu`, not printed; `boot_sys` calls `fbcon_setup`
+    after reading the Multiboot information (all under `CONFIG_PRINTING`).
+    Made with `diff -u` from a scratch copy; it applies after
+    `tools/ref/patches`.
+  - `tools/ref/build.sh <src> <out> patched-fb` applies `patches/` then
+    `fb-patches/` into `.ref/src-patched-fb` and builds
+    `.ref/build-patched-fb` (`zig build ref-patched-fb`). `.ref/build-patched`
+    is unchanged (same stamp), and every other GRUB step keeps it.
+  - `zig build test-fbcon-ref-grub` (part of `test-grub`): the console
+    reference in the three modes of `test-fbcon-grub` with each root task:
+    `bootlog-diff` of its serial log against zeL4's console run (serial
+    output unchanged by the patch) and `fbcon-check` of its screen against
+    its own log; sel4test in the default mode: `sel4test-diff` against
+    `test-sel4test-grub`'s reference log (127 tests agree) and
+    `fbcon-check`. All 13 screens match.
+  - Planted bugs in the C, restored: tab stops every 4 columns failed the
+    two whole-output runs (1280x2048 `stub` and `hello`); the early output
+    not replayed failed every run but the four default-mode root-task runs
+    (there the early lines have wrapped off the screen), as the same plants
+    did for zeL4's console.
+  - The USB stick has the reference entries (step 5); `test-usb` boots all
+    ten.
+  - Results (2026-12-17): the full set of steps (`test-grub` now with
+    `test-fbcon-ref-grub` and ten `test-usb` runs) passes under KVM and
+    the emulator, in Debug and ReleaseSafe (6.1, 5.6, 16.2 and 9.3
+    minutes). From scratch (no `.ref/src-patched-fb`,
+    `.ref/build-patched-fb` or `zig-out/usb`), `zig build usb` builds the
+    console reference.
+  - Untested: hardware, as for zeL4's console.
 
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*

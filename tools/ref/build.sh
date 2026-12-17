@@ -6,7 +6,10 @@
 # Creates <out-dir>/venv with seL4's Python generator dependencies and
 # <out-dir>/build/kernel.elf. With "patched", builds instead a copy of the
 # source with tools/ref/patches/*.patch applied (<out-dir>/src-patched) into
-# <out-dir>/build-patched, for the GRUB/UEFI runs and hardware (PLAN.md, M7);
+# <out-dir>/build-patched, for the GRUB/UEFI runs (PLAN.md, M7). With
+# "patched-fb", tools/ref/fb-patches/*.patch too (the framebuffer console),
+# in <out-dir>/src-patched-fb and <out-dir>/build-patched-fb, for the test
+# machine;
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -19,25 +22,27 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build="$out/build"
 
-if [ "$variant" = patched ]; then
-    patches=$(cd "$(dirname "$0")/patches" && pwd)
-    psrc="$out/src-patched"
+if [ "$variant" = patched ] || [ "$variant" = patched-fb ]; then
+    here=$(cd "$(dirname "$0")" && pwd)
+    patchfiles="$here/patches/*.patch"
+    [ "$variant" = patched-fb ] && patchfiles="$patchfiles $here/fb-patches/*.patch"
+    psrc="$out/src-$variant"
     # Refresh the copy only when the source or a patch changes, so an
     # unchanged tree does not rebuild.
     stamp=$( (git -C "$src" rev-parse HEAD 2>/dev/null || true
               git -C "$src" status --porcelain 2>/dev/null || true
-              cat "$patches"/*.patch) | sha256sum | cut -d' ' -f1)
+              cat $patchfiles) | sha256sum | cut -d' ' -f1)
     if [ "$(cat "$psrc/.zel4-stamp" 2>/dev/null || true)" != "$stamp" ]; then
         rm -rf "$psrc"
         mkdir -p "$psrc"
         tar -C "$src" --exclude=.git -cf - . | tar -C "$psrc" -xf -
-        for p in "$patches"/*.patch; do
+        for p in $patchfiles; do
             patch -s -p1 -d "$psrc" <"$p"
         done
         echo "$stamp" >"$psrc/.zel4-stamp"
     fi
     src=$psrc
-    build="$out/build-patched"
+    build="$out/build-$variant"
 elif [ -n "$variant" ]; then
     echo "build.sh: unknown variant '$variant'" >&2
     exit 2
@@ -75,7 +80,7 @@ ninja -C "$build" kernel.elf \
     libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types.pbf >/dev/null
 
 # The generator oracles come from the unpatched build only.
-[ "$variant" = patched ] && exit 0
+[ -n "$variant" ] && exit 0
 
 # Oracles for zeL4's generators, in <out-dir>/oracle: unpruned bitfield headers
 # (the kernel build prunes unused accessors), the preprocessed .bf inputs, and

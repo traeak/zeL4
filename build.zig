@@ -17,6 +17,8 @@
 //   zig build test-gen        all three of the above
 //   zig build test-sel4test   sel4test on both kernels, compared test by test (fetches sel4test)
 //   zig build ref-patched     the reference with tools/ref/patches applied (.ref/build-patched)
+//   zig build ref-patched-fb  the patched reference with tools/ref/fb-patches too (.ref/build-patched-fb;
+//                             the framebuffer console, for the test machine)
 //   zig build sel4test-patched  sel4test with tools/ref/sel4test-patches applied (.ref/sel4test-patched)
 //   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
@@ -588,7 +590,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "1920x1080x32", .gfx = "set gfxpayload=1920x1080x32", .qemu = &.{} },
         .{ .name = "1280x2048x32", .gfx = "set gfxpayload=1280x2048x32", .qemu = &.{ "-vga", "none", "-device", "VGA,xres=1280,yres=2048,vgamem_mb=32" } },
     };
-    for (fb_modes) |mode| for (checks) |c| {
+    var zel4_fb_logs: [fb_modes.len][checks.len]std.Build.LazyPath = undefined;
+    for (fb_modes, 0..) |mode, mi| for (checks, 0..) |c, ci| {
         const end_marker = "Kernel entry via";
         var logs: [2]std.Build.LazyPath = undefined;
         var screen: std.Build.LazyPath = undefined;
@@ -605,6 +608,7 @@ pub fn build(b: *std.Build) void {
             logs[i] = r.log.?;
             if (!is_ref) screen = r.screen.?;
         }
+        zel4_fb_logs[mi][ci] = logs[1];
         const diff = b.addRunArtifact(bootlog_diff);
         diff.setName(b.fmt("bootlog-diff fb {s} {s}", .{ mode.name, c.task.name }));
         diff.addArg(end_marker);
@@ -641,37 +645,103 @@ pub fn build(b: *std.Build) void {
         test_fbcon_grub.dependOn(&check.step);
     }
 
+    // The reference with the same console, a C copy of zeL4's
+    // (tools/ref/fb-patches; .ref/build-patched-fb), for the test machine:
+    // in the same modes, its serial output must equal zeL4's and its screen
+    // its serial log; and sel4test's results must equal the reference's.
+    // The other GRUB steps keep .ref/build-patched.
+    const ref_fb_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-fb" });
+    ref_fb_build.has_side_effects = true;
+    ref_fb_build.step.dependOn(&ref_build.step);
+    b.step("ref-patched-fb", "Build the reference with the framebuffer console (tools/ref/fb-patches), for the test machine").dependOn(&ref_fb_build.step);
+    var grub_fb = grub;
+    grub_fb.ref_kernel = b.path(".ref/build-patched-fb/kernel.elf");
+    grub_fb.ref_dep = &ref_fb_build.step;
+    const test_fbcon_ref_grub = b.step("test-fbcon-ref-grub", "The reference's framebuffer console through GRUB/UEFI: serial output as zeL4's, screen as the serial log");
+    for (fb_modes, 0..) |mode, mi| for (checks, 0..) |c, ci| {
+        const end_marker = "Kernel entry via";
+        const r = grubRun(b, qemu_check, grub_fb, true, qemu_cpu, kvm, c.task.getEmittedBin(), null, c.task.name, &.{end_marker}, .{
+            .name = b.fmt("grub-fbref-{s}-{s}.log", .{ mode.name, c.task.name }),
+            .linger_ms = "500",
+        }, .{ .gfx = mode.gfx, .qemu = mode.qemu, .screendump = b.fmt("grub-fbref-{s}-{s}.ppm", .{ mode.name, c.task.name }) });
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff fbref {s} {s}", .{ mode.name, c.task.name }));
+        diff.addArg(end_marker);
+        diff.addFileArg(r.log.?);
+        diff.addFileArg(zel4_fb_logs[mi][ci]);
+        diff.has_side_effects = true;
+        test_fbcon_ref_grub.dependOn(&diff.step);
+        const check = b.addRunArtifact(fbcon_check);
+        check.setName(b.fmt("fbcon-check fbref {s} {s}", .{ mode.name, c.task.name }));
+        check.addFileArg(r.log.?);
+        check.addFileArg(r.screen.?);
+        check.has_side_effects = true;
+        test_fbcon_ref_grub.dependOn(&check.step);
+    };
+    {
+        const r = grubRun(b, qemu_check, grub_fb, true, qemu_cpu, kvm, b.path(sel4test_patched_image), &build_st_patched.step, "sel4test", &.{"Test suite "}, .{
+            .name = "grub-fbref-sel4test.log",
+            .linger_ms = "1000",
+        }, .{ .gfx = "", .qemu = &.{}, .screendump = "grub-fbref-sel4test.ppm" });
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff fbref");
+        diff.addFileArg(sel4test_grub_logs[0]);
+        diff.addFileArg(r.log.?);
+        diff.has_side_effects = true;
+        test_fbcon_ref_grub.dependOn(&diff.step);
+        const check = b.addRunArtifact(fbcon_check);
+        check.setName("fbcon-check fbref sel4test");
+        check.addFileArg(r.log.?);
+        check.addFileArg(r.screen.?);
+        check.has_side_effects = true;
+        test_fbcon_ref_grub.dependOn(&check.step);
+    }
+
     // ---- USB stick (M7 step 5) ---------------------------------------------
     // `zig build usb` writes the boot partition tree for the test machine to
     // zig-out/usb: GRUB, a menu with zeL4 and each root task and the patched
     // sel4test, all with the framebuffer console. It is copied to a FAT32
     // stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
     // through an optional boot/zel4/test.cfg that only the test adds.
-    const usb_entries = [_]struct { title: []const u8, file: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
-        .{ .title = "stub", .file = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers },
-        .{ .title = "bidump", .file = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers },
-        .{ .title = "tests", .file = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
-        .{ .title = "hello", .file = "hello", .rt = hello.getEmittedBin(), .markers = checks[3].zel4_markers },
-        .{ .title = "sel4test", .file = "sel4test", .rt = b.path(sel4test_patched_image), .markers = &.{"Test suite "} },
+    // The same entries follow for the reference kernel with the
+    // framebuffer console (.ref/build-patched-fb), whose screens can then
+    // be compared with zeL4's on the test machine.
+    const usb_tasks = [_]struct { title: []const u8, file: []const u8, rt: std.Build.LazyPath, markers: []const []const u8, ref_markers: []const []const u8 }{
+        .{ .title = "stub", .file = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
+        .{ .title = "bidump", .file = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
+        .{ .title = "tests", .file = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = checks[2].markers },
+        .{ .title = "hello", .file = "hello", .rt = hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = checks[3].markers },
+        .{ .title = "sel4test", .file = "sel4test", .rt = b.path(sel4test_patched_image), .markers = &.{"Test suite "}, .ref_markers = &.{"Test suite "} },
+    };
+    const usb_kernels = [_]struct { title: []const u8, file: []const u8, ref: bool }{
+        .{ .title = "zeL4", .file = "kernel", .ref = false },
+        .{ .title = "reference", .file = "kernel-ref", .ref = true },
+    };
+    const UsbEntry = struct { kernel: []const u8, title: []const u8, file: []const u8, markers: []const []const u8 };
+    var usb_entries: [usb_kernels.len * usb_tasks.len]UsbEntry = undefined;
+    for (usb_kernels, 0..) |k, ki| for (usb_tasks, 0..) |t, ti| {
+        usb_entries[ki * usb_tasks.len + ti] = .{ .kernel = k.title, .title = t.title, .file = t.file, .markers = if (k.ref) t.ref_markers else t.markers };
     };
     const usb_tree = b.addWriteFiles();
     usb_tree.step.dependOn(&build_st_patched.step);
+    usb_tree.step.dependOn(&ref_fb_build.step);
     _ = usb_tree.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
     _ = usb_tree.addCopyFile(grub.zel4_kernel, "boot/zel4/kernel");
+    _ = usb_tree.addCopyFile(grub_fb.ref_kernel, "boot/zel4/kernel-ref");
+    for (usb_tasks) |t| _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}", .{t.file}));
     {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
-        for (usb_entries) |e| {
-            _ = usb_tree.addCopyFile(e.rt, b.fmt("boot/zel4/{s}", .{e.file}));
+        for (usb_kernels) |k| for (usb_tasks) |t| {
             cfg.appendSlice(b.allocator, b.fmt(
-                \\menuentry "zeL4: {s}" {{
-                \\    multiboot2 /boot/zel4/kernel console_port=0x3f8 debug_port=0x3f8 fb_console
+                \\menuentry "{s}: {s}" {{
+                \\    multiboot2 /boot/zel4/{s} console_port=0x3f8 debug_port=0x3f8 fb_console
                 \\    module2 /boot/zel4/{s}
                 \\    boot
                 \\}}
                 \\
-            , .{ e.title, e.file })) catch @panic("OOM");
-        }
+            , .{ k.title, t.title, k.file, t.file })) catch @panic("OOM");
+        };
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
     const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4 with each root task and sel4test, framebuffer console) to zig-out/usb");
@@ -684,11 +754,11 @@ pub fn build(b: *std.Build) void {
         _ = esp.addCopyDirectory(usb_tree.getDirectory(), "", .{});
         _ = esp.add("boot/zel4/test.cfg", b.fmt("set default={d}\nset timeout=0\n", .{i}));
         const run = b.addRunArtifact(qemu_check);
-        run.setName(b.fmt("usb {s} {s}{s}", .{ e.title, qemu_cpu, if (kvm) " (kvm)" else "" }));
+        run.setName(b.fmt("usb {s} {s} {s}{s}", .{ e.kernel, e.title, qemu_cpu, if (kvm) " (kvm)" else "" }));
         for (e.markers) |mk| run.addArgs(&.{ "--expect", mk });
         run.addArgs(&.{ "--timeout", if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300"), "--linger-ms", "1000" });
-        const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}.log", .{e.file}));
-        const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}.ppm", .{e.file}));
+        const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}-{s}.log", .{ e.kernel, e.file }));
+        const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}-{s}.ppm", .{ e.kernel, e.file }));
         run.addArgs(&.{ "--", "qemu-system-x86_64" });
         var args = qemuArgs(qemu_cpu, kvm);
         if (sel4test) {
@@ -702,14 +772,14 @@ pub fn build(b: *std.Build) void {
         run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
         run.has_side_effects = true;
         const check = b.addRunArtifact(fbcon_check);
-        check.setName(b.fmt("fbcon-check usb {s}", .{e.title}));
+        check.setName(b.fmt("fbcon-check usb {s} {s}", .{ e.kernel, e.title }));
         check.addFileArg(log);
         check.addFileArg(screen);
         check.has_side_effects = true;
         test_usb.dependOn(&check.step);
         if (sel4test) {
             const diff = b.addRunArtifact(sel4test_diff);
-            diff.setName("sel4test-diff usb");
+            diff.setName(b.fmt("sel4test-diff usb {s}", .{e.kernel}));
             diff.addFileArg(sel4test_grub_logs[0]);
             diff.addFileArg(log);
             diff.has_side_effects = true;
@@ -723,6 +793,7 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_bootlog_grub);
     test_grub.dependOn(test_sel4test_grub);
     test_grub.dependOn(test_fbcon_grub);
+    test_grub.dependOn(test_fbcon_ref_grub);
     test_grub.dependOn(test_usb);
 
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");

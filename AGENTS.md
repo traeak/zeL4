@@ -36,7 +36,9 @@ tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 s
 tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's
 tools/sel4test-diff           compares sel4test results test by test
-tools/ref                     reference kernel and sel4test fetch and build scripts
+tools/ref                     reference kernel and sel4test fetch and build scripts;
+                              patches/ for the patched reference (GPL-2.0-only),
+                              sel4test-patches/ for the patched sel4test (BSD-2-Clause)
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
@@ -56,6 +58,7 @@ user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
+| `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
 A change is done when all of these pass under KVM and under the emulator
 (`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`
@@ -92,8 +95,10 @@ demand.
   `zig-out/gen/`. Generators are checked against upstream's generators'
   output (`test-gen`), including planted-bug checks.
 - **Licences:** `kernel/` is GPL-2.0-only (derived from the kernel);
-  `libsel4/`, `user/` and `tools/` are BSD-2-Clause. Don't derive BSD code
-  from GPL code.
+  `libsel4/`, `user/` and `tools/` are BSD-2-Clause, except
+  `tools/ref/patches/` (patches to the upstream kernel), which is
+  GPL-2.0-only; `tools/ref/sel4test-patches/` (patches to sel4test and
+  its libraries) is BSD-2-Clause, as they are. Don't derive BSD code from GPL code.
 - **Not ported** (fail loudly where reachable): MCS, SMP, VT-x, IOMMU,
   capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
 

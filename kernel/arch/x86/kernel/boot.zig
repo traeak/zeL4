@@ -133,6 +133,7 @@ pub fn init_sys_state(
     acpi_rsdp: ?*const acpi.acpi_rsdp_t,
     vbe_mode: i32,
     mb_mmap: *sel4.seL4_X86_BootInfo_mmap_t,
+    fb_info: ?*const sel4.seL4_X86_BootInfo_fb_t,
 ) bool {
     _ = cpu_id;
     var extra_bi_size: t.word_t = 0;
@@ -151,7 +152,9 @@ pub fn init_sys_state(
 
     if (vbe_mode != -1) @panic("VBE bootinfo is not supported yet");
     if (acpi_rsdp) |r| extra_bi_size += @sizeOf(sel4.seL4_BootInfoHeader) + @sizeOf(@TypeOf(r.*));
-    // (No framebuffer information with Multiboot 1.)
+    if (fb_info) |fb| {
+        if (fb.addr != 0) extra_bi_size += @sizeOf(sel4.seL4_BootInfoHeader) + @sizeOf(@TypeOf(fb.*));
+    }
     const mb_mmap_size = @sizeOf(sel4.seL4_X86_BootInfo_mmap_t);
     extra_bi_size += mb_mmap_size;
     // room for tsc frequency
@@ -201,6 +204,20 @@ pub fn init_sys_state(
         extra_bi_offset += @sizeOf(sel4.seL4_BootInfoHeader);
         @memcpy(extra[extra_bi_offset..][0..@sizeOf(@TypeOf(r.*))], std.mem.asBytes(r));
         extra_bi_offset += @sizeOf(@TypeOf(r.*));
+    }
+
+    // populate framebuffer information block
+    if (fb_info) |fb| {
+        if (fb.addr != 0) {
+            const header: sel4.seL4_BootInfoHeader = .{
+                .id = sel4.SEL4_BOOTINFO_HEADER_X86_FRAMEBUFFER,
+                .len = @sizeOf(sel4.seL4_BootInfoHeader) + @sizeOf(@TypeOf(fb.*)),
+            };
+            @memcpy(extra[extra_bi_offset..][0..@sizeOf(sel4.seL4_BootInfoHeader)], std.mem.asBytes(&header));
+            extra_bi_offset += @sizeOf(sel4.seL4_BootInfoHeader);
+            @memcpy(extra[extra_bi_offset..][0..@sizeOf(@TypeOf(fb.*))], std.mem.asBytes(fb));
+            extra_bi_offset += @sizeOf(@TypeOf(fb.*));
+        }
     }
 
     // populate multiboot mmap block

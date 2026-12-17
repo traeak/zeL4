@@ -1,0 +1,87 @@
+SPDX-License-Identifier: GPL-2.0-only
+Derived from seL4 src/arch/x86/kernel/boot_sys.c:
+  Copyright 2014, General Dynamics C4 Systems
+
+zeL4 patch to the reference kernel, applied by tools/ref/build.sh only to
+the patched reference build (.ref/build-patched); the QEMU comparisons with
+-kernel use the unpatched build. zeL4's kernel/arch/x86/kernel/boot_sys.zig
+makes the same change.
+
+x86 boot: move only the loaded userland image, never across a memory hole
+
+try_boot_sys moved everything from the modules' end to the loaded image's
+end down to the kernel image's end. When find_load_paddr had placed the
+image above a memory hole, that copy read the hole and wrote it (and other
+non-RAM) to the destination range, which was never checked against the
+memory map either. Under UEFI the hole can be firmware memory (OVMF puts
+ACPI NVS at 0x800000). Now only the image is moved, to the first RAM at or
+above the kernel's end that holds it; without a gap or a hole the same
+bytes go to the same place as before.
+
+find_load_paddr also let end - start wrap for a region wholly below
+min_paddr and returned min_paddr unchecked; such regions are now skipped.
+
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -65,7 +65,13 @@
+     for (i = 0; i < boot_state.mem_p_regs.count; i++) {
+         paddr_t start = MAX(min_paddr, boot_state.mem_p_regs.list[i].start);
+         paddr_t end = boot_state.mem_p_regs.list[i].end;
+-        word_t region_size = end - start;
++        word_t region_size;
++
++        /* skip regions wholly below min_paddr: end - start would wrap */
++        if (end <= start) {
++            continue;
++        }
++        region_size = end - start;
+ 
+         if (region_size >= image_size) {
+             return start;
+@@ -339,6 +345,8 @@
+     paddr_t mods_end_paddr = boot_state.mods_end_paddr;
+     p_region_t ui_p_regs;
+     paddr_t load_paddr;
++    paddr_t ui_src;
++    word_t ui_size;
+ 
+     boot_state.ki_p_reg = get_p_reg_kernel_img();
+ 
+@@ -459,22 +467,30 @@
+         return false;
+     }
+ 
+-    /* calculate final location of userland images */
+-    ui_p_regs.start = boot_state.ki_p_reg.end;
+-    ui_p_regs.end = ui_p_regs.start + load_paddr - mods_end_paddr;
++    /* calculate final location of userland images: move only the loaded
++     * image, to the first RAM at or above the kernel image's end that holds
++     * it, never across a memory hole; leave it in place if that is not
++     * below its load address */
++    ui_src = boot_state.ui_info.p_reg.start;
++    ui_size = boot_state.ui_info.p_reg.end - ui_src;
++    ui_p_regs.start = find_load_paddr(boot_state.ki_p_reg.end, ui_size);
++    if (!ui_p_regs.start || ui_src < ui_p_regs.start) {
++        ui_p_regs.start = ui_src;
++    }
++    ui_p_regs.end = ui_p_regs.start + ui_size;
+ 
+     printf(
+         "Moving loaded userland images to final location: from=0x%lx to=0x%lx size=0x%lx\n",
+-        mods_end_paddr,
++        ui_src,
+         ui_p_regs.start,
+         ui_p_regs.end - ui_p_regs.start
+     );
+-    memcpy((void *)ui_p_regs.start, (void *)mods_end_paddr, ui_p_regs.end - ui_p_regs.start);
++    memcpy((void *)ui_p_regs.start, (void *)ui_src, ui_p_regs.end - ui_p_regs.start);
+ 
+     /* adjust p_reg and pv_offset to final load address */
+-    boot_state.ui_info.p_reg.start -= mods_end_paddr - ui_p_regs.start;
+-    boot_state.ui_info.p_reg.end   -= mods_end_paddr - ui_p_regs.start;
+-    boot_state.ui_info.pv_offset   -= mods_end_paddr - ui_p_regs.start;
++    boot_state.ui_info.p_reg.start -= ui_src - ui_p_regs.start;
++    boot_state.ui_info.p_reg.end   -= ui_src - ui_p_regs.start;
++    boot_state.ui_info.pv_offset   -= ui_src - ui_p_regs.start;
+ 
+     /* ==== following code corresponds to abstract specification after "select" ==== */

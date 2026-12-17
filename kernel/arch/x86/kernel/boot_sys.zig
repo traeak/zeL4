@@ -6,9 +6,24 @@
 // Kernel boot on x86_64: parse the Multiboot information, read ACPI, load the
 // root task image, map the kernel window and initialise the CPU.
 //
+// Differences from upstream, also applied to the patched reference build
+// (tools/ref/patches/):
+//   - find_load_paddr skips regions that end at or below min_paddr instead of
+//     letting the unsigned size wrap and returning min_paddr unchecked;
+//   - try_boot_sys moves only the loaded userland image, to the first RAM at
+//     or above the kernel image's end that holds it. Upstream moves
+//     everything from the modules' end to the image's end down to the
+//     kernel's end, which reads and writes any memory hole (firmware memory
+//     under UEFI) between the modules and the image, or after the kernel.
+//     Without a gap or a hole both move the same bytes to the same place.
+//   - try_boot_sys loads the image from the higher of the modules' end and
+//     the kernel image's end; upstream asserts the modules end above the
+//     kernel, which GRUB's multiboot2 does not ensure: it puts a module that
+//     fits below 1 MiB there
+//     (tools/ref/patches/0002-x86-boot-allow-modules-below-the-kernel.patch).
+//
 // Not ported yet, with a loud failure where reachable:
-//   - Multiboot 2 (QEMU's -kernel uses Multiboot 1; needed with GRUB, M7)
-//   - VBE information for the bootinfo frame
+//   - VBE information for the bootinfo frame (Multiboot 1 graphics modes)
 //   - SMP (M8), IOMMU/DMAR (M9)
 
 const std = @import("std");
@@ -23,6 +38,7 @@ const plat = @import("../../../plat/pc99/plat.zig");
 const m = @import("../machine.zig");
 const cpuid = @import("../machine/cpu_identification.zig");
 const cmdline = @import("cmdline.zig");
+const mb2 = @import("multiboot2.zig");
 const elf = @import("elf.zig");
 const vspace = @import("vspace.zig");
 const boot = @import("boot.zig");
@@ -39,7 +55,7 @@ extern const ki_end: u8;
 
 const HIGHMEM_PADDR = 0x100000;
 const MULTIBOOT_MAGIC = 0x2BADB002;
-const MULTIBOOT2_MAGIC = 0x36d76289;
+const MULTIBOOT2_MAGIC = mb2.MULTIBOOT2_MAGIC;
 
 pub const MAX_NUM_FREEMEM_REG = kboot.MAX_NUM_FREEMEM_REG;
 
@@ -67,6 +83,8 @@ pub const boot_state_t = struct {
     /// -1: no VBE information (only the mode is tracked; VBE is not ported).
     vbe_mode: i32 = -1,
     mb_mmap_info: sel4.seL4_X86_BootInfo_mmap_t = std.mem.zeroes(sel4.seL4_X86_BootInfo_mmap_t),
+    /// framebuffer information as set by bootloader
+    fb_info: sel4.seL4_X86_BootInfo_fb_t = std.mem.zeroes(sel4.seL4_X86_BootInfo_fb_t),
 };
 
 pub var boot_state: boot_state_t = .{};
@@ -123,8 +141,10 @@ fn find_load_paddr(min_paddr: t.paddr_t, image_size: t.word_t) t.paddr_t {
     for (boot_state.mem_p_regs.list[0..boot_state.mem_p_regs.count]) |r| {
         const start = @max(min_paddr, r.start);
         const end = r.end;
-        // As upstream: unsigned, so a region below min_paddr wraps and passes.
-        const region_size = end -% start;
+        // zeL4: upstream computes end - start unsigned, so a region wholly
+        // below min_paddr wraps and passes.
+        if (end <= start) continue;
+        const region_size = end - start;
         if (image_size <= region_size) return start;
     }
     return 0;
@@ -233,6 +253,7 @@ fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
         &boot_state.acpi_rsdp,
         boot_state.vbe_mode,
         &boot_state.mb_mmap_info,
+        &boot_state.fb_info,
     );
 }
 
@@ -284,25 +305,35 @@ fn try_boot_sys() bool {
         return false;
     }
 
-    const mods_end_paddr = t.ROUND_UP(boot_state.mods_end_paddr, t.PAGE_BITS);
-    std.debug.assert(boot_state.ki_p_reg.end < mods_end_paddr);
+    var mods_end_paddr = t.ROUND_UP(boot_state.mods_end_paddr, t.PAGE_BITS);
+    // zeL4: upstream asserts the modules end above the kernel image. GRUB's
+    // multiboot2 puts a module that fits in low memory below the kernel (see
+    // the file header); the image is then loaded from the kernel's end.
+    if (mods_end_paddr < boot_state.ki_p_reg.end) mods_end_paddr = boot_state.ki_p_reg.end;
     io.printf("ELF-loading userland images from boot modules:\n", .{});
     const load_paddr = load_boot_module(boot_state.boot_module_start, boot_state.boot_module_end, mods_end_paddr);
     if (load_paddr == 0) return false;
 
-    // Move the loaded images down to directly after the kernel image.
-    const ui_start = boot_state.ki_p_reg.end;
-    const ui_size = load_paddr - mods_end_paddr;
-    io.printf("Moving loaded userland images to final location: from=0x{x} to=0x{x} size=0x{x}\n", .{ mods_end_paddr, ui_start, ui_size });
+    // calculate final location of userland images
+    // zeL4: only the loaded image moves, to the first RAM at or above the
+    // kernel image's end that holds it (see the file header). It stays where
+    // it is if that is not below its load address.
+    const ui_src = boot_state.ui_info.p_reg.start;
+    const ui_size = boot_state.ui_info.p_reg.end - ui_src;
+    var ui_start = find_load_paddr(boot_state.ki_p_reg.end, ui_size);
+    if (ui_start == 0 or ui_src < ui_start) ui_start = ui_src;
+    io.printf("Moving loaded userland images to final location: from=0x{x} to=0x{x} size=0x{x}\n", .{ ui_src, ui_start, ui_size });
     const dst: [*]u8 = @ptrFromInt(ui_start);
-    const src: [*]const u8 = @ptrFromInt(mods_end_paddr);
-    // The regions overlap when the images are larger than the gap between
-    // the kernel and the modules' end; dst is below src, so a forward copy
-    // (what upstream's memcpy does) is correct. @memcpy forbids overlap.
+    const src: [*]const u8 = @ptrFromInt(ui_src);
+    // The regions overlap when the image is larger than the distance it
+    // moves; dst is not above src, so a forward copy (what upstream's memcpy
+    // does) is correct. @memcpy forbids overlap.
     std.mem.copyForwards(u8, dst[0..ui_size], src[0..ui_size]);
-    boot_state.ui_info.p_reg.start -= mods_end_paddr - ui_start;
-    boot_state.ui_info.p_reg.end -= mods_end_paddr - ui_start;
-    boot_state.ui_info.pv_offset -= @intCast(mods_end_paddr - ui_start);
+
+    // adjust p_reg and pv_offset to final load address
+    boot_state.ui_info.p_reg.start -= ui_src - ui_start;
+    boot_state.ui_info.p_reg.end -= ui_src - ui_start;
+    boot_state.ui_info.pv_offset -= @intCast(ui_src - ui_start);
 
     if (!plat.platAddDevices()) return false;
 
@@ -381,13 +412,115 @@ fn try_boot_sys_mbi1(mbi: MultibootInfo) bool {
     return acpi.acpi_init(&boot_state.acpi_rsdp);
 }
 
+fn try_boot_sys_mbi2(mbi2: *const mb2.multiboot2_header_t) bool {
+    var mod_count: i32 = 0;
+    var tag: t.word_t = @intFromPtr(mbi2) + @sizeOf(mb2.multiboot2_header_t);
+    const tag_e: t.word_t = @intFromPtr(mbi2) + mbi2.total_size;
+
+    // initialize the memory. We track two kinds of memory regions. Physical memory
+    // that we will use for the kernel, and physical memory regions that we must
+    // not give to the user. Memory regions that must not be given to the user
+    // include all the physical memory in the kernel window, but also includes any
+    // important or kernel devices.
+    boot_state.mem_p_regs.count = 0;
+    boot_state.mb_mmap_info.mmap_length = 0;
+    boot_state.vbe_mode = -1;
+
+    while (tag < tag_e and tagAt(tag).type != mb2.MULTIBOOT2_TAG_END) {
+        const behind_tag: t.word_t = tag + @sizeOf(mb2.multiboot2_tag_t);
+        const tag_type = tagAt(tag).type;
+        const tag_size = tagAt(tag).size;
+
+        if (tag_type == mb2.MULTIBOOT2_TAG_CMDLINE) {
+            cmdline.cmdline_parse(@ptrFromInt(behind_tag), &cmdline_opt);
+        } else if (tag_type == mb2.MULTIBOOT2_TAG_ACPI_1) {
+            if (acpi.ACPI_V1_SIZE == tag_size -% @sizeOf(mb2.multiboot2_tag_t)) {
+                const src: [*]const u8 = @ptrFromInt(behind_tag);
+                @memcpy(boot_state.acpi_rsdp.bytes[0..acpi.ACPI_V1_SIZE], src[0..acpi.ACPI_V1_SIZE]);
+            }
+        } else if (tag_type == mb2.MULTIBOOT2_TAG_ACPI_2) {
+            if (@sizeOf(acpi.acpi_rsdp_t) == tag_size -% @sizeOf(mb2.multiboot2_tag_t)) {
+                const src: [*]const u8 = @ptrFromInt(behind_tag);
+                @memcpy(&boot_state.acpi_rsdp.bytes, src[0..@sizeOf(acpi.acpi_rsdp_t)]);
+            }
+        } else if (tag_type == mb2.MULTIBOOT2_TAG_MODULE) {
+            const module: *const mb2.multiboot2_module_t = @ptrFromInt(behind_tag);
+            const name: [*:0]const u8 = @ptrCast(&module.string);
+            io.printf("  module #{d}: start=0x{x} end=0x{x} size=0x{x} name='{s}'\n", .{
+                mod_count,
+                module.start,
+                module.end,
+                module.end -% module.start,
+                std.mem.span(name),
+            });
+
+            if (mod_count == 0) {
+                boot_state.boot_module_start = module.start;
+                boot_state.boot_module_end = module.end;
+            }
+
+            mod_count += 1;
+            // As upstream: the 32-bit difference is widened, not sign-extended.
+            if (@as(t.sword_t, module.end -% module.start) <= 0) {
+                io.printf("Invalid boot module size! Possible cause: boot module file not found\n", .{});
+                return false;
+            }
+            if (boot_state.mods_end_paddr < module.end) {
+                boot_state.mods_end_paddr = module.end;
+            }
+        } else if (tag_type == mb2.MULTIBOOT2_TAG_MEMORY) {
+            // entry_size and entry_version precede the entries.
+            var m_ptr: t.word_t = behind_tag + 8;
+            const e: t.word_t = tag + tag_size;
+
+            while (m_ptr < e) : (m_ptr += @sizeOf(mb2.multiboot2_memory_t)) {
+                const mem: *const mb2.multiboot2_memory_t = @ptrFromInt(m_ptr);
+                if (mem.addr == 0) {
+                    boot_state.mem_lower = @truncate(mem.size);
+                }
+
+                io.printf("\tPhysical Memory Region from {x} size {x} type {d}\n", .{ mem.addr, mem.size, mem.type });
+                // Upstream skips regions whose address does not fit a word
+                // ("Physical memory region not addressable"); a word is 64
+                // bits here, so every region fits.
+
+                if (mem.type == MULTIBOOT_MMAP_USEABLE_TYPE and HIGHMEM_PADDR <= mem.addr) {
+                    if (!add_mem_p_regs(.{ .start = mem.addr, .end = mem.addr +% mem.size }))
+                        return false;
+                }
+            }
+        } else if (tag_type == mb2.MULTIBOOT2_TAG_FB) {
+            const fb: *const mb2.multiboot2_fb_t = @ptrFromInt(behind_tag);
+            io.printf("Got framebuffer info in multiboot2. Current video mode is at physical address={x} pitch={d} resolution={d}x{d}@{d} type={d}\n", .{
+                fb.addr, fb.pitch, fb.width, fb.height, fb.bpp, fb.type,
+            });
+            boot_state.fb_info = fb.*;
+        }
+
+        tag += t.ROUND_UP(@as(t.word_t, tag_size), 3);
+    }
+
+    io.printf("Detected {d} boot module(s):\n", .{mod_count});
+
+    if (mod_count < 1) {
+        io.printf("Expect at least one boot module (containing a userland image)\n", .{});
+        return false;
+    }
+
+    return true;
+}
+
+fn tagAt(addr: t.word_t) *const mb2.multiboot2_tag_t {
+    return @ptrFromInt(addr);
+}
+
 export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     stack.paint();
     var result = false;
     if (multiboot_magic == MULTIBOOT_MAGIC) {
         result = try_boot_sys_mbi1(.{ .addr = mbi });
     } else if (multiboot_magic == MULTIBOOT2_MAGIC) {
-        @panic("Multiboot 2 is not supported yet");
+        result = try_boot_sys_mbi2(@ptrFromInt(mbi));
     } else {
         io.printf("Boot loader is not multiboot 1 or 2 compliant {x}\n", .{multiboot_magic});
     }

@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 3 done (see Milestones).
 
 ## What this is and is not
 
@@ -679,6 +679,298 @@ Not yet covered:
 
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*
+
+*Status: in progress; steps 1, 2, 2a, 2b, 3 and 3a done.* Sub-steps below. Steps 1 to 4 run in QEMU and
+stay comparable with the reference; steps 5 and 6 are on the test machine.
+
+Spike (2026-12-16, QEMU q35, OVMF `edk2-x86_64-code.fd`, GRUB 2.12 built with
+`grub-mkstandalone -O x86_64-efi`, boot files on a `fat:rw:` drive):
+- GRUB's `multiboot2` rejects the images from `tools/elf32` ("invalid section
+  header table offset in e_shoff": the tool writes no section headers) but
+  loads the ELF64 kernels of both zeL4 and the reference directly. QEMU's
+  `-kernel` still needs the ELF32 image.
+- zeL4 reaches its `Multiboot 2 is not supported yet` panic, as expected.
+- The reference kernel appeared to hang with no output, with or without
+  `console_port=0x3f8`. It did not hang (see step 1): it ran the root task
+  to its `seL4_DebugHalt` and printed to the wrong port.
+- GRUB needs `efi_gop`/`all_video` loaded or it reports "no suitable video
+  mode"; it then passes a framebuffer tag, which the reference records and
+  zeL4 must port.
+- `grub-mkrescue` is installed but xorriso and mtools are not; the plan does
+  not depend on them.
+
+Proposed steps:
+1. **Reference under GRUB/UEFI in QEMU.** *Done (2026-12-16).* gdb on QEMU's
+   stub found the reference in the idle thread after `handleUnknownSyscall`
+   (the root task's `seL4_DebugHalt`): it had booted and run `bidump` to the
+   end. Kernel output goes to `debug_port`, not `console_port`, and
+   `cmdline_parse` defaults `debug_port` from the BIOS data area at 0x400
+   when 0x410 reports serial ports. OVMF has no BIOS data area: 0x400 held
+   0x213 and 0x410 0x4802 (four ports), so every byte went to I/O port
+   0x213. zeL4's `cmdline.zig` does the same. Not a bug to fix: under UEFI
+   the command line must give `debug_port=0x3f8` (and `console_port`). With
+   it the reference prints its whole boot log and `bidump`'s output.
+   Also seen in that log:
+   - OVMF's GOP framebuffer is 800x600 at **24** bpp (pitch 2400) at
+     0x80000000, so the console must handle 24 and 32 bpp.
+   - GRUB's module name is empty; the module is placed at 0x1780000.
+   - The memory map has 30 entries (types 1, 2, 3, 4 and 20) and a reserved
+     region at 0xfd00000000 (above `PADDR_TOP`), which becomes device
+     untypeds as with `-kernel`.
+   - ACPI comes from the Multiboot 2 RSDP tag (revision 2, with XSDT); the
+     reference still walks the RSDT.
+   - On the test machine the same BIOS-data-area garbage would send output
+     to an arbitrary I/O port. The stick's `grub.cfg` gives
+     `debug_port=0x3f8` (no device there: reads return 0xff, so the
+     busy-waits end and the bytes are lost). `debug_port=0` is not an
+     option: upstream's `uart_drv_putchar` then writes to port 0, the DMA
+     controller.
+2. **Port Multiboot 2**, function for function: `try_boot_sys_mbi2` replacing
+   the panic in `boot_sys.zig`, the `fb_info` in `boot_state`, and the
+   `SEL4_BOOTINFO_HEADER_X86_FRAMEBUFFER` extra-bootinfo chunk in `boot.zig`.
+   *Done (2026-12-16).* `kernel/arch/x86/kernel/multiboot2.zig` mirrors
+   upstream's `multiboot2.h` (packed sizes asserted; the framebuffer chunk is
+   22 bytes). As upstream, the Multiboot 2 path does not call `acpi_init`:
+   the RSDP comes only from the ACPI tags and `try_boot_sys` validates it
+   (with no tag it is all zeros, which passes the checksums and fails later,
+   as upstream). Upstream's "region not addressable" check is always false
+   with a 64-bit word and is left as a comment.
+   Checked by hand under GRUB/OVMF (q35, EPYC, KVM; `bootlog-diff` on the two
+   logs): `stub` and `tests` match the reference line for line (74 and 776
+   lines). `hello` and `bidump` differ, and both differences come from
+   where GRUB puts the boot module: directly after the kernel image, which
+   is 0x65f000 bytes for the reference and 0x123000 for zeL4, so the module
+   sits at 0x1780000 under the reference and at 0x37b000 under zeL4.
+   - `bidump`: the low RAM untypeds differ below about 32 MiB, further up
+     than `bootlog-diff`'s untyped mask accepts (`UntypedMaskTooHigh`).
+   - `hello`: under zeL4 the 8.3 MiB image does not fit between the module's
+     end and the memory hole at 0x800000, so `find_load_paddr` loads it at
+     0x900000. `try_boot_sys` then moves everything from the module's end
+     to the load end down to the kernel's end (size 0xc84000, not the
+     image's 0x857000), hole included. This is upstream's code
+     (`ui_p_regs.end = ui_p_regs.start + load_paddr - mods_end_paddr`); the
+     reference does the same whenever its module lands below a hole.
+     **Upstream bug:** the copy reads and writes the hole, which on
+     OVMF is ACPI NVS memory (type 4 at 0x800000 to 0x900000), and the root
+     task's image frames then cover it. Fixed in both kernels, see step 2a.
+   Step 3 must make the two kernels' module placement comparable (see
+   there).
+2a. **Fix the userland image move** (decided 2026-12-16). *Done
+   (2026-12-16).* The bug was wider than step 2 recorded: upstream never
+   checks the move's destination against the memory map either. Under
+   GRUB/OVMF the unpatched reference moves `hello` (0x857000 bytes) from
+   0x18d8000 to its kernel end at 0x75f000, so [0x75f000, 0xfb6000) covers
+   the hole at 0x800000 even though the module sits well above it.
+   - Fix, the same in zeL4's `boot_sys.zig` and in
+     `tools/ref/patches/0001-x86-boot-move-only-the-loaded-image.patch`
+     (GPL-2.0-only, like the code it changes): move only the loaded image
+     (`ui_info.p_reg`), to `find_load_paddr(ki_end, size)`, the first RAM
+     at or above the kernel's end that holds it; leave it where it is if
+     that is not below its load address (only possible with an unsorted
+     memory map), so the forward copy never overlaps the wrong way.
+     `find_load_paddr` now skips regions wholly below `min_paddr`; upstream
+     let `end - start` wrap and returned `min_paddr` unchecked, which with
+     a UEFI memory map's small low regions would pick non-RAM.
+   - Without a gap between the modules and the image and with RAM after the
+     kernel, both versions move the same bytes to the same place and print
+     the same line; the `-kernel` comparisons (unpatched reference) pass
+     unchanged in all four configurations.
+   - `arch_init_freemem` still reserves one span from 1 MiB to the image's
+     end, so when the image ends up above a hole, the RAM between the
+     kernel's end and the hole stays reserved (wasted, not misused).
+     Upstream's structure is kept.
+   - The patched reference is built by `tools/ref/build.sh <src> .ref
+     patched` from a copy of the source (`.ref/src-patched`) into
+     `.ref/build-patched`; `../seL4` and `.ref/build` stay upstream. It is
+     for the GRUB/UEFI comparisons (step 3) and the hardware runs.
+   - Under GRUB/OVMF, both kernels now place `hello` at 0x900000 (zeL4
+     loads it there and leaves it; the patched reference moves it there),
+     and `bootlog-diff` of the patched reference against zeL4 matches for
+     `hello` (82 lines) and `bidump` (237 lines).
+   - New check in `bootlog-diff`, on both raw logs: the image move's
+     source and destination each lie inside one "Adding physical memory
+     region" range. Shown to fail on the unpatched reference's `hello` log
+     under GRUB/OVMF (`UserImageOutsideRam`) and in a unit test.
+   - **`bootlog-diff` mask widened** (reason): `bidump` under OVMF failed
+     `UntypedMaskTooHigh`. The dropped low RAM untypeds end at 0x800000 in
+     both logs, where OVMF's firmware hole begins, and the first common RAM
+     untyped is 0x808000, past the power-of-two bound. Past a hole both
+     kernels' untypeds restart at the same region start, so the dropped runs
+     may now end short of the threshold provided they end at the same
+     address in both logs, with no RAM untyped in either log between there
+     and the threshold; a run that ends early in one log only is still an
+     error (unit-tested).
+2b. **Boot modules below the kernel** (found 2026-12-16 by step 3). *Done
+   (2026-12-16).* In ReleaseSafe, zeL4's kernel image is 0x82000 bytes, and
+   GRUB put the `stub` root task (39 KiB) at 0x78000, below the kernel.
+   GRUB's multiboot2 places a module wherever it fits, low memory included;
+   its `--quirk-modules-after-kernel` exists only for Multiboot 1 ("invalid
+   file name" under multiboot2). Upstream asserts that the modules end above
+   the kernel, and zeL4 panicked there. Without the assertion (an upstream
+   release build), the image would be loaded from the module's end, over the
+   kernel. Fixed the same way in zeL4 and in
+   `tools/ref/patches/0002-x86-boot-allow-modules-below-the-kernel.patch`:
+   the image is loaded from the higher of the modules' end and the kernel's
+   end. Since step 2a that is the only use of the modules' end. On the test
+   machine a small root task could land below 1 MiB the same way.
+   **Untested on the reference:** in every GRUB run so far the reference's
+   module lies above its kernel (its image is 0x65f000 bytes; even the
+   ReleaseSafe `stub` module went to 0x7b6000), so patch 0002's C path has
+   not run in QEMU; only zeL4's has (ReleaseSafe `stub`, module at
+   0x78000).
+3. **GRUB/OVMF test variants.** *Done (2026-12-16; sel4test 2026-12-17,
+   step 3a).* Separate steps, outputs named apart from the `-kernel` runs:
+   `test-kernel-grub` (zeL4, each root task on the four CPU models),
+   `test-ref-cpus-grub` (the patched reference, the same), `test-bootlog-grub`
+   (`bootlog-diff` of the patched reference against zeL4, each root task),
+   `test-sel4test-grub` (step 3a), and `test-grub` (all four).
+   `zig build ref-patched` builds the patched reference on its own.
+   - No `tools/grub-image`: `build.zig` builds one `BOOTX64.EFI` with the
+     host's `grub-mkstandalone`, whose embedded configuration finds the ESP
+     and reads `/boot/zel4/grub.cfg` there, and a WriteFiles step lays out
+     each run's ESP (`EFI/BOOT/BOOTX64.EFI`, `boot/zel4/{kernel,rt,grub.cfg}`).
+     GRUB takes the ELF64 kernels. `grub.cfg` passes `console_port=0x3f8
+     debug_port=0x3f8` (step 1) and loads `efi_gop`/`all_video`.
+   - QEMU serves the ESP read-only (`fat:` with `readonly=on`), so the
+     firmware cannot write into the build cache; the default disk device
+     refuses a read-only drive ("Block node is read-only"), so it is a
+     virtio-blk device. OVMF comes from `-Dovmf=` (default
+     `/usr/share/qemu/edk2-x86_64-code.fd`). Timeouts: 120 s under KVM, 300 s
+     emulated (sel4test 300 s and 1800 s).
+   - The comparison uses the patched reference (steps 2a and 2b); the
+     module's address no longer decides where the image ends up, so nothing
+     is equalised. New `bootlog-diff` mask: see step 2a (the memory hole).
+   - Results (2026-12-16): `test`, `test-gen`, `test-kernel`, `test-ref-cpus`,
+     `test-bootlog`, `test-sel4test` and `test-grub` pass under KVM and the
+     emulator, in Debug and ReleaseSafe. Under GRUB, `bootlog-diff` matches
+     `stub` (74 lines), `bidump` (237), `tests` (776) and `hello` (82). In
+     ReleaseSafe zeL4's `stub` run takes the module-below-the-kernel path
+     (step 2b).
+   - Planted bug: zeL4's Multiboot 2 memory tag parsing with each region's
+     end a page short; `test-bootlog-grub` failed on the "Adding physical
+     memory region" lines; restored.
+   - Emulated runs give logs one line shorter than under KVM (both kernels
+     alike).
+3a. **sel4test under UEFI: a patched sel4test.** *Done (2026-12-17).*
+   - Unpatched, sel4test does not run under UEFI on either kernel: both
+     boot it to user space, then its driver stops with
+     `init_timer@main.c:181 [Cond failed: error] Failed to setup the
+     timers` and halts before "Test suite". libplatsupport's `acpi_init`
+     looks for the RSDP only in the BIOS area (0xe0000 to 0xfffff), which
+     UEFI firmware without a CSM does not fill. From the source, the driver
+     then finds no HPET and falls back to the PIT, whose setup fails; the
+     log does not show this (the driver's warnings are not printed at its
+     log level), only the final error.
+   - Both kernels already pass the RSDP to the root task
+     (`SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP`; under GRUB both `bidump` logs
+     show the same 36 bytes).
+   - `tools/ref/sel4test-patches/0001-…` (BSD-2-Clause, as sel4test and
+     util_libs) adds `ltimer_default_init_with_rsdp` to libplatsupport
+     (`ltimer_default_init` with `ltimer_default_describe_with_rsdp`) and
+     makes the driver's `init_timer` use it with the RSDP from the extended
+     bootinfo, falling back to `ltimer_default_init` when the chunk is
+     missing. The bootinfo holds the kernel's packed 36-byte
+     `acpi_rsdp_t`; libplatsupport's is padded, so 36 bytes are copied
+     into a zeroed one.
+   - `tools/ref/sel4test-patch.sh` copies `.ref/sel4test` (without its
+     build directories) to `.ref/sel4test-patched` and applies the
+     patches, only when a project revision or a patch changes (the copy
+     and its build are then remade, so a removed patch cannot leave stale
+     objects); `sel4test-build.sh` builds it with the same config check. The ESP
+     steps that copy its image are ordered after that build (checked from
+     a removed `.ref/sel4test-patched`).
+     `zig build sel4test-patched` builds it on its own. Only
+     `test-sel4test-grub` uses it; `test-sel4test` keeps the unpatched
+     tree.
+   - With the patch, both kernels run the suite under GRUB/UEFI: 127 tests,
+     all passing, the same tests as with `-kernel`. So the missing RSDP was
+     the cause. The PIT fallback was not observed directly, and why it fails
+     was not investigated; on hardware without an HPET in ACPI it would
+     matter.
+   - The patch does not change the suite under SeaBIOS: the patched image
+     under `-kernel` gives the reference and zeL4 the same 127 results,
+     and its reference log has the same tests and results, in order, as the
+     unpatched image's.
+   - Planted bugs in zeL4: a wrong error code for "ASIDControlMakePool: No
+     unallocated pools found" fails `test-sel4test-grub` on VSPACE0004
+     (`sel4test-diff: 1 difference(s)`); a wrong badge delivered to a
+     waiting thread by `sendSignal` hangs the suite and the zeL4 run times
+     out. Two other badge bugs went unnoticed by sel4test (so by
+     `test-sel4test` too): `sendSignal` overwriting instead of OR-ing the
+     badge of an active notification, and storing badge+1 when an idle,
+     unbound notification is signalled. `test-bootlog` (`user/tests`)
+     catches the first (M4); the second is a coverage gap to note for
+     `user/tests`. All restored.
+   - Results (2026-12-17): `test`, `test-gen`, `test-kernel`,
+     `test-ref-cpus`, `test-bootlog`, `test-sel4test` and `test-grub`
+     (now with `test-sel4test-grub`) pass under KVM and the emulator, in
+     Debug and ReleaseSafe. The four runs took 3.1, 2.7, 7.7 and 4.5 minutes
+     (Debug KVM, ReleaseSafe KVM, Debug emulated, ReleaseSafe emulated).
+4. **Framebuffer console** (decided 2026-12-16: the test machine has no
+   serial port). New code with no upstream counterpart, in
+   `kernel/plat/pc99/fbcon.zig`, marked as zeL4-only:
+   - A second sink behind `kernel_putchar` (`kernel/machine/io.zig`): every
+     byte that goes to the serial port also goes to the screen, so serial
+     output, and with it every comparison in QEMU, is unchanged.
+   - The framebuffer comes from the Multiboot 2 framebuffer tag (GOP linear
+     RGB, 24 or 32 bpp). Output from before the tag is parsed is buffered and
+     drawn once the framebuffer is known.
+   - Enabled by a command-line option (`fb_console`); upstream's
+     `cmdline_parse` ignores unknown options, so both kernels can take the
+     same command line.
+   - Drawing: an 8x16 bitmap font, scaled 2x on large screens. The font must
+     be public domain or GPL-2.0-compatible; it is kept as data in
+     `kernel/`, not fetched. Lines wrap to the top of the screen instead of
+     scrolling, because reads from an uncached framebuffer are slow; the
+     line after the cursor is cleared so the newest output is easy to find.
+   - Mapping: the kernel window covers physical addresses below
+     `PADDR_TOP` (512 GiB). A framebuffer placed above that (above-4G
+     decoding with a large BAR) needs its own mapping or the firmware
+     option turned off. The caching type comes from the firmware's MTRRs
+     (normally UC or WC for the BAR); check this, since a cached mapping
+     would leave output unwritten.
+   - The framebuffer region still goes to the root task as device untyped
+     memory, as upstream does. A root task that maps it shares the screen
+     with the kernel; sel4test does not.
+   - Check, in QEMU: with OVMF's GOP, take a `screendump` (lossless PPM)
+     at halt, decode the glyph cells back to text against the same font,
+     and compare with the serial log's last screenful. Plant a bug (a wrong
+     glyph, a dropped character) to show it fails.
+5. **USB stick** (decided 2026-12-16): the ESP layout from step 3 (GRUB
+   standalone EFI, `grub.cfg`, kernel, root task) on a FAT32 stick. A
+   `zig build` step writes the tree into a directory; copying it to the
+   stick is done by hand. Secure Boot off; CSM not needed.
+6. **Hardware runs** on the test machine (not the dev host, which only
+   builds the stick). There is no captured log, so the check is what the
+   screen shows: each root task's final marker, then sel4test's summary
+   (127 tests, all passed) on zeL4, from the patched sel4test image (step
+   3a; the unpatched one finds no timer under UEFI). sel4test keeps the simulation settings
+   (hardware debug API and cache tests off). Results are recorded here by
+   hand.
+
+Hardware risks, to be observed on the reference first if it can show
+output (see open questions):
+- A long, fragmented UEFI memory map against the memory-region limit and
+  the 230 bootinfo untypeds (both kernels drop the excess the same way, but
+  the root tasks' untyped search assumes a region at 16 MiB or above).
+- ACPI: zeL4 parses the RSDT like upstream; a firmware with only an XSDT, or
+  an RSDP only from the Multiboot 2 tag, is untested.
+- Firmware that enables x2APIC (zeL4 and the reference use xAPIC).
+- The BDA (`console_port` default) is meaningless under UEFI. With no UART
+  at 0x3f8, port reads return 0xff, so upstream's busy-waits in
+  `serial_init` and the put-char loop end at once and the bytes are lost;
+  the framebuffer sink must not depend on `console_port` being set.
+- PIT-based TSC calibration on a board where the PIT may be gated.
+- GRUB placing the kernel at 1 MiB when the firmware has reserved memory
+  there.
+- sel4test tests that depend on timing; on hardware there is no reference
+  run to compare with unless the reference gets the same console.
+
+- **Reference framebuffer console** (decided 2026-12-16): the same console
+  as a C patch applied by `tools/ref` to a separate reference build, used
+  only for the hardware runs; the QEMU comparisons keep the unpatched
+  reference. On the test machine both kernels are then run and their
+  screens compared.
 
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*

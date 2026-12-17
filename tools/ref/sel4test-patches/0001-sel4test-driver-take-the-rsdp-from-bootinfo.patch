@@ -1,0 +1,99 @@
+SPDX-License-Identifier: BSD-2-Clause
+Derived from sel4test apps/sel4test-driver/src/main.c and util_libs
+libplatsupport (src/plat/pc99/ltimer.c, plat_include/pc99/platsupport/plat/timer.h):
+  Copyright 2017, Data61, CSIRO (ABN 41 687 119 230)
+
+zeL4 patch to sel4test, applied by tools/ref/sel4test-patch.sh only to the
+patched copy (.ref/sel4test-patched) that the GRUB/UEFI runs use; the -kernel
+comparisons (test-sel4test) use the unpatched tree.
+
+sel4test-driver: find the HPET through the RSDP from the extended bootinfo
+
+init_timer used ltimer_default_init, whose acpi_init searches only the BIOS
+area (0xE0000-0xFFFFF) for the RSDP. UEFI firmware puts none there, so
+without ACPI tables the driver fell back to the PIT, and its setup failed
+("Failed to setup the timers"). The kernel already passes the RSDP it found
+to the root task (SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP); the driver now uses
+it when present, through a new ltimer_default_init_with_rsdp that is
+ltimer_default_init with ltimer_default_describe_with_rsdp. Without the
+bootinfo chunk the driver does as before. Under SeaBIOS the RSDP is the one
+acpi_init finds, so the same HPET is used.
+
+diff -ruN a/projects/sel4test/apps/sel4test-driver/src/main.c b/projects/sel4test/apps/sel4test-driver/src/main.c
+--- a/projects/sel4test/apps/sel4test-driver/src/main.c
++++ b/projects/sel4test/apps/sel4test-driver/src/main.c
+@@ -48,6 +48,13 @@
+ 
+ #include <sel4platsupport/io.h>
+ 
++#ifdef CONFIG_PLAT_PC99
++#include <platsupport/plat/timer.h>
++/* the size of the kernel's (packed) acpi_rsdp_t, which the extended bootinfo
++ * holds; libplatsupport's acpi_rsdp_t is padded */
++#define KERNEL_RSDP_SIZE 36
++#endif
++
+ /* ammount of untyped memory to reserve for the driver (32mb) */
+ #define DRIVER_UNTYPED_MEMORY (1 << 25)
+ /* Number of untypeds to try and use to allocate the driver memory.
+@@ -177,7 +184,22 @@
+         int error;
+ 
+         /* setup the timers and have our wrapper around simple capture the IRQ caps */
++#ifdef CONFIG_PLAT_PC99
++        /* The kernel passes the RSDP it found in the extended bootinfo. Under
++         * UEFI there is none in the BIOS area, where acpi_init searches, and
++         * without the ACPI tables there is no HPET. */
++        char rsdp_buf[sizeof(seL4_BootInfoHeader) + KERNEL_RSDP_SIZE];
++        acpi_rsdp_t rsdp = {0};
++        if (simple_get_extended_bootinfo(&env.simple, SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP,
++                                         rsdp_buf, sizeof(rsdp_buf)) == sizeof(rsdp_buf)) {
++            memcpy(&rsdp, rsdp_buf + sizeof(seL4_BootInfoHeader), KERNEL_RSDP_SIZE);
++            error = ltimer_default_init_with_rsdp(&env.ltimer, env.ops, rsdp, NULL, NULL);
++        } else {
++            error = ltimer_default_init(&env.ltimer, env.ops, NULL, NULL);
++        }
++#else
+         error = ltimer_default_init(&env.ltimer, env.ops, NULL, NULL);
++#endif
+         ZF_LOGF_IF(error, "Failed to setup the timers");
+ 
+         error = vka_alloc_notification(&env.vka, &env.timer_notify_test);
+diff -ruN a/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/timer.h b/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/timer.h
+--- a/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/timer.h
++++ b/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/timer.h
+@@ -39,3 +39,7 @@
+ /* initialise a subset of functions to get ltimer resources given a pointer to
+  * the rsdp object */
+ int ltimer_default_describe_with_rsdp(ltimer_t *ltimer, ps_io_ops_t ops, acpi_rsdp_t rsdp);
++/* as ltimer_default_init, finding the HPET through the given rsdp object
++ * instead of searching the BIOS area for one */
++int ltimer_default_init_with_rsdp(ltimer_t *ltimer, ps_io_ops_t ops, acpi_rsdp_t rsdp,
++                                  ltimer_callback_fn_t callback, void *callback_token);
+diff -ruN a/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c b/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
+--- a/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
++++ b/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
+@@ -371,6 +371,23 @@
+     }
+ }
+ 
++int ltimer_default_init_with_rsdp(ltimer_t *ltimer, ps_io_ops_t ops, acpi_rsdp_t rsdp,
++                                  ltimer_callback_fn_t callback, void *callback_token)
++{
++    int error = ltimer_default_describe_with_rsdp(ltimer, ops, rsdp);
++    if (error) {
++        return error;
++    }
++
++    pc99_ltimer_t *pc99_ltimer = ltimer->data;
++    if (pc99_ltimer->type == PIT) {
++        return ltimer_pit_init(ltimer, ops, callback, callback_token);
++    } else {
++        assert(pc99_ltimer->type == HPET);
++        return ltimer_hpet_init_internal(ltimer, ops, callback, callback_token);
++    }
++}
++
+ int ltimer_hpet_init(ltimer_t *ltimer, ps_io_ops_t ops, ps_irq_t irq, pmem_region_t region,
+                      ltimer_callback_fn_t callback, void *callback_token)
+ {

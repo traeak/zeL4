@@ -15,6 +15,12 @@
 //   zig build test-config     zeL4 config against the reference build's (needs ref)
 //   zig build test-bootlog    zeL4's output against the reference kernel's, boot to halt (needs ref)
 //   zig build test-gen        all three of the above
+//   zig build test-sel4test   sel4test on both kernels, compared test by test (fetches sel4test)
+//   zig build ref-patched     the reference with tools/ref/patches applied (.ref/build-patched)
+//   zig build sel4test-patched  sel4test with tools/ref/sel4test-patches applied (.ref/sel4test-patched)
+//   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
+//                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
+//                             needs grub-mkstandalone, OVMF)
 
 const std = @import("std");
 const zconfig = @import("build/config.zig");
@@ -435,14 +441,15 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const test_sel4test = b.step("test-sel4test", "Run sel4test on the reference kernel and zeL4 and compare the results");
+    const sel4test_fetch = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-fetch.sh", sel4_src, ".ref/sel4test" });
+    sel4test_fetch.has_side_effects = true;
+    const build_st = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test", ".ref" });
+    build_st.has_side_effects = true;
+    build_st.step.dependOn(&sel4test_fetch.step);
+    // Its config check reads the reference build's gen_config.json.
+    build_st.step.dependOn(&ref_build.step);
+    const sel4test_image = ".ref/sel4test/build/images/sel4test-driver-image-x86_64-pc99";
     {
-        const fetch = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-fetch.sh", sel4_src, ".ref/sel4test" });
-        fetch.has_side_effects = true;
-        const build_st = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test", ".ref" });
-        build_st.has_side_effects = true;
-        build_st.step.dependOn(&fetch.step);
-        // Its config check reads the reference build's gen_config.json.
-        build_st.step.dependOn(&ref_build.step);
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }, 0..) |k, i| {
             const run = b.addRunArtifact(qemu_check);
@@ -461,7 +468,7 @@ pub fn build(b: *std.Build) void {
             run.addArgs(&args);
             run.addArg("-kernel");
             run.addFileArg(k);
-            run.addArgs(&.{ "-initrd", ".ref/sel4test/build/images/sel4test-driver-image-x86_64-pc99" });
+            run.addArgs(&.{ "-initrd", sel4test_image });
             run.has_side_effects = true;
         }
         const diff = b.addRunArtifact(sel4test_diff);
@@ -470,6 +477,92 @@ pub fn build(b: *std.Build) void {
         diff.has_side_effects = true;
         test_sel4test.dependOn(&diff.step);
     }
+
+    // ---- GRUB/UEFI boot (M7) ------------------------------------------------
+    // The same checks with the kernels booted by GRUB 2 (Multiboot 2) under
+    // OVMF instead of QEMU's -kernel (Multiboot 1). GRUB takes the ELF64
+    // images. The reference here is the patched build (tools/ref/patches;
+    // PLAN.md, M7 step 2a). Each run gets its own ESP directory, which QEMU
+    // serves to the firmware as a read-only FAT drive.
+    const ovmf = b.option([]const u8, "ovmf", "OVMF firmware code image for the GRUB/UEFI steps") orelse "/usr/share/qemu/edk2-x86_64-code.fd";
+    const ref_patched_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched" });
+    ref_patched_build.has_side_effects = true;
+    // Both runs of build.sh set up the same .ref/venv.
+    ref_patched_build.step.dependOn(&ref_build.step);
+    b.step("ref-patched", "Build the patched reference kernel used by the GRUB/UEFI steps").dependOn(&ref_patched_build.step);
+    const grub = Grub{
+        .efi = grubEfi(b),
+        .ovmf = ovmf,
+        .ref_kernel = b.path(".ref/build-patched/kernel.elf"),
+        .ref_dep = &ref_patched_build.step,
+        .zel4_kernel = kernel.getEmittedBin(),
+    };
+
+    const test_kernel_grub = b.step("test-kernel-grub", "Boot zeL4 through GRUB/UEFI with each root task on each baseline CPU model");
+    for (cpus) |cpu| for (checks) |c| {
+        test_kernel_grub.dependOn(grubRun(b, qemu_check, grub, false, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.zel4_markers, null).step);
+    };
+    const test_ref_cpus_grub = b.step("test-ref-cpus-grub", "Boot the patched reference through GRUB/UEFI with each root task on each baseline CPU model");
+    for (cpus) |cpu| for (checks) |c| {
+        test_ref_cpus_grub.dependOn(grubRun(b, qemu_check, grub, true, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.markers, null).step);
+    };
+
+    const test_bootlog_grub = b.step("test-bootlog-grub", "Compare zeL4's output with the patched reference's through GRUB/UEFI, boot log to halt");
+    for (checks) |c| {
+        const end_marker = "Kernel entry via";
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, 0..) |is_ref, i| {
+            // The halt report's last line has no newline: give it time to arrive.
+            logs[i] = grubRun(b, qemu_check, grub, is_ref, qemu_cpu, kvm, c.task.getEmittedBin(), null, c.task.name, &.{end_marker}, .{
+                .name = b.fmt("grub-{s}-{s}.log", .{ c.task.name, if (is_ref) "ref" else "zel4" }),
+                .linger_ms = "500",
+            }).log.?;
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff grub {s}", .{c.task.name}));
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_bootlog_grub.dependOn(&diff.step);
+    }
+
+    // sel4test for the GRUB runs: a copy patched to find its timer through
+    // the RSDP in the bootinfo (tools/ref/sel4test-patches; PLAN.md, M7).
+    const sel4test_patch = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-patch.sh", ".ref/sel4test", ".ref/sel4test-patched" });
+    sel4test_patch.has_side_effects = true;
+    sel4test_patch.step.dependOn(&sel4test_fetch.step);
+    const build_st_patched = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test-patched", ".ref" });
+    build_st_patched.has_side_effects = true;
+    build_st_patched.step.dependOn(&sel4test_patch.step);
+    // Both builds install into the same .ref/venv.
+    build_st_patched.step.dependOn(&build_st.step);
+    const sel4test_patched_image = ".ref/sel4test-patched/build/images/sel4test-driver-image-x86_64-pc99";
+    b.step("sel4test-patched", "Build the patched sel4test used by test-sel4test-grub").dependOn(&build_st_patched.step);
+
+    const test_sel4test_grub = b.step("test-sel4test-grub", "Run the patched sel4test through GRUB/UEFI on the patched reference and zeL4 and compare the results");
+    {
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, 0..) |is_ref, i| {
+            const r = grubRun(b, qemu_check, grub, is_ref, qemu_cpu, kvm, b.path(sel4test_patched_image), &build_st_patched.step, "sel4test", &.{"Test suite "}, .{
+                .name = b.fmt("grub-sel4test-{s}.log", .{if (is_ref) "ref" else "zel4"}),
+                .linger_ms = "1000",
+            });
+            logs[i] = r.log.?;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff grub");
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_grub.dependOn(&diff.step);
+    }
+
+    const test_grub = b.step("test-grub", "All the GRUB/UEFI steps");
+    test_grub.dependOn(test_kernel_grub);
+    test_grub.dependOn(test_ref_cpus_grub);
+    test_grub.dependOn(test_bootlog_grub);
+    test_grub.dependOn(test_sel4test_grub);
 
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
     {
@@ -763,6 +856,111 @@ fn qemuCheck(
     run.addArtifactArg(roottask);
     run.has_side_effects = true;
     return &run.step;
+}
+
+/// GRUB/UEFI boot inputs: GRUB's EFI image, the firmware, and the two kernels.
+const Grub = struct {
+    efi: std.Build.LazyPath,
+    ovmf: []const u8,
+    ref_kernel: std.Build.LazyPath,
+    /// The step that builds ref_kernel (a path written by a script).
+    ref_dep: *std.Build.Step,
+    zel4_kernel: std.Build.LazyPath,
+};
+
+/// GRUB as one standalone EFI image (BOOTX64.EFI) from the host's
+/// grub-mkstandalone. Its embedded configuration finds the ESP and reads
+/// /boot/zel4/grub.cfg there, so one image serves every ESP, the USB stick's
+/// included.
+fn grubEfi(b: *std.Build) std.Build.LazyPath {
+    const cfg = b.addWriteFiles().add("grub-embedded.cfg",
+        \\search --no-floppy --file --set=root /boot/zel4/grub.cfg
+        \\configfile /boot/zel4/grub.cfg
+        \\
+    );
+    const mk = b.addSystemCommand(&.{ "grub-mkstandalone", "-O", "x86_64-efi" });
+    mk.setName("grub-mkstandalone");
+    mk.addArg("--modules=multiboot2 fat part_gpt part_msdos serial normal configfile search search_fs_file efi_gop all_video");
+    const efi = mk.addPrefixedOutputFileArg("--output=", "BOOTX64.EFI");
+    mk.addPrefixedFileArg("boot/grub/grub.cfg=", cfg);
+    return efi;
+}
+
+/// The ESP's /boot/zel4/grub.cfg: serial console, and the kernel with its
+/// root task as the first Multiboot 2 module. Under UEFI the kernel cannot
+/// take its debug and console ports from the BIOS data area (PLAN.md, M7
+/// step 1), so the command line gives them. GRUB needs a video driver loaded
+/// or multiboot2 fails with "no suitable video mode".
+const grub_cfg =
+    \\serial --unit=0 --speed=115200
+    \\terminal_output serial
+    \\terminal_input serial
+    \\insmod efi_gop
+    \\insmod all_video
+    \\set timeout=0
+    \\menuentry zel4 {
+    \\    multiboot2 /boot/zel4/kernel console_port=0x3f8 debug_port=0x3f8
+    \\    module2 /boot/zel4/rt
+    \\    boot
+    \\}
+    \\
+;
+
+/// A headless QEMU run of one kernel (the patched reference or zeL4) with
+/// one root task through GRUB under OVMF, passing on the markers. With a
+/// log name, the output is saved there (names must differ between runs:
+/// they share one output directory) and the log is returned.
+fn grubRun(
+    b: *std.Build,
+    qemu_check: *std.Build.Step.Compile,
+    grub: Grub,
+    is_ref: bool,
+    cpu: []const u8,
+    kvm: bool,
+    roottask: std.Build.LazyPath,
+    // The step that makes roottask when it is a source path written by
+    // another step (sel4test's image), so the ESP is laid out after it.
+    roottask_dep: ?*std.Build.Step,
+    task_name: []const u8,
+    markers: []const []const u8,
+    log: ?struct { name: []const u8, linger_ms: []const u8 },
+) struct { step: *std.Build.Step, log: ?std.Build.LazyPath } {
+    const esp = b.addWriteFiles();
+    if (is_ref) esp.step.dependOn(grub.ref_dep);
+    if (roottask_dep) |d| esp.step.dependOn(d);
+    _ = esp.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
+    _ = esp.addCopyFile(if (is_ref) grub.ref_kernel else grub.zel4_kernel, "boot/zel4/kernel");
+    _ = esp.addCopyFile(roottask, "boot/zel4/rt");
+    _ = esp.add("boot/zel4/grub.cfg", grub_cfg);
+
+    const run = b.addRunArtifact(qemu_check);
+    run.setName(b.fmt("grub {s} {s} {s}{s}", .{ if (is_ref) "reference" else "zeL4", task_name, cpu, if (kvm) " (kvm)" else "" }));
+    for (markers) |mk| run.addArgs(&.{ "--expect", mk });
+    const sel4test = std.mem.eql(u8, task_name, "sel4test");
+    // Firmware and GRUB add a few seconds under KVM, much more emulated;
+    // sel4test takes about 30 s under KVM.
+    run.addArgs(&.{ "--timeout", if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300") });
+    var saved: ?std.Build.LazyPath = null;
+    if (log) |l| {
+        run.addArgs(&.{ "--linger-ms", l.linger_ms });
+        saved = run.addPrefixedOutputFileArg("--save=", l.name);
+    }
+    run.addArgs(&.{ "--", "qemu-system-x86_64" });
+    var args = qemuArgs(cpu, kvm);
+    if (sel4test) {
+        // As the -kernel sel4test runs: the `pc` machine with 3 GiB.
+        args[1] = "pc";
+        args[5] = "3G";
+    }
+    run.addArgs(&args);
+    run.addArgs(&.{ "-drive", b.fmt("if=pflash,format=raw,readonly=on,file={s}", .{grub.ovmf}) });
+    // Read-only, so the firmware cannot write into the build cache; the
+    // default disk device refuses read-only drives, virtio-blk takes them.
+    run.addArg("-drive");
+    run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
+    run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+    run.has_side_effects = true;
+    return .{ .step = &run.step, .log = saved };
 }
 
 /// An idlgen run over the x86_64 interface definitions with the config

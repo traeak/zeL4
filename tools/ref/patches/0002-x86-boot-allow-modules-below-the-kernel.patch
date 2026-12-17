@@ -1,0 +1,32 @@
+SPDX-License-Identifier: GPL-2.0-only
+Derived from seL4 src/arch/x86/kernel/boot_sys.c:
+  Copyright 2014, General Dynamics C4 Systems
+
+zeL4 patch to the reference kernel, applied after 0001 by tools/ref/build.sh
+only to the patched reference build (.ref/build-patched). zeL4's
+kernel/arch/x86/kernel/boot_sys.zig makes the same change.
+
+x86 boot: allow boot modules below the kernel image
+
+try_boot_sys asserted that the boot modules end above the kernel image and
+loaded the userland image from the modules' end. GRUB's multiboot2 does not
+ensure that: under UEFI it puts a module that fits in low memory below 1 MiB
+(seen with a 39 KiB root task at 0x78000). The assertion then fails, and
+without assertions the image would be loaded over the kernel. Load it from
+the higher of the modules' end and the kernel's end instead.
+
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -457,7 +457,11 @@
+     }
+ 
+     mods_end_paddr = ROUND_UP(mods_end_paddr, PAGE_BITS);
+-    assert(mods_end_paddr > boot_state.ki_p_reg.end);
++    /* GRUB's multiboot2 puts a module that fits in low memory below the
++     * kernel image: load the userland image from the kernel's end then */
++    if (mods_end_paddr < boot_state.ki_p_reg.end) {
++        mods_end_paddr = boot_state.ki_p_reg.end;
++    }
+ 
+     printf("ELF-loading userland images from boot modules:\n");
+     load_paddr = mods_end_paddr;

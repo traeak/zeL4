@@ -114,6 +114,9 @@ pub const seL4_BootInfoHeader = extern struct {
 
 pub const SEL4_MULTIBOOT_MAX_MMAP_ENTRIES = 50;
 
+/// typedef struct multiboot2_fb seL4_X86_BootInfo_fb_t (packed, 22 bytes).
+pub const seL4_X86_BootInfo_fb_t = @import("../arch/x86/kernel/multiboot2.zig").multiboot2_fb_t;
+
 /// One Multiboot memory map entry (packed in the C headers).
 pub const seL4_X86_mb_mmap_t = extern struct {
     bytes: [24]u8 align(1),

@@ -17,6 +17,15 @@
 //     or above both logs' reserved regions, where both logs have a RAM
 //     untyped. The remaining untypeds lose their indices, and the untyped
 //     and empty slot regions' shared bound is replaced with '*'.
+//     The dropped untypeds normally reach that first common address. They
+//     may instead end short of it, at the same address in both logs, when a
+//     memory hole follows (under UEFI, OVMF's firmware memory at 0x800000):
+//     past a hole both kernels' untypeds restart at the same region start.
+//
+// Before comparing, each log's userland image move ("Moving loaded userland
+// images ... from= to= size=") is checked against the RAM regions the kernel
+// added: source and destination must each lie in one region (PLAN.md, M7:
+// upstream's move crossed memory holes).
 //
 // Usage: bootlog-diff <end-marker> <reference.log> <zel4.log>
 
@@ -154,12 +163,20 @@ fn normalizeUntypeds(arena: std.mem.Allocator, a: *[]const []const u8, b: *[]con
     } else false;
     if (!any_untyped) return;
     const th = threshold orelse return error.NoCommonRamUntyped;
-    // Size-aligned chunks cannot straddle the next power of two above both
-    // images, so both decompositions agree from there at the latest: a higher
-    // threshold means a real difference is being masked.
-    if (std.math.ceilPowerOfTwoAssert(u64, lo) < th) return error.UntypedMaskTooHigh;
-    try checkDropped(a.*, ea, th);
-    try checkDropped(b.*, eb, th);
+    const na = try checkDropped(a.*, ea, th);
+    const nb = try checkDropped(b.*, eb, th);
+    const reach = (na == null or na.? == th) and (nb == null or nb.? == th);
+    if (!reach) {
+        // Both free runs stop at a memory hole: they must stop at the same
+        // address, and checkDropped has shown neither log has RAM untypeds
+        // between there and the threshold.
+        if (na == null or nb == null or na.? != nb.?) return error.FreeUntypedsDoNotReachThreshold;
+    } else if (std.math.ceilPowerOfTwoAssert(u64, lo) < th) {
+        // Size-aligned chunks cannot straddle the next power of two above
+        // both images, so both decompositions agree from there at the latest:
+        // a higher threshold means a real difference is being masked.
+        return error.UntypedMaskTooHigh;
+    }
     for ([_]*[]const []const u8{ a, b }) |lines| {
         var out: std.ArrayList([]const u8) = .empty;
         for (lines.*) |l| {
@@ -188,8 +205,9 @@ const KERNEL_ELF_PADDR_BASE: u64 = 0x100000;
 /// The RAM untypeds dropped from one log must still have the expected shape:
 /// below its reserved end, the reusable boot part of the kernel image, one
 /// contiguous run from KERNEL_ELF_PADDR_BASE; at or above it, free memory, one
-/// contiguous run ending exactly at the threshold.
-fn checkDropped(lines: []const []const u8, reserved_end: u64, threshold: u64) !void {
+/// contiguous run, which the caller checks ends at the threshold or at the
+/// same hole in both logs. Returns the run's end, null if there is none.
+fn checkDropped(lines: []const []const u8, reserved_end: u64, threshold: u64) !?u64 {
     var boot_next: u64 = KERNEL_ELF_PADDR_BASE;
     var free_next: ?u64 = null;
     for (lines) |l| {
@@ -204,7 +222,49 @@ fn checkDropped(lines: []const []const u8, reserved_end: u64, threshold: u64) !v
             free_next = end;
         }
     }
-    if (free_next) |n| if (n != threshold) return error.FreeUntypedsDoNotReachThreshold;
+    return free_next;
+}
+
+/// Parse the hex number at the start of s (after an optional "0x").
+fn hexAt(s: []const u8) ?u64 {
+    const t = if (std.mem.startsWith(u8, s, "0x")) s[2..] else s;
+    var end: usize = 0;
+    while (end < t.len and std.ascii.isHex(t[end])) end += 1;
+    return std.fmt.parseInt(u64, t[0..end], 16) catch null;
+}
+
+fn valueAfter(l: []const u8, key: []const u8) ?u64 {
+    const at = std.mem.indexOf(u8, l, key) orelse return null;
+    return hexAt(l[at + key.len ..]);
+}
+
+/// The userland image move must read and write RAM only: its source and its
+/// destination each lie within one "Adding physical memory region" range.
+fn checkImageMove(text: []const u8) !void {
+    var buf: [64][2]u64 = undefined;
+    var regions: std.ArrayList([2]u64) = .initBuffer(&buf);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        const add = "Adding physical memory region 0x";
+        if (std.mem.indexOf(u8, l, add)) |at| {
+            const rest = l[at + add.len ..];
+            const dash = std.mem.indexOf(u8, rest, "-0x") orelse continue;
+            const start = hexAt(rest[0..dash]) orelse continue;
+            const end = hexAt(rest[dash + 1 ..]) orelse continue;
+            regions.appendBounded(.{ start, end }) catch return error.TooManyRegions;
+            continue;
+        }
+        if (std.mem.indexOf(u8, l, "Moving loaded userland images to final location:") == null) continue;
+        const from = valueAfter(l, "from=") orelse return error.BadImageMoveLine;
+        const to = valueAfter(l, "to=") orelse return error.BadImageMoveLine;
+        const size = valueAfter(l, "size=") orelse return error.BadImageMoveLine;
+        for ([_]u64{ from, to }) |p| {
+            const inside = for (regions.items) |r| {
+                if (r[0] <= p and p + size <= r[1]) break true;
+            } else false;
+            if (!inside) return error.UserImageOutsideRam;
+        }
+    }
 }
 
 /// Mask the ends of the reserved regions (the kernel and root task images).
@@ -277,6 +337,12 @@ pub fn main(init: std.process.Init) !u8 {
     const cwd = std.Io.Dir.cwd();
     const ref_text = try cwd.readFileAlloc(init.io, args[2], arena, .limited(16 << 20));
     const zel_text = try cwd.readFileAlloc(init.io, args[3], arena, .limited(16 << 20));
+    for ([_][]const u8{ ref_text, zel_text }, [_][]const u8{ "reference", "zeL4" }) |text, who| {
+        checkImageMove(text) catch |err| {
+            std.debug.print("bootlog-diff: {s} log: {s}\n", .{ who, @errorName(err) });
+            return 1;
+        };
+    }
     var ref = extract(arena, ref_text, args[1]) catch |err| {
         std.debug.print("bootlog-diff: reference log: {s}\n", .{@errorName(err)});
         return 1;
@@ -395,6 +461,59 @@ test "a mask reaching past the images' power-of-two boundary is an error" {
         "untyped 2: paddr=0x400000 sizeBits=22 ram",
     };
     try std.testing.expectError(error.UntypedMaskTooHigh, normalizeUntypeds(arena, &a, &b));
+}
+
+test "dropped untypeds may stop at the same memory hole in both logs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // OVMF: RAM to 0x800000, a hole, RAM again from 0x808000.
+    const a_src = [_][]const u8{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff80007b1000)",
+        "untyped 0: paddr=0x100000 sizeBits=20 ram",
+        "untyped 1: paddr=0x7b1000 sizeBits=12 ram",
+        "untyped 2: paddr=0x7b2000 sizeBits=13 ram",
+        "untyped 3: paddr=0x7b4000 sizeBits=14 ram",
+        "untyped 4: paddr=0x7b8000 sizeBits=15 ram",
+        "untyped 5: paddr=0x7c0000 sizeBits=18 ram",
+        "untyped 6: paddr=0x808000 sizeBits=13 ram",
+    };
+    const b_src = [_][]const u8{
+        "Reserved virt address space regions: 1",
+        "  [ffffff8000100000..ffffff8000275000)",
+        "untyped 0: paddr=0x100000 sizeBits=15 ram",
+        "untyped 1: paddr=0x275000 sizeBits=12 ram",
+        "untyped 2: paddr=0x276000 sizeBits=13 ram",
+        "untyped 3: paddr=0x278000 sizeBits=15 ram",
+        "untyped 4: paddr=0x280000 sizeBits=19 ram",
+        "untyped 5: paddr=0x300000 sizeBits=20 ram",
+        "untyped 6: paddr=0x400000 sizeBits=22 ram",
+        "untyped 7: paddr=0x808000 sizeBits=13 ram",
+    };
+    var a: []const []const u8 = &a_src;
+    var b: []const []const u8 = &b_src;
+    try normalizeUntypeds(arena, &a, &b);
+    try std.testing.expectEqualStrings("untyped: paddr=0x808000 sizeBits=13 ram", a[a.len - 1]);
+    try std.testing.expectEqualStrings(a[a.len - 1], b[b.len - 1]);
+
+    // One log's free memory stops early (0x400000 is missing): an error,
+    // not a masked difference.
+    var c: []const []const u8 = &a_src;
+    const d_src = b_src[0 .. b_src.len - 2] ++ b_src[b_src.len - 1 ..];
+    var d: []const []const u8 = d_src;
+    try std.testing.expectError(error.FreeUntypedsDoNotReachThreshold, normalizeUntypeds(arena, &c, &d));
+}
+
+test "a userland image move outside RAM is rejected" {
+    const regions =
+        "Adding physical memory region 0x100000-0x800000\n" ++
+        "Adding physical memory region 0x900000-0x1ee42000\n";
+    try checkImageMove(regions ++ "Moving loaded userland images to final location: from=0x18d8000 to=0x900000 size=0x857000\n");
+    try checkImageMove(regions ++ "Moving loaded userland images to final location: from=0x4cc000 to=0x223000 size=0x52000\n");
+    // Upstream's move of hello under GRUB/OVMF: the destination covers the hole.
+    try std.testing.expectError(error.UserImageOutsideRam, checkImageMove(regions ++
+        "Moving loaded userland images to final location: from=0x18d8000 to=0x75f000 size=0x857000\n"));
 }
 
 test "only the function and line of a userError line are masked" {

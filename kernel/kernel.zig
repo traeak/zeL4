@@ -34,6 +34,7 @@ const all_files = .{
     @import("arch/x86/kernel/boot.zig"),
     @import("arch/x86/kernel/boot_sys.zig"),
     @import("arch/x86/kernel/cmdline.zig"),
+    @import("arch/x86/kernel/multiboot2.zig"),
     @import("arch/x86/kernel/elf.zig"),
     @import("arch/x86/kernel/thread.zig"),
     @import("arch/x86/kernel/vspace.zig"),

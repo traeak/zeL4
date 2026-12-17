@@ -13,6 +13,8 @@ pub const cmdline_opt_t = struct {
     console_port: u16 = 0,
     debug_port: u16 = 0,
     disable_iommu: bool = false,
+    /// zeL4: draw the debug output on the framebuffer too (PLAN.md, M7 step 4).
+    fb_console: bool = false,
 };
 
 const MAX_CMDLINE_VAL_LEN = 1000;
@@ -127,6 +129,9 @@ pub fn cmdline_parse(cmdline: [*:0]const u8, opt: *cmdline_opt_t) void {
 
     opt.disable_iommu = parse_bool(cmdline, "disable_iommu");
     io.printf("Boot config: disable_iommu = {s}\n", .{if (opt.disable_iommu) "true" else "false"});
+
+    // zeL4: not printed, so the serial output stays the reference kernel's.
+    opt.fb_console = parse_bool(cmdline, "fb_console");
 }
 
 const std = @import("std");

@@ -67,6 +67,8 @@ const all_files = .{
     @import("object/tcb.zig"),
     @import("object/untyped.zig"),
     @import("plat/pc99/acpi.zig"),
+    @import("plat/pc99/fbcon.zig"),
+    @import("plat/pc99/font.zig"),
     @import("plat/pc99/hardware.zig"),
     @import("plat/pc99/interrupt.zig"),
     @import("plat/pc99/ioapic.zig"),

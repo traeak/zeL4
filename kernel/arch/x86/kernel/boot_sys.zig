@@ -38,6 +38,7 @@ const plat = @import("../../../plat/pc99/plat.zig");
 const m = @import("../machine.zig");
 const cpuid = @import("../machine/cpu_identification.zig");
 const cmdline = @import("cmdline.zig");
+const fbcon = @import("../../../plat/pc99/fbcon.zig");
 const mb2 = @import("multiboot2.zig");
 const elf = @import("elf.zig");
 const vspace = @import("vspace.zig");
@@ -524,6 +525,10 @@ export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     } else {
         io.printf("Boot loader is not multiboot 1 or 2 compliant {x}\n", .{multiboot_magic});
     }
+    // zeL4: the framebuffer console (PLAN.md, M7 step 4) is decided once all
+    // the boot information is read, since the command line and framebuffer
+    // tags may come in either order. Multiboot 1 leaves fb_info zero (off).
+    fbcon.setup(cmdline_opt.fb_console, &boot_state.fb_info);
     if (result) result = try_boot_sys();
     if (!result) @panic("boot_sys failed for some reason :(\n");
 

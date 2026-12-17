@@ -18,6 +18,9 @@ const slot = c.slot;
 
 const self = sel4.CapInitThreadTCB;
 
+/// Set by worker0 in the yield test.
+var yield_flag: u8 = 0;
+
 fn showReport(name: []const u8, m: Msg) void {
     print("{s}: badge={x} label={d} len={d}", .{ name, m.badge, m.info.label, m.info.length });
     for (m.mr[0..@min(m.info.length, 8)]) |v| print(" {x}", .{v});
@@ -157,10 +160,17 @@ pub fn run() void {
 
     // Equal priority: the root task yields to a worker raised to its level.
     expect("raise worker0", w.setPriority(w.tcbSlot(0), self, 255), sel4.NoError);
-    w.start(0, .hello, &.{});
+    // Only one of two threads at equal priority may print: either one's
+    // timeslice can end inside a print, and the other then flushes the
+    // shared print buffer again. A slow console (zeL4's framebuffer
+    // console, Debug, emulated) made that happen here, so the root task
+    // prints before worker0 can run, and worker0 does not print: it sets a
+    // flag, which shows whether the yield let it run.
     print("root: before yield\n", .{});
+    yield_flag = 0;
+    w.start(0, .write, &.{ @intFromPtr(&yield_flag), 1 });
     sel4.yield();
-    print("root: after yield\n", .{});
+    print("root: after yield, worker0 wrote {d}\n", .{yield_flag});
     showReport("worker0 report", w.report());
     // A worker above the root task runs as soon as it is resumed.
     expect("root lowers itself", w.setPriority(self, self, 200), sel4.NoError);

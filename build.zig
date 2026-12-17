@@ -20,7 +20,7 @@
 //   zig build sel4test-patched  sel4test with tools/ref/sel4test-patches applied (.ref/sel4test-patched)
 //   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
-//                             needs grub-mkstandalone, OVMF)
+//                             needs grub-mkstandalone, OVMF); test-fbcon-grub, zeL4's framebuffer console
 
 const std = @import("std");
 const zconfig = @import("build/config.zig");
@@ -94,6 +94,15 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+
+    // fbcon-check decodes screenshots with the kernel console's font
+    // (kernel/plat/pc99/font.zig, BSD-2-Clause like the tools).
+    const fbcon_check_mod = b.createModule(.{
+        .root_source_file = b.path("tools/fbcon-check/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+    });
+    fbcon_check_mod.addImport("font", b.createModule(.{ .root_source_file = b.path("kernel/plat/pc99/font.zig") }));
 
     const config_check = b.addExecutable(.{
         .name = "config-check",
@@ -500,11 +509,11 @@ pub fn build(b: *std.Build) void {
 
     const test_kernel_grub = b.step("test-kernel-grub", "Boot zeL4 through GRUB/UEFI with each root task on each baseline CPU model");
     for (cpus) |cpu| for (checks) |c| {
-        test_kernel_grub.dependOn(grubRun(b, qemu_check, grub, false, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.zel4_markers, null).step);
+        test_kernel_grub.dependOn(grubRun(b, qemu_check, grub, false, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.zel4_markers, null, null).step);
     };
     const test_ref_cpus_grub = b.step("test-ref-cpus-grub", "Boot the patched reference through GRUB/UEFI with each root task on each baseline CPU model");
     for (cpus) |cpu| for (checks) |c| {
-        test_ref_cpus_grub.dependOn(grubRun(b, qemu_check, grub, true, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.markers, null).step);
+        test_ref_cpus_grub.dependOn(grubRun(b, qemu_check, grub, true, cpu, kvm, c.task.getEmittedBin(), null, c.task.name, c.markers, null, null).step);
     };
 
     const test_bootlog_grub = b.step("test-bootlog-grub", "Compare zeL4's output with the patched reference's through GRUB/UEFI, boot log to halt");
@@ -516,7 +525,7 @@ pub fn build(b: *std.Build) void {
             logs[i] = grubRun(b, qemu_check, grub, is_ref, qemu_cpu, kvm, c.task.getEmittedBin(), null, c.task.name, &.{end_marker}, .{
                 .name = b.fmt("grub-{s}-{s}.log", .{ c.task.name, if (is_ref) "ref" else "zel4" }),
                 .linger_ms = "500",
-            }).log.?;
+            }, null).log.?;
         }
         const diff = b.addRunArtifact(bootlog_diff);
         diff.setName(b.fmt("bootlog-diff grub {s}", .{c.task.name}));
@@ -541,13 +550,14 @@ pub fn build(b: *std.Build) void {
     b.step("sel4test-patched", "Build the patched sel4test used by test-sel4test-grub").dependOn(&build_st_patched.step);
 
     const test_sel4test_grub = b.step("test-sel4test-grub", "Run the patched sel4test through GRUB/UEFI on the patched reference and zeL4 and compare the results");
+    var sel4test_grub_logs: [2]std.Build.LazyPath = undefined;
     {
-        var logs: [2]std.Build.LazyPath = undefined;
+        const logs = &sel4test_grub_logs;
         for ([_]bool{ true, false }, 0..) |is_ref, i| {
             const r = grubRun(b, qemu_check, grub, is_ref, qemu_cpu, kvm, b.path(sel4test_patched_image), &build_st_patched.step, "sel4test", &.{"Test suite "}, .{
                 .name = b.fmt("grub-sel4test-{s}.log", .{if (is_ref) "ref" else "zel4"}),
                 .linger_ms = "1000",
-            });
+            }, null);
             logs[i] = r.log.?;
         }
         const diff = b.addRunArtifact(sel4test_diff);
@@ -558,11 +568,83 @@ pub fn build(b: *std.Build) void {
         test_sel4test_grub.dependOn(&diff.step);
     }
 
+    // The framebuffer console (PLAN.md, M7 step 4): with fb_console on both
+    // kernels, the serial output must still equal the reference's, and
+    // zeL4's screen at the end must be its serial output as the console
+    // draws it, in OVMF's default mode (800x600, 24 bpp: 1x glyphs), a large
+    // one (1920x1080, 32 bpp: 2x glyphs) and a tall one (1280x2048, 32 bpp,
+    // 128 rows: stub's whole output, with the lines kept from before the
+    // console started and the tabs of the memory map, fits without wrapping;
+    // QEMU's VGA offers the mode to OVMF through xres/yres).
+    const fbcon_check = b.addExecutable(.{
+        .name = "fbcon-check",
+        .root_module = fbcon_check_mod,
+    });
+    const test_fbcon_grub = b.step("test-fbcon-grub", "zeL4's framebuffer console through GRUB/UEFI: serial output as the reference's, screen as the serial log");
+    const fb_modes = [_]struct { name: []const u8, gfx: []const u8, qemu: []const []const u8 }{
+        .{ .name = "default", .gfx = "", .qemu = &.{} },
+        .{ .name = "1920x1080x32", .gfx = "set gfxpayload=1920x1080x32", .qemu = &.{} },
+        .{ .name = "1280x2048x32", .gfx = "set gfxpayload=1280x2048x32", .qemu = &.{ "-vga", "none", "-device", "VGA,xres=1280,yres=2048,vgamem_mb=32" } },
+    };
+    for (fb_modes) |mode| for (checks) |c| {
+        const end_marker = "Kernel entry via";
+        var logs: [2]std.Build.LazyPath = undefined;
+        var screen: std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, 0..) |is_ref, i| {
+            const kname = if (is_ref) "ref" else "zel4";
+            const r = grubRun(b, qemu_check, grub, is_ref, qemu_cpu, kvm, c.task.getEmittedBin(), null, c.task.name, &.{end_marker}, .{
+                .name = b.fmt("grub-fb-{s}-{s}-{s}.log", .{ mode.name, c.task.name, kname }),
+                .linger_ms = "500",
+            }, .{
+                .gfx = mode.gfx,
+                .qemu = mode.qemu,
+                .screendump = if (is_ref) null else b.fmt("grub-fb-{s}-{s}.ppm", .{ mode.name, c.task.name }),
+            });
+            logs[i] = r.log.?;
+            if (!is_ref) screen = r.screen.?;
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff fb {s} {s}", .{ mode.name, c.task.name }));
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_fbcon_grub.dependOn(&diff.step);
+        const check = b.addRunArtifact(fbcon_check);
+        check.setName(b.fmt("fbcon-check {s} {s}", .{ mode.name, c.task.name }));
+        check.addFileArg(logs[1]);
+        check.addFileArg(screen);
+        check.has_side_effects = true;
+        test_fbcon_grub.dependOn(&check.step);
+    };
+    // sel4test on zeL4 with the console on, in the default mode: its output
+    // goes through SysDebugPutChar (LibSel4PlatSupportUseDebugPutChar), so
+    // it is drawn too, and its results must still equal the reference's.
+    {
+        const r = grubRun(b, qemu_check, grub, false, qemu_cpu, kvm, b.path(sel4test_patched_image), &build_st_patched.step, "sel4test", &.{"Test suite "}, .{
+            .name = "grub-fb-sel4test-zel4.log",
+            .linger_ms = "1000",
+        }, .{ .gfx = "", .qemu = &.{}, .screendump = "grub-fb-sel4test.ppm" });
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff fb");
+        diff.addFileArg(sel4test_grub_logs[0]);
+        diff.addFileArg(r.log.?);
+        diff.has_side_effects = true;
+        test_fbcon_grub.dependOn(&diff.step);
+        const check = b.addRunArtifact(fbcon_check);
+        check.setName("fbcon-check sel4test");
+        check.addFileArg(r.log.?);
+        check.addFileArg(r.screen.?);
+        check.has_side_effects = true;
+        test_fbcon_grub.dependOn(&check.step);
+    }
+
     const test_grub = b.step("test-grub", "All the GRUB/UEFI steps");
     test_grub.dependOn(test_kernel_grub);
     test_grub.dependOn(test_ref_cpus_grub);
     test_grub.dependOn(test_bootlog_grub);
     test_grub.dependOn(test_sel4test_grub);
+    test_grub.dependOn(test_fbcon_grub);
 
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
     {
@@ -734,6 +816,7 @@ pub fn build(b: *std.Build) void {
     const bootlog_tests = b.addTest(.{ .root_module = bootlog_diff.root_module });
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
 
     // Generated code is only analysed when referenced, so reference all of it.
     var check_src: std.ArrayList(u8) = .empty;
@@ -887,24 +970,29 @@ fn grubEfi(b: *std.Build) std.Build.LazyPath {
 }
 
 /// The ESP's /boot/zel4/grub.cfg: serial console, and the kernel with its
-/// root task as the first Multiboot 2 module. Under UEFI the kernel cannot
+/// root task as the first Multiboot 2 module; `gfx` is a line of GRUB
+/// commands run before it (such as a video mode), `extra_cmdline` is
+/// appended to the kernel's command line. Under UEFI the kernel cannot
 /// take its debug and console ports from the BIOS data area (PLAN.md, M7
 /// step 1), so the command line gives them. GRUB needs a video driver loaded
 /// or multiboot2 fails with "no suitable video mode".
-const grub_cfg =
-    \\serial --unit=0 --speed=115200
-    \\terminal_output serial
-    \\terminal_input serial
-    \\insmod efi_gop
-    \\insmod all_video
-    \\set timeout=0
-    \\menuentry zel4 {
-    \\    multiboot2 /boot/zel4/kernel console_port=0x3f8 debug_port=0x3f8
-    \\    module2 /boot/zel4/rt
-    \\    boot
-    \\}
-    \\
-;
+fn grubCfg(b: *std.Build, extra_cmdline: []const u8, gfx: []const u8) []const u8 {
+    return b.fmt(
+        \\serial --unit=0 --speed=115200
+        \\terminal_output serial
+        \\terminal_input serial
+        \\insmod efi_gop
+        \\insmod all_video
+        \\set timeout=0
+        \\{s}
+        \\menuentry zel4 {{
+        \\    multiboot2 /boot/zel4/kernel console_port=0x3f8 debug_port=0x3f8{s}
+        \\    module2 /boot/zel4/rt
+        \\    boot
+        \\}}
+        \\
+    , .{ gfx, extra_cmdline });
+}
 
 /// A headless QEMU run of one kernel (the patched reference or zeL4) with
 /// one root task through GRUB under OVMF, passing on the markers. With a
@@ -924,14 +1012,17 @@ fn grubRun(
     task_name: []const u8,
     markers: []const []const u8,
     log: ?struct { name: []const u8, linger_ms: []const u8 },
-) struct { step: *std.Build.Step, log: ?std.Build.LazyPath } {
+    // The framebuffer console (fb_console) on, the screen in GRUB's `gfx`
+    // mode, and with `screendump` the screen saved under that name at the end.
+    fb: ?struct { gfx: []const u8, qemu: []const []const u8, screendump: ?[]const u8 },
+) struct { step: *std.Build.Step, log: ?std.Build.LazyPath, screen: ?std.Build.LazyPath } {
     const esp = b.addWriteFiles();
     if (is_ref) esp.step.dependOn(grub.ref_dep);
     if (roottask_dep) |d| esp.step.dependOn(d);
     _ = esp.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
     _ = esp.addCopyFile(if (is_ref) grub.ref_kernel else grub.zel4_kernel, "boot/zel4/kernel");
     _ = esp.addCopyFile(roottask, "boot/zel4/rt");
-    _ = esp.add("boot/zel4/grub.cfg", grub_cfg);
+    _ = esp.add("boot/zel4/grub.cfg", if (fb) |f| grubCfg(b, " fb_console", f.gfx) else grubCfg(b, "", ""));
 
     const run = b.addRunArtifact(qemu_check);
     run.setName(b.fmt("grub {s} {s} {s}{s}", .{ if (is_ref) "reference" else "zeL4", task_name, cpu, if (kvm) " (kvm)" else "" }));
@@ -945,6 +1036,10 @@ fn grubRun(
         run.addArgs(&.{ "--linger-ms", l.linger_ms });
         saved = run.addPrefixedOutputFileArg("--save=", l.name);
     }
+    var screen: ?std.Build.LazyPath = null;
+    if (fb) |f| if (f.screendump) |name| {
+        screen = run.addPrefixedOutputFileArg("--screendump=", name);
+    };
     run.addArgs(&.{ "--", "qemu-system-x86_64" });
     var args = qemuArgs(cpu, kvm);
     if (sel4test) {
@@ -959,8 +1054,9 @@ fn grubRun(
     run.addArg("-drive");
     run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
     run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+    if (fb) |f| run.addArgs(f.qemu);
     run.has_side_effects = true;
-    return .{ .step = &run.step, .log = saved };
+    return .{ .step = &run.step, .log = saved, .screen = screen };
 }
 
 /// An idlgen run over the x86_64 interface definitions with the config

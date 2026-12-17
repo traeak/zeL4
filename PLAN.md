@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 3 done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 4 done (see Milestones).
 
 ## What this is and is not
 
@@ -680,7 +680,7 @@ Not yet covered:
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*
 
-*Status: in progress; steps 1, 2, 2a, 2b, 3 and 3a done.* Sub-steps below. Steps 1 to 4 run in QEMU and
+*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a and 4 done.* Sub-steps below. Steps 1 to 4 run in QEMU and
 stay comparable with the reference; steps 5 and 6 are on the test machine.
 
 Spike (2026-12-16, QEMU q35, OVMF `edk2-x86_64-code.fd`, GRUB 2.12 built with
@@ -907,7 +907,8 @@ Proposed steps:
      Debug and ReleaseSafe. The four runs took 3.1, 2.7, 7.7 and 4.5 minutes
      (Debug KVM, ReleaseSafe KVM, Debug emulated, ReleaseSafe emulated).
 4. **Framebuffer console** (decided 2026-12-16: the test machine has no
-   serial port). New code with no upstream counterpart, in
+   serial port). *Done (2026-12-17); what was built and checked is under
+   "Result" below, the plan as written first is kept above it.* New code with no upstream counterpart, in
    `kernel/plat/pc99/fbcon.zig`, marked as zeL4-only:
    - A second sink behind `kernel_putchar` (`kernel/machine/io.zig`): every
      byte that goes to the serial port also goes to the screen, so serial
@@ -936,6 +937,102 @@ Proposed steps:
      at halt, decode the glyph cells back to text against the same font,
      and compare with the serial log's last screenful. Plant a bug (a wrong
      glyph, a dropped character) to show it fails.
+   Result (2026-12-17):
+   - `kernel/plat/pc99/fbcon.zig` (zeL4-only), hooked into
+     `kernel_putDebugChar` (`kernel/machine/io.zig`), which both `printf`
+     and `SysDebugPutChar` reach, before the CR insertion and before the
+     UART write. It gets exactly the bytes the debug port gets (only when
+     `x86KSdebugPort` is set), so the screen can be checked against the
+     serial log; to see output without a UART, keep `debug_port` set (the
+     writes to an absent UART end at once, see the hardware risks).
+   - `fb_console` is parsed with `parse_bool` after upstream's options and
+     not printed. `boot_sys` calls `fbcon.setup` after reading the
+     Multiboot information, whichever tag came first; Multiboot 1 leaves
+     `fb_info` zero, so `-kernel` runs never enable it. Output before that
+     is kept in a 16 KiB BSS buffer and drawn then (in the GRUB runs 36
+     lines, about 2 KiB).
+   - Font: Spleen 8x16 2.3.0 (BSD-2-Clause, GPL-compatible; licence and
+     source commit in `kernel/plat/pc99/font.zig`, which keeps Spleen's
+     licence), printable ASCII only, all 95 glyphs distinct. The rest of
+     `kernel/` stays GPL-2.0-only.
+   - Validation: direct RGB (type 1), 24 or 32 bpp, pitch at least width
+     times bytes per pixel, at least one column and two rows, and the whole
+     framebuffer below 4 GiB, which head.zig's boot page tables map at
+     `PPTR_BASE` and the kernel window maps in every address space after
+     that. Anything else leaves the console off without a message. A
+     framebuffer above 4 GiB (above-4G decoding) is not supported yet.
+   - Drawing as planned: 2x from 1600 pixels wide; `\n` wraps to the top
+     and clears the new row and the one after it, only as far as each row
+     was drawn (a per-row count; the screen is cleared whole at setup), so
+     a newline costs what its rows held, not two full rows. ANSI CSI sequences are
+     dropped (the `userError` colours), `\r` and other controls dropped,
+     `\t` pads to a multiple of 8, bytes from 0x80 show as `?`; the
+     model is written out in fbcon.zig's header. A flag stops re-entry
+     (a panic inside the console drops the console's share of its output).
+   - `qemu-check --screendump=<file>` switches the `mon:stdio` multiplexer
+     to the monitor (Ctrl-A c) after the marker and linger, runs
+     `screendump` and waits for the next prompt; the saved log stops
+     before that.
+   - `tools/fbcon-check` (BSD-2-Clause) decodes the PPM cell by cell
+     (every pixel exactly black or white, each 2x2 block uniform, each cell
+     a glyph of the font) and compares it with the screen its own copy of
+     the model gives for the serial log from "Boot config: debug_port"
+     on. The font is shared (BSD), so a bug in the font data would not be
+     caught; the drawing code is not shared. Unit tests cover the model.
+   - `zig build test-fbcon-grub` (part of `test-grub`): each root task,
+     with `fb_console` on both kernels, in three modes: OVMF's default
+     (800x600, 24 bpp, 1x, 100x37 cells), `gfxpayload=1920x1080x32` (2x,
+     120x33) and `1280x2048x32` (1x, 160x128; QEMU's VGA offers the mode
+     with `xres`/`yres`). `bootlog-diff` of the reference against zeL4
+     (the serial output is unchanged with the option on) and `fbcon-check`
+     of zeL4's screen. The tall mode holds `stub`'s and `hello`'s whole
+     output, so the replayed early lines and the memory map's tabs are on
+     screen; `tests` puts `userError` escapes and long wrapped lines on
+     the final screen; the other runs wrap. Also sel4test (the patched
+     image) on zeL4 with the console on, in the default mode:
+     `sel4test-diff` against the reference's `test-sel4test-grub` log
+     (127 tests agree) and `fbcon-check` (its summary is on the screen).
+     sel4test prints through `SysDebugPutChar`
+     (`LibSel4PlatSupportUseDebugPutChar=ON` in its build), so step 6's
+     check can be read off the screen.
+   - Planted bugs, each failing `test-fbcon-grub`, all restored: tab stops
+     every 4 columns (the two whole-output runs); the glyph after `e` drawn
+     for `e` (every run); the row after the cursor not cleared (the
+     wrapped runs); the early output not replayed (every run but the
+     800x600 `stub` one); the per-row count not kept (the wrapped runs).
+   - Found by it: a race in `user/tests` (threads, the yield test). The
+     root task and worker0 run at equal priority and both printed; with the
+     console's slow drawing (Debug, emulated, 2x) a timeslice ended inside a
+     print and the other thread flushed the shared print buffer again
+     ("root: before yieroot: before yield" in one run, "worker 0: hello"
+     twice in another). This broke the rule that only one runnable thread
+     prints. The root task now prints before starting worker0, and worker0
+     sets a flag (the `write` command) instead of printing; the root task
+     prints the flag after its yield ("root: after yield, worker0 wrote
+     1"), which keeps the evidence that the yield switched threads: a
+     planted no-op `handleYield` in zeL4 fails `test-bootlog` on that line
+     ("wrote 0"). (With the first fix, the worker only echoing, the same
+     planted bug passed.) `tests`' output is one line shorter.
+   - Results (2026-12-17): `test`, `test-gen`, `test-kernel`,
+     `test-ref-cpus`, `test-bootlog`, `test-sel4test` and `test-grub`
+     (with `test-fbcon-grub`) pass under KVM and the emulator, in Debug and
+     ReleaseSafe (4.1, 3.7, 11.8 and 6.6 minutes, with the sel4test run on
+     the console); the Debug emulated `test-fbcon-grub` also passed three
+     times on its own after the first fix of the race below.
+     `tests`' log is one line shorter than before (774 lines match
+     emulated), one fewer than the figures in steps 3 and 3a. The
+     kernel stack high water reported at halt is 7844 bytes in these Debug
+     runs (7227 was M3's figure, before M4 to M7).
+   - A blank screen without a serial port: a framebuffer above 4 GiB
+     leaves the console off, and output from a panic before
+     `fbcon.setup` (while reading the Multiboot information) is never
+     drawn. On the test machine either looks like a dead machine.
+   - Untested: hardware. The caching type of the framebuffer comes from
+     the firmware's MTRRs through the kernel window's write-back PAT entry;
+     if the firmware leaves the framebuffer write-back, output could stay
+     in the cache. Also a root task that maps the framebuffer (it is still
+     device untyped memory, as upstream), and the reference has no console
+     yet (the separate reference patch, below).
 5. **USB stick** (decided 2026-12-16): the ESP layout from step 3 (GRUB
    standalone EFI, `grub.cfg`, kernel, root task) on a FAT32 stick. A
    `zig build` step writes the tree into a directory; copying it to the

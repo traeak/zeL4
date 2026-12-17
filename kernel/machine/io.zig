@@ -12,6 +12,7 @@
 const std = @import("std");
 const config = @import("config");
 const machine = @import("../arch/x86/machine.zig");
+const fbcon = @import("../plat/pc99/fbcon.zig");
 
 /// Serial ports chosen by the command line (or BIOS data area).
 pub var x86KSconsolePort: u16 = 0;
@@ -48,6 +49,9 @@ pub fn uart_drv_putchar(c: u8) void {
 /// UART console requires printing a '\r' (CR) before any '\n' (LF).
 pub fn kernel_putDebugChar(c: u8) void {
     if (!config.printing) return;
+    // zeL4: the framebuffer console gets exactly what the debug port gets,
+    // drawn first (PLAN.md, M7 step 4).
+    if (x86KSdebugPort != 0) fbcon.putchar(c);
     if (c == '\n') uart_drv_putchar('\r');
     uart_drv_putchar(c);
 }

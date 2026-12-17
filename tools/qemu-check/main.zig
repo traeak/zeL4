@@ -5,11 +5,14 @@
 // process is killed as soon as the marker appears or time runs out.
 //
 // Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
-//                   [--linger-ms <ms>] -- <command...>
+//                   [--linger-ms <ms>] [--screendump <file>] -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
 // --linger-ms keeps reading for that long after the marker, for output that
 // follows it (such as the rest of the marker's line).
+// --screendump then has QEMU write its screen to a file (PPM), through the
+// monitor that `-serial mon:stdio` multiplexes onto the serial console
+// (Ctrl-A c switches to it); the saved and printed output stops before that.
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,6 +26,7 @@ pub fn main(init: std.process.Init) !u8 {
     var timeout_s: i64 = 30;
     var save: ?[]const u8 = null;
     var linger_ms: i64 = 0;
+    var screendump: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -40,6 +44,11 @@ pub fn main(init: std.process.Init) !u8 {
             save = args[i];
         } else if (std.mem.startsWith(u8, a, "--save=")) {
             save = a["--save=".len..];
+        } else if (std.mem.eql(u8, a, "--screendump")) {
+            i += 1;
+            screendump = args[i];
+        } else if (std.mem.startsWith(u8, a, "--screendump=")) {
+            screendump = a["--screendump=".len..];
         } else if (std.mem.eql(u8, a, "--")) {
             i += 1;
             break;
@@ -52,7 +61,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var child = try std.process.spawn(io, .{
         .argv = argv,
-        .stdin = .ignore,
+        .stdin = if (screendump != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
     });
@@ -95,20 +104,46 @@ pub fn main(init: std.process.Init) !u8 {
         }) };
         while (true) mr.fill(1, linger) catch break;
     }
+    const log = try init.arena.allocator().dupe(u8, out.buffered());
+    var dumped = true;
+    if (found) if (screendump) |path| {
+        dumped = false;
+        const stdin = child.stdin.?;
+        const dump_deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{
+            .raw = Io.Duration.fromSeconds(30),
+            .clock = .awake,
+        }) };
+        // The monitor prints a prompt when it takes over, and another when
+        // the command has finished.
+        try stdin.writeStreamingAll(io, "\x01c");
+        if (waitPrompts(&mr, out, log.len, 1, dump_deadline)) {
+            const cmd = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}\n", .{path});
+            try stdin.writeStreamingAll(io, cmd);
+            dumped = waitPrompts(&mr, out, log.len, 2, dump_deadline);
+        }
+        if (dumped) {
+            _ = Io.Dir.cwd().statFile(io, path, .{}) catch {
+                dumped = false;
+            };
+        }
+        if (!dumped) why = "screendump failed";
+    };
     child.kill(io);
 
-    if (save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.buffered() });
+    if (save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = log });
 
     var stderr_buf: [4096]u8 = undefined;
     var w = Io.File.stderr().writer(io, &stderr_buf);
     const e = &w.interface;
-    try e.writeAll(out.buffered());
+    try e.writeAll(log);
     const err_out = mr.reader(1).buffered();
     if (err_out.len != 0) {
         try e.writeAll("\n--- stderr ---\n");
         try e.writeAll(err_out);
     }
-    if (found) {
+    if (found and !dumped) {
+        try e.print("\nqemu-check: FAIL, {s}\n", .{why});
+    } else if (found) {
         for (markers) |mk| try e.print("\nqemu-check: PASS, found \"{s}\"", .{mk});
         try e.writeAll("\n");
     } else {
@@ -119,10 +154,18 @@ pub fn main(init: std.process.Init) !u8 {
         try e.writeAll("\n");
     }
     try e.flush();
-    return if (found) 0 else 1;
+    return if (found and dumped) 0 else 1;
+}
+
+/// Read until the output after `from` holds `n` monitor prompts.
+fn waitPrompts(mr: *Io.File.MultiReader, out: *Io.Reader, from: usize, n: usize, deadline: Io.Timeout) bool {
+    while (true) {
+        if (n <= std.mem.count(u8, out.buffered()[from..], "(qemu)")) return true;
+        mr.fill(1, deadline) catch return false;
+    }
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] -- <command...>\n", .{});
     return 2;
 }

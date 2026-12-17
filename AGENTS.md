@@ -59,7 +59,8 @@ user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
-| `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
+| `zig build usb` | writes the USB stick's boot partition tree (GRUB, zeL4, each root task, the patched sel4test; framebuffer console) to `zig-out/usb`; build it with `--release=safe` |
+| `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log), and the USB stick tree (`test-usb`: each menu entry); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
 A change is done when all of these pass under KVM and under the emulator
 (`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`

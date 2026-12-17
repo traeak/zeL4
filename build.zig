@@ -20,7 +20,9 @@
 //   zig build sel4test-patched  sel4test with tools/ref/sel4test-patches applied (.ref/sel4test-patched)
 //   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
-//                             needs grub-mkstandalone, OVMF); test-fbcon-grub, zeL4's framebuffer console
+//                             needs grub-mkstandalone, OVMF); test-fbcon-grub, zeL4's framebuffer console;
+//                             test-usb, the USB stick tree booted entry by entry
+//   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
 const std = @import("std");
 const zconfig = @import("build/config.zig");
@@ -639,12 +641,89 @@ pub fn build(b: *std.Build) void {
         test_fbcon_grub.dependOn(&check.step);
     }
 
+    // ---- USB stick (M7 step 5) ---------------------------------------------
+    // `zig build usb` writes the boot partition tree for the test machine to
+    // zig-out/usb: GRUB, a menu with zeL4 and each root task and the patched
+    // sel4test, all with the framebuffer console. It is copied to a FAT32
+    // stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
+    // through an optional boot/zel4/test.cfg that only the test adds.
+    const usb_entries = [_]struct { title: []const u8, file: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
+        .{ .title = "stub", .file = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers },
+        .{ .title = "bidump", .file = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers },
+        .{ .title = "tests", .file = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
+        .{ .title = "hello", .file = "hello", .rt = hello.getEmittedBin(), .markers = checks[3].zel4_markers },
+        .{ .title = "sel4test", .file = "sel4test", .rt = b.path(sel4test_patched_image), .markers = &.{"Test suite "} },
+    };
+    const usb_tree = b.addWriteFiles();
+    usb_tree.step.dependOn(&build_st_patched.step);
+    _ = usb_tree.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
+    _ = usb_tree.addCopyFile(grub.zel4_kernel, "boot/zel4/kernel");
+    {
+        var cfg: std.ArrayList(u8) = .empty;
+        cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
+        for (usb_entries) |e| {
+            _ = usb_tree.addCopyFile(e.rt, b.fmt("boot/zel4/{s}", .{e.file}));
+            cfg.appendSlice(b.allocator, b.fmt(
+                \\menuentry "zeL4: {s}" {{
+                \\    multiboot2 /boot/zel4/kernel console_port=0x3f8 debug_port=0x3f8 fb_console
+                \\    module2 /boot/zel4/{s}
+                \\    boot
+                \\}}
+                \\
+            , .{ e.title, e.file })) catch @panic("OOM");
+        }
+        _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
+    }
+    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4 with each root task and sel4test, framebuffer console) to zig-out/usb");
+    usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
+
+    const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");
+    for (usb_entries, 0..) |e, i| {
+        const sel4test = std.mem.eql(u8, e.file, "sel4test");
+        const esp = b.addWriteFiles();
+        _ = esp.addCopyDirectory(usb_tree.getDirectory(), "", .{});
+        _ = esp.add("boot/zel4/test.cfg", b.fmt("set default={d}\nset timeout=0\n", .{i}));
+        const run = b.addRunArtifact(qemu_check);
+        run.setName(b.fmt("usb {s} {s}{s}", .{ e.title, qemu_cpu, if (kvm) " (kvm)" else "" }));
+        for (e.markers) |mk| run.addArgs(&.{ "--expect", mk });
+        run.addArgs(&.{ "--timeout", if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300"), "--linger-ms", "1000" });
+        const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}.log", .{e.file}));
+        const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}.ppm", .{e.file}));
+        run.addArgs(&.{ "--", "qemu-system-x86_64" });
+        var args = qemuArgs(qemu_cpu, kvm);
+        if (sel4test) {
+            args[1] = "pc";
+            args[5] = "3G";
+        }
+        run.addArgs(&args);
+        run.addArgs(&.{ "-drive", b.fmt("if=pflash,format=raw,readonly=on,file={s}", .{grub.ovmf}) });
+        run.addArg("-drive");
+        run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
+        run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+        run.has_side_effects = true;
+        const check = b.addRunArtifact(fbcon_check);
+        check.setName(b.fmt("fbcon-check usb {s}", .{e.title}));
+        check.addFileArg(log);
+        check.addFileArg(screen);
+        check.has_side_effects = true;
+        test_usb.dependOn(&check.step);
+        if (sel4test) {
+            const diff = b.addRunArtifact(sel4test_diff);
+            diff.setName("sel4test-diff usb");
+            diff.addFileArg(sel4test_grub_logs[0]);
+            diff.addFileArg(log);
+            diff.has_side_effects = true;
+            test_usb.dependOn(&diff.step);
+        }
+    }
+
     const test_grub = b.step("test-grub", "All the GRUB/UEFI steps");
     test_grub.dependOn(test_kernel_grub);
     test_grub.dependOn(test_ref_cpus_grub);
     test_grub.dependOn(test_bootlog_grub);
     test_grub.dependOn(test_sel4test_grub);
     test_grub.dependOn(test_fbcon_grub);
+    test_grub.dependOn(test_usb);
 
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
     {
@@ -976,6 +1055,30 @@ fn grubEfi(b: *std.Build) std.Build.LazyPath {
 /// take its debug and console ports from the BIOS data area (PLAN.md, M7
 /// step 1), so the command line gives them. GRUB needs a video driver loaded
 /// or multiboot2 fails with "no suitable video mode".
+/// The start of the USB stick's /boot/zel4/grub.cfg; the menu entries
+/// follow. For a machine without a serial port: the menu is on the screen
+/// (the serial port is added when GRUB finds one) and waits for a key.
+/// `gfxpayload=auto` has GRUB set a graphics mode and pass it to the kernel,
+/// which draws on it (with the console terminal, `keep` boots in GRUB's
+/// text mode and the kernel gets no framebuffer tag). The console needs
+/// `debug_port` set, since it shows what that port gets.
+/// boot/zel4/test.cfg, which only test-usb adds, picks an entry.
+const usb_cfg_head =
+    \\insmod efi_gop
+    \\insmod all_video
+    \\if serial --unit=0 --speed=115200; then
+    \\    terminal_input --append serial
+    \\    terminal_output --append serial
+    \\fi
+    \\set default=0
+    \\set timeout=-1
+    \\set gfxpayload=auto
+    \\if [ -f /boot/zel4/test.cfg ]; then
+    \\    source /boot/zel4/test.cfg
+    \\fi
+    \\
+;
+
 fn grubCfg(b: *std.Build, extra_cmdline: []const u8, gfx: []const u8) []const u8 {
     return b.fmt(
         \\serial --unit=0 --speed=115200

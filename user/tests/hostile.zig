@@ -33,7 +33,13 @@ fn tryCmd(name: []const u8, i: Word, cmd: w.Cmd, mrs: []const Word) void {
     // A fault carries the worker's fault badge; a failed non-blocking
     // receive has badge 0 (and no defined message info).
     if (f.badge != 0) {
-        showMsg(name, f);
+        // In a user exception fault (label 3: ip, sp, flags, number, code),
+        // the flags' RF bit (16) depends on timing for a trap such as int3:
+        // it is set when the worker last entered the kernel by an interrupt
+        // and resumed straight into the trap. It is not shown.
+        var shown = f;
+        if (shown.info.label == 3 and shown.info.length == 5) shown.mr[2] &= ~@as(Word, 1 << 16);
+        showMsg(name, shown);
         const regs = w.startRegs(i);
         expect("restart", w.writeRegisters(w.tcbSlot(i), false, &regs), sel4.NoError);
         sel4.reply(0, &.{}, &.{});

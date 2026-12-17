@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 4 done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5 done (see Milestones).
 
 ## What this is and is not
 
@@ -680,7 +680,7 @@ Not yet covered:
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*
 
-*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a and 4 done.* Sub-steps below. Steps 1 to 4 run in QEMU and
+*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a, 4 and 5 done.* Sub-steps below. Steps 1 to 4 run in QEMU and
 stay comparable with the reference; steps 5 and 6 are on the test machine.
 
 Spike (2026-12-16, QEMU q35, OVMF `edk2-x86_64-code.fd`, GRUB 2.12 built with
@@ -1033,10 +1033,53 @@ Proposed steps:
      in the cache. Also a root task that maps the framebuffer (it is still
      device untyped memory, as upstream), and the reference has no console
      yet (the separate reference patch, below).
-5. **USB stick** (decided 2026-12-16): the ESP layout from step 3 (GRUB
+5. **USB stick** (decided 2026-12-16; *done 2026-12-17*): the ESP layout from step 3 (GRUB
    standalone EFI, `grub.cfg`, kernel, root task) on a FAT32 stick. A
    `zig build` step writes the tree into a directory; copying it to the
    stick is done by hand. Secure Boot off; CSM not needed.
+   Result (2026-12-17):
+   - `zig build usb --release=safe` writes the tree to `zig-out/usb`:
+     `EFI/BOOT/BOOTX64.EFI` (the same standalone GRUB as step 3),
+     `boot/zel4/grub.cfg`, `boot/zel4/kernel`, the root tasks `stub`,
+     `bidump`, `tests`, `hello` and the patched sel4test image
+     (`sel4test`, step 3a). ReleaseSafe for the stick: safety checks stay
+     on and the console draws faster than in Debug; root tasks and kernel
+     take the same mode. Not part of plain `zig build` (it needs GRUB and
+     sel4test); built from scratch (no `zig-out/usb`, no
+     `.ref/sel4test-patched`) it fetches and builds what it needs.
+     (`zig-out/esp` is left over from an earlier install and not used.)
+   - `grub.cfg` for a machine without a serial port: the menu is on the
+     screen, waits for a key (`timeout=-1`) and has one entry per root
+     task and sel4test, all zeL4 with `console_port=0x3f8 debug_port=0x3f8
+     fb_console`; GRUB adds its serial terminal only when `serial` finds a
+     port. `gfxpayload=auto`: GRUB sets a graphics mode and passes it on.
+     With the console terminal, `keep` booted the kernel in GRUB's text
+     mode with no framebuffer tag (found in `test-usb`; the step 3 runs
+     used the serial terminal, where it did not matter).
+   - No reference kernel entries: without its own console (the separate
+     reference patch, not started) it would show a blank screen.
+   - `zig build test-usb` (part of `test-grub`) boots the tree itself, one
+     run per entry, choosing it with a `boot/zel4/test.cfg` (`set
+     default=N`, `timeout=0`) that `grub.cfg` sources if present and only
+     the test adds: each entry's markers, `fbcon-check` of the screen
+     (800x600, the mode `auto` picks under OVMF), and for sel4test
+     `sel4test-diff` against the reference's `test-sel4test-grub` log.
+     Planted bug: the `stub` entry loading `bidump` failed exactly that
+     run; restored. Without `test.cfg`, a screendump shows the menu with
+     the five entries waiting.
+   - Results (2026-12-17): the full set of steps (`test-grub` now with
+     `test-usb`) passes under KVM and the emulator, in Debug and
+     ReleaseSafe (4.8, 4.4, 13.9 and 7.1 minutes). One earlier ReleaseSafe
+     emulated run failed `test-fbcon-grub`'s `tests` comparison on the
+     int3 fault's flags (0x10202 on zeL4, 0x202 on the reference): the RF
+     bit of a trap's saved flags depends on how the worker last entered
+     the kernel, which is timing. `user/tests` (hostile.zig) now clears RF
+     in the user exception faults it prints, as it already hides other
+     timing-dependent registers.
+   - Copying, by hand: a USB stick with one FAT32 partition (GPT with an
+     EFI System Partition, or MBR); copy the contents of `zig-out/usb`
+     (the `EFI` and `boot` directories) to its root. Firmware: Secure
+     Boot off, boot the stick in UEFI mode (no CSM needed).
 6. **Hardware runs** on the test machine (not the dev host, which only
    builds the stick). There is no captured log, so the check is what the
    screen shows: each root task's final marker, then sel4test's summary

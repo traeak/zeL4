@@ -1090,6 +1090,49 @@ Proposed steps:
    3a; the unpatched one finds no timer under UEFI). sel4test keeps the simulation settings
    (hardware debug API and cache tests off). Results are recorded here by
    hand.
+   Instructions (2026-12-17):
+   - The stick, on the dev host: `zig build usb --release=safe` writes
+     `zig-out/usb`. Find the stick with `lsblk` (it is erased; unmount any
+     partitions mounted automatically), give it one FAT32 partition and
+     copy the `EFI` and `boot` directories to its root, e.g. with
+     `/dev/sdX` the stick:
+     `sudo parted /dev/sdX -- mklabel gpt mkpart ESP fat32 1MiB 100% set 1 esp on`,
+     `sudo mkfs.vfat -F 32 /dev/sdX1`, `sudo mount /dev/sdX1 /mnt`,
+     `sudo cp -r zig-out/usb/EFI zig-out/usb/boot /mnt/`, `sudo umount /mnt`
+     (an MBR table with one FAT32 partition works too). The stick then
+     holds `EFI/BOOT/BOOTX64.EFI` and `boot/zel4/` (`grub.cfg`, `kernel`,
+     `kernel-ref`, `stub`, `bidump`, `tests`, `hello`, `sel4test`).
+     Copy it again whenever the tree changes.
+   - Firmware: Secure Boot off (GRUB is unsigned); boot the stick in UEFI
+     mode (the "UEFI:" entry if it is listed twice; no CSM); Above 4G
+     Decoding off, and Resizable BAR off if offered (both consoles need
+     the framebuffer below 4 GiB, or the screen stays black after GRUB);
+     the onboard or primary display output, where the firmware's GOP
+     draws, if there is a choice.
+   - Running: GRUB's menu waits for a key, with ten entries, `zeL4: ` and
+     `reference: ` each followed by stub, bidump, tests, hello and
+     sel4test. Each run ends halted with its output on the screen; reset
+     or power-cycle for the next. The screen wraps to the top instead of
+     scrolling, and the blank row below the cursor marks where the newest
+     output ends: read the lines just above it. Photograph each screen.
+     The serial options in the entries are harmless without a port.
+   - Expected, zeL4 and the reference: stub `ZEL4-STUB-OK`; bidump
+     `ZEL4-PREEMPT-OK` (zeL4 then `ZEL4-USER-TICKS-OK` too); tests
+     `ZEL4-TESTS-OK`; hello `ZEL4-HELLO-OK`; sel4test "Test suite passed.
+     127 tests passed. 56 tests disabled." (about 30 s under KVM; maybe
+     longer on hardware). Run each reference entry first: if it fails too,
+     the cause is the machine or firmware, not zeL4. The two screens' last
+     lines should match apart from addresses, timing-dependent values and
+     bidump's extra marker.
+   - If something goes wrong: a black screen after GRUB on both kernels
+     points at a framebuffer above 4 GiB, a failure before the console
+     starts, or a cached framebuffer; output that stops early or a reset
+     points at the risks below (ACPI, memory map, x2APIC, timer
+     calibration); failing sel4test tests may be timing-dependent, so
+     compare with the reference's run. Only zeL4 failing is the case to
+     bring back, with photos of both kernels' last screens.
+   - Record here: the machine model and CPU, and for each entry on each
+     kernel its last lines or the photo's reading.
 
 Hardware risks, to be observed on the reference first if it can show
 output (see open questions):

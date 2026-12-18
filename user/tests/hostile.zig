@@ -10,6 +10,7 @@ const std = @import("std");
 const sel4 = @import("sel4.zig");
 const c = @import("common.zig");
 const w = @import("workers.zig");
+const api = @import("api");
 const Word = sel4.Word;
 const Msg = sel4.Msg;
 const print = c.print;
@@ -49,6 +50,14 @@ fn tryCmd(name: []const u8, i: Word, cmd: w.Cmd, mrs: []const Word) void {
     }
 }
 
+/// One past the configuration's last system call number: -15 on one core,
+/// -17 in the SMP configuration (SysDebugSendIPI, SysDebugGetThreadAffinity).
+const first_unused_syscall: i64 = blk: {
+    var last: i64 = 0;
+    for (std.enums.values(api.syscall_t)) |v| last = @min(last, @intFromEnum(v));
+    break :blk last - 1;
+};
+
 fn neg(v: i64) Word {
     return @bitCast(v);
 }
@@ -63,7 +72,7 @@ pub fn run() void {
     tryCmd("divide by zero", 0, .div0, &.{});
 
     // Syscall numbers outside the defined range.
-    tryCmd("syscall -15", 0, .syscall, &.{ neg(-15), 1, 2 });
+    tryCmd(std.fmt.comptimePrint("syscall {d}", .{first_unused_syscall}), 0, .syscall, &.{ neg(first_unused_syscall), 1, 2 });
     tryCmd("syscall 1", 0, .syscall, &.{ 1, 1, 2 });
     tryCmd("syscall 1<<63", 0, .syscall, &.{ 1 << 63, 1, 2 });
     tryCmd("syscall -1<<31", 0, .syscall, &.{ neg(-1 << 31), 1, 2 });

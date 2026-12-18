@@ -27,6 +27,9 @@ const zig_only = [_][]const u8{
     // C's int and long, for the generated stubs.
     "int",
     "long",
+    // The build's SMP flag as a bool (sys.zig selects on it); C's autoconf
+    // defines it only when set.
+    "CONFIG_ENABLE_SMP_SUPPORT",
 };
 
 /// seL4_*/SEL4_* declarations of the C headers types.zig leaves out.
@@ -188,6 +191,8 @@ fn intValue(comptime v: anytype) ?comptime_int {
     return switch (@typeInfo(@TypeOf(v))) {
         .int, .comptime_int => v,
         .@"enum" => @backingInt(v),
+        // A C flag macro is 1 when defined.
+        .bool => @intFromBool(v),
         else => null,
     };
 }
@@ -378,7 +383,7 @@ const sys_headers = [_][]const u8{
 
 /// Functions the headers define only under configuration this build does
 /// not have, with the condition.
-const sys_absent = [_]struct { name: []const u8, why: []const u8 }{
+const sys_absent = [_]struct { name: []const u8, why: []const u8, present: bool = false }{
     .{ .name = "seL4_BenchmarkDumpAllThreadsUtilisation", .why = "CONFIG_ENABLE_BENCHMARKS" },
     .{ .name = "seL4_BenchmarkFinalizeLog", .why = "CONFIG_ENABLE_BENCHMARKS" },
     .{ .name = "seL4_BenchmarkFlushCaches", .why = "CONFIG_ENABLE_BENCHMARKS" },
@@ -392,7 +397,7 @@ const sys_absent = [_]struct { name: []const u8, why: []const u8 }{
     .{ .name = "seL4_CanPrintError", .why = "CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC" },
     .{ .name = "seL4_GetDebugError", .why = "CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC" },
     .{ .name = "seL4_SetPrintError", .why = "CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC" },
-    .{ .name = "seL4_DebugGetThreadAffinity", .why = "CONFIG_ENABLE_SMP_SUPPORT" },
+    .{ .name = "seL4_DebugGetThreadAffinity", .why = "CONFIG_ENABLE_SMP_SUPPORT", .present = z.CONFIG_ENABLE_SMP_SUPPORT },
     .{ .name = "seL4_DebugSendIPI", .why = "CONFIG_ENABLE_SMP_SUPPORT" },
     .{ .name = "seL4_DebugRun", .why = "CONFIG_DANGEROUS_CODE_INJECTION" },
     .{ .name = "seL4_NBSendRecv", .why = "CONFIG_KERNEL_MCS" },
@@ -449,13 +454,14 @@ test "sys.zig has every function upstream's headers define for this config" {
         inline for (comptime headerFunctions(h)) |name| {
             total += 1;
             const absent = comptime for (sys_absent) |a| {
-                if (std.mem.eql(u8, a.name, name)) break true;
+                if (std.mem.eql(u8, a.name, name)) break !a.present;
             } else false;
-            if (!absent and !@hasDecl(sys, name)) {
+            const has = comptime @hasDecl(sys, name) and @TypeOf(@field(sys, name)) != void;
+            if (!absent and !has) {
                 std.debug.print("sys.zig lacks {s}\n", .{name});
                 missing = true;
             }
-            if (absent and @hasDecl(sys, name)) {
+            if (absent and has) {
                 std.debug.print("{s} is listed absent but sys.zig has it\n", .{name});
                 missing = true;
             }

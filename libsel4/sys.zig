@@ -7,7 +7,8 @@
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
 // Configuration: non-MCS, CONFIG_SYSCALL (the `syscall` instruction),
-// CONFIG_PRINTING and CONFIG_DEBUG_BUILD on; no SMP, benchmarks, VT-x,
+// CONFIG_PRINTING and CONFIG_DEBUG_BUILD on; one core or several (M8's SMP
+// configuration, CONFIG_ENABLE_SMP_SUPPORT); no benchmarks, VT-x,
 // CONFIG_KERNEL_X86_DANGEROUS_MSR, CONFIG_DANGEROUS_CODE_INJECTION,
 // CONFIG_SET_TLS_BASE_SELF or CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC.
 // C names and semantics; C pointers that may be NULL are optional pointers.
@@ -425,6 +426,23 @@ pub fn seL4_DebugNameThread(tcb: seL4_CPtr, name: [*:0]const u8) void {
 
     x64_sys_send_recv(sysno(.SysDebugNameThread), tcb, &unused0, 0, &unused1, &unused2, &unused3, &unused4, &unused5, 0);
 }
+
+fn debugGetThreadAffinity(tcb: seL4_CPtr) seL4_Word {
+    var unused0: seL4_Word = 0;
+    var unused1: seL4_Word = 0;
+    var unused2: seL4_Word = 0;
+    var unused3: seL4_Word = 0;
+    var unused4: seL4_Word = 0;
+
+    var affinity: seL4_Word = 0;
+
+    x64_sys_send_recv(sysno(.SysDebugGetThreadAffinity), tcb, &affinity, 0, &unused0, &unused1, &unused2, &unused3, &unused4, 0);
+    return affinity;
+}
+
+/// With CONFIG_ENABLE_SMP_SUPPORT only; `void` without it (check.zig reads
+/// a `void` declaration as absent).
+pub const seL4_DebugGetThreadAffinity = if (types.CONFIG_ENABLE_SMP_SUPPORT) debugGetThreadAffinity else {};
 
 /// The receive half shared by seL4_Recv and seL4_NBRecv: message
 /// registers 0 to 3 go to the IPC buffer.

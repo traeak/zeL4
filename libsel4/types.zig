@@ -22,20 +22,26 @@
 
 const shared = @import("shared_types");
 const arch = @import("sel4_arch_types");
+/// The build's configuration (build/config.zig), one per configuration.
+const config = @import("sel4_config");
 
 // ---- configuration (build/config.zig; checked against autoconf.h) --------
 
 /// Non-MCS, x86_64 pc99, CONFIG_SYSCALL (the `syscall` instruction),
 /// CONFIG_HUGE_PAGE, CONFIG_HAVE_FPU, CONFIG_DEBUG_BUILD and CONFIG_PRINTING
-/// on; no IOMMU, VT-x, SMP, benchmarks, hardware debug API or
-/// CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC. These are the values the
-/// headers below depend on.
-pub const CONFIG_NUM_PRIORITIES = 256;
-pub const CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS = 230;
-pub const CONFIG_RETYPE_FAN_OUT_LIMIT = 256;
+/// on; no IOMMU, VT-x, benchmarks, hardware debug API or
+/// CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC; one core or, in the SMP
+/// configuration (M8), several. These are the values the headers below
+/// depend on.
+pub const CONFIG_NUM_PRIORITIES = config.num_priorities;
+pub const CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS = config.max_num_bootinfo_untyped_caps;
+pub const CONFIG_RETYPE_FAN_OUT_LIMIT = config.retype_fan_out_limit;
 /// x87 + SSE + AVX state (feature set 7).
-pub const CONFIG_XSAVE_SIZE = 832;
-pub const CONFIG_MAX_NUM_NODES = 1;
+pub const CONFIG_XSAVE_SIZE = config.xsave_size;
+pub const CONFIG_MAX_NUM_NODES = config.max_num_nodes;
+pub const CONFIG_NUM_DOMAINS = config.num_domains;
+pub const CONFIG_NUM_DOMAIN_SCHEDULES = config.num_domain_schedules;
+pub const CONFIG_ENABLE_SMP_SUPPORT = config.enable_smp_support;
 
 // ---- simple_types.h ------------------------------------------------------
 

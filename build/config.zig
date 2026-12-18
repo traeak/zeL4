@@ -134,6 +134,16 @@ pub const Config = struct {
     }
 };
 
+/// M8's SMP configuration: four cores. Upstream allows SMP only with one
+/// scheduling domain (KernelMaxNumNodes depends on KernelNumDomains being
+/// 1), which makes the domain schedule's size 2. Checked against
+/// .ref/build-smp (tools/ref/build.sh smp).
+pub const smp: Config = .{
+    .max_num_nodes = 4,
+    .num_domains = 1,
+    .num_domain_schedules = 2,
+};
+
 fn upper(comptime s: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(10000);

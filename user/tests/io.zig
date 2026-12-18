@@ -9,6 +9,7 @@ const c = @import("common.zig");
 const w = @import("workers.zig");
 const Word = sel4.Word;
 const Msg = sel4.Msg;
+const libsel4 = @import("sel4");
 const print = c.print;
 const expect = c.expect;
 const expectEq = c.expectEq;
@@ -130,20 +131,29 @@ pub fn run() void {
     expect("delete pit ports", sel4.cnodeDelete(root, pit, depth), sel4.NoError);
     expect("delete cmos ports", sel4.cnodeDelete(root, cmos, depth), sel4.NoError);
 
-    // Domains.
+    // Domains: 16 on one core; the SMP configuration has 1 (and 2 schedule
+    // entries), so the values below come from the configuration and the
+    // domain scheduler only runs with more than one domain.
+    const domains = libsel4.types.CONFIG_NUM_DOMAINS;
+    const schedules = libsel4.types.CONFIG_NUM_DOMAIN_SCHEDULES;
     const dom = sel4.CapDomain;
-    expect("domain set truncated", sel4.invoke(dom, .DomainSetSet, &.{1}, &.{}), sel4.TruncatedMessage);
-    expect("domain set 16", sel4.invoke(dom, .DomainSetSet, &.{16}, &.{w.tcbSlot(1)}), sel4.InvalidArgument);
-    expect("domain set non-tcb", sel4.invoke(dom, .DomainSetSet, &.{1}, &.{root}), sel4.InvalidArgument);
-    expect("domain set worker1", sel4.invoke(dom, .DomainSetSet, &.{3}, &.{w.tcbSlot(1)}), sel4.NoError);
+    expect("domain set truncated", sel4.invoke(dom, .DomainSetSet, &.{@min(1, domains - 1)}, &.{}), sel4.TruncatedMessage);
+    expect(std.fmt.comptimePrint("domain set {d}", .{domains}), sel4.invoke(dom, .DomainSetSet, &.{domains}, &.{w.tcbSlot(1)}), sel4.InvalidArgument);
+    expect("domain set non-tcb", sel4.invoke(dom, .DomainSetSet, &.{@min(1, domains - 1)}, &.{root}), sel4.InvalidArgument);
+    expect("domain set worker1", sel4.invoke(dom, .DomainSetSet, &.{@min(3, domains - 1)}, &.{w.tcbSlot(1)}), sel4.NoError);
     sel4.dumpScheduler();
     expect("domain set back", sel4.invoke(dom, .DomainSetSet, &.{0}, &.{w.tcbSlot(1)}), sel4.NoError);
     expect("schedule configure truncated", sel4.invoke(dom, .DomainScheduleConfigure, &.{ 0, 0 }, &.{}), sel4.TruncatedMessage);
     expect("schedule configure out of range", sel4.invoke(dom, .DomainScheduleConfigure, &.{ 100, 0, 10 }, &.{}), sel4.RangeError);
-    expect("schedule configure bad domain", sel4.invoke(dom, .DomainScheduleConfigure, &.{ 0, 16, 10 }, &.{}), sel4.RangeError);
-    expect("schedule set start beyond end", sel4.invoke(dom, .DomainScheduleSetStart, &.{5}, &.{}), sel4.InvalidArgument);
+    expect("schedule configure bad domain", sel4.invoke(dom, .DomainScheduleConfigure, &.{ 0, domains, 10 }, &.{}), sel4.RangeError);
+    // An end marker (entry 5 on one core, 1 in the SMP configuration).
+    expect("schedule set start beyond end", sel4.invoke(dom, .DomainScheduleSetStart, &.{@min(5, schedules - 1)}, &.{}), sel4.InvalidArgument);
     expect("domain bad label", sel4.invoke(dom, .CNodeCopy, &.{}, &.{}), sel4.IllegalOperation);
 
+    if (domains < 2) {
+        print("domain scheduler: one domain, not run\n", .{});
+        return;
+    }
     // Run the domain scheduler: two domains of 5 ticks each. worker0 moves
     // to domain 1 and can only run, and report, in domain 1's slot; the
     // root task can only take the report in domain 0's.

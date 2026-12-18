@@ -12,7 +12,10 @@
 # machine. With "bench" or "bench-fastpath", the unpatched source without
 # CONFIG_DEBUG_BUILD (printing kept), with the IPC fastpath off or on, in
 # <out-dir>/build-bench or <out-dir>/build-bench-fastpath, for the IPC
-# benchmark (zig build bench-ipc);
+# benchmark (zig build bench-ipc). With "smp", the unpatched source for
+# four cores (CONFIG_MAX_NUM_NODES=4; upstream allows SMP only with one
+# scheduling domain, so CONFIG_NUM_DOMAINS=1) in <out-dir>/build-smp, with
+# its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8);
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -23,6 +26,9 @@ out=$2
 variant=${3:-}
 debug=ON
 fastpath=OFF
+nodes=1
+domains=16
+oracle="$out/oracle"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build="$out/build"
@@ -52,6 +58,11 @@ elif [ "$variant" = bench ] || [ "$variant" = bench-fastpath ]; then
     debug=OFF
     [ "$variant" = bench-fastpath ] && fastpath=ON
     build="$out/build-$variant"
+elif [ "$variant" = smp ]; then
+    nodes=4
+    domains=1
+    build="$out/build-smp"
+    oracle="$out/oracle-smp"
 elif [ -n "$variant" ]; then
     echo "build.sh: unknown variant '$variant'" >&2
     exit 2
@@ -78,25 +89,35 @@ cmake -S "$src" -B "$build" -G Ninja \
         -DKernelSupportPCID=OFF \
         -DKernelSkimWindow=OFF \
         -DKernelIOMMU=OFF \
-        -DKernelMaxNumNodes=1 \
+        -DKernelMaxNumNodes=$nodes \
+        -DKernelNumDomains=$domains \
         -DKernelRootCNodeSizeBits=13 \
         -DKernelMaxNumBootinfoUntypedCaps=230 \
         -DKernelXSave=XSAVEOPT \
         -DKernelXSaveFeatureSet=7 \
         -DKernelXSaveSize=832 >/dev/null
+# libsel4's generated headers, which test-libsel4 and test-stubs read, are
+# built explicitly: kernel.elf does not need them.
 ninja -C "$build" kernel.elf \
     libsel4/include/sel4/shared_types.pbf \
-    libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types.pbf >/dev/null
+    libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types.pbf \
+    libsel4/include/sel4/shared_types_gen.h \
+    libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/types_gen.h \
+    libsel4/include/sel4/syscall.h \
+    libsel4/include/sel4/invocation.h \
+    libsel4/arch_include/x86/sel4/arch/invocation.h \
+    libsel4/sel4_arch_include/x86_64/sel4/sel4_arch/invocation.h \
+    libsel4/include/interfaces/sel4_client.h >/dev/null
 
 # The generator oracles come from the unpatched build only.
-[ -n "$variant" ] && exit 0
+[ -n "$variant" ] && [ "$variant" != smp ] && exit 0
 
 # Oracles for zeL4's generators, in <out-dir>/oracle: unpruned bitfield headers
 # (the kernel build prunes unused accessors), the preprocessed .bf inputs, and
 # the build's record of its config. tools/idlgen's oracle is the build's own
 # gen_headers/ directory.
-b="$out/build"
-o="$out/oracle"
+b="$build"
+o="$oracle"
 mkdir -p "$o"
 bf() { # <environment> <preprocessed .bf> <name>
     cp "$b/$2" "$o/$3.pbf"

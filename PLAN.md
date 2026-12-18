@@ -1333,6 +1333,94 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
+*Status: in progress (started 2026-12-17); steps 0, 1 and 2 done.* Upstream's x86_64
+SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
+`src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
+`ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
+`thread.c`, `tcb.c`, `syscall.c`, `statedata.h`, `c_traps.c`,
+`boot.c`, `vspace.c`). The single-core configuration stays the default,
+and every existing step must pass unchanged after each step below.
+
+Steps:
+0. **Baseline.** *Done (2026-12-17).* The full matrix on HEAD (`90300a6`)
+   before any M8 change passes (7.4, 6.9, 25.3, 11.0 min).
+1. **SMP reference configuration.** *Done (2026-12-17).* `tools/ref/build.sh
+   smp` builds the unpatched source with `KernelMaxNumNodes=4` and
+   `KernelNumDomains=1` (upstream allows SMP only with one domain; with
+   more, `KernelMaxNumNodes` is silently left at 1), so
+   `CONFIG_NUM_DOMAIN_SCHEDULES` becomes 2, into `.ref/build-smp`, with
+   generator oracles in `.ref/oracle-smp`. Its config differs from the
+   single-core one only in `MAX_NUM_NODES`, `ENABLE_SMP_SUPPORT`,
+   `NUM_DOMAINS` and `NUM_DOMAIN_SCHEDULES`. With `-smp 4` it prints a
+   "Starting node #N with APIC ID N" line for each other core after the
+   reserved regions. `stub` and `bidump` (no invocations: the SMP
+   configuration adds `TCBSetAffinity`, which shifts every later
+   invocation label, so the other root tasks need an SMP libsel4 first) on
+   the four CPU models, KVM and TCG, three runs each: the repeats are
+   identical, and the models differ only as on one core (firmware memory
+   map entries, CPU warnings).
+2. **Two configurations in the build.** *Done (2026-12-17).*
+   - `build.zig`'s `configure()` makes, per configuration, the generated
+     code (bitfields, syscall numbers, invocation labels, stubs), libsel4
+     and the root tasks: `up` (the default, used by every existing step)
+     and `smp` (`zconfig.smp`: 4 nodes, 1 domain, 2 domain schedule
+     entries; root tasks named `*-roottask-smp`). `test-bfgen`,
+     `test-idlgen`, `test-stubs`, `test-libsel4` and `test-config` run
+     for both, against `.ref/build`/`.ref/oracle` and
+     `.ref/build-smp`/`.ref/oracle-smp` (`zig build ref-smp`);
+     `check-style` reads both configurations' generated code. Planted:
+     `max_num_nodes = 2` in the SMP preset fails `config-check smp`.
+   - libsel4 takes its configuration from the build (`sel4_config`):
+     `types.zig`'s `CONFIG_*` constants (now also `CONFIG_NUM_DOMAINS`,
+     `CONFIG_NUM_DOMAIN_SCHEDULES`, `CONFIG_ENABLE_SMP_SUPPORT`), and
+     `sys.zig`'s `seL4_DebugGetThreadAffinity`, which is `void` without
+     SMP (`check.zig` reads a `void` declaration as absent, and compares
+     a Zig bool with C's 1).
+   - `tools/ref/build.sh` now builds libsel4's generated headers
+     (`sel4_client.h`, `invocation.h`, `syscall.h`, `types_gen.h`,
+     `shared_types_gen.h`) explicitly. `.ref/build` only had them from an
+     earlier run, so a fresh checkout would have failed `test-libsel4` and
+     `test-stubs`.
+   - `user/tests` read two things from the configuration instead of
+     assuming one core's: the domain count (1 under SMP; the domain
+     scheduler run needs two and is skipped with a line saying so) and the
+     first unused system call number (-15, or -17 with SMP's
+     `SysDebugSendIPI` and `SysDebugGetThreadAffinity`; upstream's x86
+     `SysDebugSendIPI` halts the kernel). Their output on one core is
+     unchanged.
+   - `zig build test-ref-smp`: each SMP root task on the SMP reference with
+     `-smp 2`, `4` and `8` on the four CPU models; passes under KVM and
+     TCG. `tests` and `hello` with `-smp 4`, three runs on each model
+     and accelerator: the repeats are identical; between accelerators only
+     RFLAGS in two register dumps differs (0xa07 under KVM, 0xa87 under
+     TCG), as kernels are only compared on one accelerator.
+   - The trampoline page (`BOOT_NODE_PADDR`, 0x1000) is in OVMF's first
+     usable region (`[0, 0xa0000)`). Upstream also checks it against
+     Multiboot's `mem_lower`, which Multiboot 2 boots must supply (step 8).
+3. **Node state.** `NODE_STATE` and `ARCH_NODE_STATE` as accessors of
+   `ksSMP[cpu]`, with no change on one core (the single-core boot logs stay
+   identical).
+4. **Per-core entry and data.** `node_info` and the `%gs`-based trap entry
+   (`swapgs`), per-core kernel and IRQ stacks, `getCurrentCPUIndex`, and
+   the layout constants that change under SMP (read from `hardware.h`).
+5. **Lock and IPIs.** The CLH lock (its acquire loop serves IPIs while it
+   spins), `NODE_LOCK` on every kernel entry, remote calls and the IPI
+   vectors. Shared state that upstream marks `volatile` or reaches with
+   `__atomic` uses atomics or volatile pointers.
+6. **Starting the other cores.** `boot_cpu_start` (16-bit code copied to
+   `BOOT_NODE_PADDR`, under 0x400 bytes), `smp_sys.c` (INIT/SIPI,
+   `boot_node`), the TLB bitmap.
+7. **The rest.** Affinity (`TCBSetAffinity`) and migration, remote stalls,
+   FPU ownership across cores, TLB shootdowns, and the remaining
+   `ENABLE_SMP_SUPPORT` sites.
+8. **Checks.** Every root task on both SMP kernels with `bootlog-diff`, at
+   `-smp` below, at and above the node limit; a new root task using
+   `SetAffinity` (one thread prints); sel4test built for the SMP
+   configuration, its multicore tests repeated on the reference first; the
+   GRUB/UEFI steps; a planted bug for each new check.
+9. **Hardware.** The Ryzen 5 3600 (6 cores, 12 threads; 4 nodes at first,
+   so its other APICs are "Not recording this APIC").
+
 **M9. IOMMU.** AMD-Vi (new code) first, since both test machines are AMD;
 then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,

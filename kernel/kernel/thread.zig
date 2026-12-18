@@ -23,6 +23,7 @@ const fpu = @import("../machine/fpu.zig");
 const arch = @import("../arch/x86/kernel/thread.zig");
 const sd = @import("../arch/x86/model/statedata.zig");
 const vspace = @import("../arch/x86/kernel/vspace.zig");
+const ipi = @import("../smp/ipi.zig");
 
 const tcb_t = st.tcb_t;
 const word_t = t.word_t;
@@ -309,6 +310,10 @@ pub fn schedule() void {
         }
     }
     ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ResumeCurrentThread;
+    if (config.enable_smp_support) {
+        ipi.doMaskReschedule(sd.ARCH_NODE_STATE().ipiReschedulePending);
+        sd.ARCH_NODE_STATE().ipiReschedulePending = 0;
+    }
 }
 
 pub fn chooseThread() void {

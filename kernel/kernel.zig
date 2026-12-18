@@ -79,9 +79,19 @@ const all_files = .{
     @import("types.zig"),
 };
 
+/// Files that only the SMP configuration uses.
+const smp_files = if (config.enable_smp_support) .{
+    @import("arch/x86/64/model/smp.zig"),
+    @import("arch/x86/64/smp/ipi.zig"),
+    @import("arch/x86/model/smp.zig"),
+    @import("arch/x86/smp/ipi.zig"),
+    @import("smp/ipi.zig"),
+    @import("smp/lock.zig"),
+} else .{};
+
 comptime {
     @setEvalBranchQuota(100000);
-    for (all_files) |file| {
+    for (all_files ++ smp_files) |file| {
         for (std.meta.declarations(file)) |name| {
             const T = @TypeOf(@field(file, name));
             switch (@typeInfo(T)) {

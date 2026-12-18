@@ -12,6 +12,7 @@ const io = @import("../../../machine/io.zig");
 const hw = @import("../../../plat/pc99/hardware.zig");
 const pit = @import("../../../plat/pc99/pit.zig");
 const m = @import("../machine.zig");
+const smp = @import("../64/model/smp.zig");
 
 comptime {
     if (!config.xapic) @compileError("only xAPIC mode is ported");
@@ -23,6 +24,8 @@ pub const APIC_VERSION = 0x030;
 pub const APIC_EOI = 0x0B0;
 pub const APIC_SVR = 0x0F0;
 pub const APIC_IRR_BASE = 0x200;
+pub const APIC_ICR1 = 0x300;
+pub const APIC_ICR2 = 0x310;
 pub const APIC_LVT_TIMER = 0x320;
 pub const APIC_LVT_LINT0 = 0x350;
 pub const APIC_LVT_LINT1 = 0x360;
@@ -36,6 +39,16 @@ pub fn apic_read_reg(reg: t.word_t) u32 {
 
 pub fn apic_write_reg(reg: t.word_t, val: u32) void {
     @as(*volatile u32, @ptrFromInt(hw.PPTR_APIC + reg)).* = val;
+}
+
+pub fn apic_write_icr(high: u32, low: u32) void {
+    apic_write_reg(APIC_ICR2, high);
+    apic_write_reg(APIC_ICR1, low);
+}
+
+/// IPI_ICR_BARRIER: a compiler barrier in xAPIC mode.
+pub inline fn IPI_MEM_BARRIER() void {
+    asm volatile ("" ::: .{ .memory = true });
 }
 
 fn apic_measure_freq() u32 {
@@ -136,6 +149,32 @@ pub fn apic_init(mask_legacy_irqs: bool) bool {
 pub fn apic_ack_active_interrupt() void {
     apic_write_reg(APIC_EOI, 0);
 }
+
+/// `vector` is the interrupt vector (upstream's irq_t parameter).
+pub fn apic_send_ipi_core(vector: t.word_t, cpu_id: smp.cpu_id_t) void {
+    // wait till we can send an IPI
+    while (true) {
+        const icr1: s.apic_icr1_t = .{ .words = .{apic_read_reg(APIC_ICR1)} };
+        if (icr1.get_delivery_status() == 0) break;
+    }
+
+    apic_write_icr(
+        s.apic_icr2_t.new(
+            @intCast(cpu_id), // dest
+        ).words[0],
+        s.apic_icr1_t.new(
+            0, // dest_shorthand
+            0, // trigger_mode
+            0, // level
+            0, // delivery_status
+            0, // dest_mode
+            0, // delivery_mode
+            @intCast(vector), // vector
+        ).words[0],
+    );
+}
+
+pub const ipi_send_target = apic_send_ipi_core;
 
 pub fn apic_is_interrupt_pending() bool {
     // read 256-bit register: each 32-bit word is 16 byte aligned

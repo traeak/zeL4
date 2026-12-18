@@ -9,7 +9,7 @@
 // syscall MSRs, the initial thread's address space), user address spaces
 // (lookups, mapping invocations, ASIDs, VM faults) and, as with setCurrentCR3,
 // the TLB inlines of include/arch/x86/arch/64/mode/machine.h and the
-// non-SMP tlb.h headers. Also include/arch/x86/arch/kernel/vspace.h and
+// tlb.h headers. Also include/arch/x86/arch/kernel/vspace.h and
 // include/arch/x86/arch/64/mode/kernel/vspace.h. No PCID, no SKIM window.
 
 const std = @import("std");
@@ -24,6 +24,8 @@ const kboot = @import("../../../kernel/boot.zig");
 const apic = @import("apic.zig");
 const fbcon = @import("../../../plat/pc99/fbcon.zig");
 const traps = @import("../64/traps.zig");
+const ipi = @import("../smp/ipi.zig");
+const mode_ipi = @import("../64/smp/ipi.zig");
 
 comptime {
     if (!config.huge_page) @compileError("only the 1 GiB kernel window (CONFIG_HUGE_PAGE) is ported");
@@ -775,36 +777,37 @@ pub fn invalidateLocalASID(vspace: *vspace_root_t, asid: asid_t) void {
     invalidateLocalPCID(INVPCID_TYPE_SINGLE, 0, asid);
 }
 
-// tlb.h: `mask` selects remote cores for shootdowns, which only exist with SMP.
+// tlb.h: `mask` selects remote cores for shootdowns, which only exist with
+// SMP. Every caller still passes 0 (the TLB bitmap: M8 steps 6 and 7).
 
 pub fn invalidatePageStructureCacheASID(root: t.paddr_t, asid: asid_t, mask: t.word_t) void {
-    _ = mask;
     invalidateLocalPageStructureCacheASID(root, asid);
+    if (config.enable_smp_support) ipi.doRemoteInvalidatePageStructureCacheASID(root, asid, mask);
 }
 
 pub fn invalidateTranslationSingle(vptr: t.vptr_t, mask: t.word_t) void {
-    _ = mask;
     invalidateLocalTranslationSingle(vptr);
+    if (config.enable_smp_support) ipi.doRemoteInvalidateTranslationSingle(vptr, mask);
 }
 
 pub fn invalidateTranslationSingleASID(vptr: t.vptr_t, asid: asid_t, mask: t.word_t) void {
-    _ = mask;
     invalidateLocalTranslationSingleASID(vptr, asid);
+    if (config.enable_smp_support) ipi.doRemoteInvalidateTranslationSingleASID(vptr, asid, mask);
 }
 
 pub fn invalidateTranslationAll(mask: t.word_t) void {
-    _ = mask;
     m.invalidateLocalTranslationAll();
+    if (config.enable_smp_support) ipi.doRemoteInvalidateTranslationAll(mask);
 }
 
 pub fn invalidatePCID(type_: t.word_t, vaddr: t.word_t, asid: asid_t, mask: t.word_t) void {
-    _ = mask;
     invalidateLocalPCID(type_, vaddr, asid);
+    if (config.enable_smp_support) mode_ipi.doRemoteInvalidatePCID(type_, vaddr, asid, mask);
 }
 
 pub fn invalidateASID(vspace: *vspace_root_t, asid: asid_t, mask: t.word_t) void {
-    _ = mask;
     invalidateLocalASID(vspace, asid);
+    if (config.enable_smp_support) mode_ipi.doRemoteInvalidateASID(vspace, asid, mask);
 }
 
 // ---- include/arch/x86/arch/kernel/vspace.h ----

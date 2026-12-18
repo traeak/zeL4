@@ -150,7 +150,7 @@ pub export var x64KSIRQStack: [config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t
 // ---- per-node state (ARCH_NODE_STATE, MODE_NODE_STATE) ----
 //
 // In ksSMP[core].cpu (model/statedata.zig), as upstream's archNodeState_t
-// and modeNodeState_t. ipiReschedulePending (SMP) comes with the IPIs.
+// and modeNodeState_t.
 
 pub const modeNodeState_t = extern struct {
     x64KSCurrentCR3: s.cr3_t,
@@ -161,6 +161,8 @@ pub const archNodeState_t = extern struct {
     /// so this struct's layout differs from upstream's.
     x86KScurInterrupt: i64,
     x86KSPendingInterrupt: i64,
+    /// Bitmask of all cores should receive the reschedule IPI (SMP only)
+    ipiReschedulePending: if (config.enable_smp_support) t.word_t else [0]t.word_t,
     x86KSCurrentFSBase: t.word_t,
     x86KSCurrentGSBase: t.word_t,
     /// Where a GP fault in x86_rdmsr_safe returns to (0: not in one).
@@ -171,6 +173,7 @@ pub const archNodeState_t = extern struct {
 pub const archNodeState_init: archNodeState_t = .{
     .x86KScurInterrupt = hw.int_invalid,
     .x86KSPendingInterrupt = hw.int_invalid,
+    .ipiReschedulePending = if (config.enable_smp_support) 0 else .{},
     .x86KSCurrentFSBase = 0,
     .x86KSCurrentGSBase = 0,
     .x86KSGPExceptReturnTo = 0,

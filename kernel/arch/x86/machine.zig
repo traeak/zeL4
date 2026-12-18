@@ -307,6 +307,10 @@ pub inline fn x86_mfence() void {
     asm volatile ("mfence" ::: .{ .memory = true });
 }
 
+pub inline fn arch_pause() void {
+    asm volatile ("pause");
+}
+
 pub inline fn swapgs() void {
     asm volatile ("swapgs" ::: .{ .memory = true });
 }

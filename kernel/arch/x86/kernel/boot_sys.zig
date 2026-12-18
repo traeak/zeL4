@@ -51,6 +51,7 @@ const sel4 = @import("../../../api/sel4.zig");
 const ks = @import("../../../model/statedata.zig");
 const smp = @import("../64/model/smp.zig");
 const thread = @import("../../../kernel/thread.zig");
+const lock = @import("../../../smp/lock.zig");
 
 extern const _start: u8;
 extern const ki_end: u8;
@@ -356,6 +357,12 @@ fn try_boot_sys() bool {
 
     if (config.irq_ioapic) ioapic.ioapic_init(1, &boot_state.cpus, boot_state.num_ioapic);
 
+    if (config.enable_smp_support) lock.clh_lock_init();
+    // (start_boot_aps: M8 step 6)
+
+    // grab BKL before leaving the kernel
+    lock.NODE_LOCK_SYS();
+
     io.printf("Booting all finished, dropped to user space\n", .{});
     return true;
 }
@@ -545,6 +552,7 @@ export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     statedata.ARCH_NODE_STATE().x86KScurInterrupt = hw.int_invalid;
     statedata.ARCH_NODE_STATE().x86KSPendingInterrupt = hw.int_invalid;
 
+    lock.assertHeld();
     thread.schedule();
     thread.activateThread();
 }

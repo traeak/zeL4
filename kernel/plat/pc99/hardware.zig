@@ -45,6 +45,9 @@ pub const int_irq_user_min = IRQ_INT_OFFSET + PIC_IRQ_LINES;
 pub const int_irq_user_max = 155;
 pub const int_iommu = 156;
 pub const int_timer = 157;
+pub const int_remote_call_ipi = 158; // SMP only
+pub const int_reschedule_ipi = 159; // SMP only
+/// int_reschedule_ipi with SMP, else int_timer.
 pub const int_irq_max = if (config.enable_smp_support) 159 else 157;
 pub const int_trap_min = int_irq_max + 1;
 pub const int_trap_max = 254;
@@ -58,6 +61,8 @@ pub const irq_user_min = int_irq_user_min - IRQ_INT_OFFSET;
 pub const irq_user_max = int_irq_user_max - IRQ_INT_OFFSET;
 pub const irq_iommu = int_iommu - IRQ_INT_OFFSET;
 pub const irq_timer = int_timer - IRQ_INT_OFFSET;
+pub const irq_remote_call_ipi = int_remote_call_ipi - IRQ_INT_OFFSET; // SMP only
+pub const irq_reschedule_ipi = int_reschedule_ipi - IRQ_INT_OFFSET; // SMP only
 pub const maxIRQ = int_irq_max - IRQ_INT_OFFSET;
 pub const irqInvalid: t.word_t = 0xff;
 

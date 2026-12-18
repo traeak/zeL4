@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 4 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 5 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1496,7 +1496,57 @@ Steps:
 5. **Lock and IPIs.** The CLH lock (its acquire loop serves IPIs while it
    spins), `NODE_LOCK` on every kernel entry, remote calls and the IPI
    vectors. Shared state that upstream marks `volatile` or reaches with
-   `__atomic` uses atomics or volatile pointers.
+   `__atomic` uses atomics or volatile pointers. *Done (2026-12-18).*
+   - `kernel/smp/lock.zig` (`smp/lock.h`, `lock.c`), `kernel/smp/ipi.zig`
+     (`smp/ipi.h`, `ipi.c`), `kernel/arch/x86/smp/ipi.zig` and
+     `kernel/arch/x86/64/smp/ipi.zig` (remote calls),
+     `kernel/arch/x86/model/smp.zig` (`cpu_mapping`), `apic_send_ipi_core`.
+     Layouts and call numbers equal the reference's (gdb `ptype /o` of
+     `clh_lock_t`, `clh_node_t`, `ipi_state_t` and both call enums).
+   - Wired in: the lock in `c_handle_interrupt` (not for the remote call
+     vector), `c_handle_syscall`, `restore_user_context` and
+     `try_boot_sys`; vectors 158 and 159 as `IRQIPI`;
+     `ipiReschedulePending`, sent at the end of `schedule`; the `tlb.h`
+     wrappers' remote halves (every mask is still 0); `SysDebugSendIPI`,
+     which on x86 prints an error and halts.
+   - The lock and barrier words are atomic loads and stores with the
+     ordering of upstream's fences.
+   - Difference from upstream: `handleIPI` tests this core's IPI flag
+     before it reads the remote call and its arguments. Upstream reads them
+     first and tests the flag in `handleRemoteCall`. A spurious interrupt
+     (its call was already served while waiting for the lock) is handled
+     without the lock, so another core can start a new call between the two;
+     this core would then run the old call and acknowledge the new one, such
+     as a TLB shootdown. With upstream's order the contention test below
+     fails in every run.
+   - zeL4 only: `lock.assertHeld()` in `slowpath`, `c_handle_interrupt`
+     and `boot_sys`. `NODE_UNLOCK_IF_HELD` accepts a lock that was never
+     taken, so a missing acquire would otherwise show only as a race.
+   - Plants, each failing the `tests` root task on the SMP kernel at
+     `-smp 1`: no unlock on exit, and no `myreq = watch` (both hang); no
+     lock in the system call entry, in the interrupt entry or at the end of
+     boot; no `clh_lock_init`.
+   - Temporary checks, not in the build. (a) At boot the core sent itself
+     each remote call except the stall, and a reschedule, through the APIC:
+     both vectors arrive, each handler runs, the flag and barrier end right,
+     and the tests still pass. (b) `lock.zig` and `ipi.zig` in a host
+     program, four threads with their own GS base, the APIC write left out:
+     1.2 million contended acquisitions with 150,000 remote calls, three
+     runs each in Debug and ReleaseSafe, keep exclusion and every call's
+     arguments. A core that does not wait for the lock fails it.
+   - On one core in ReleaseSafe the kernel's code is the same as at
+     `9b72f15` except `userError` line numbers and padding.
+   - The full matrix passes, `test-ref-smp` and `test-bootlog-smp1`
+     included (7.7, 8.1, 24.1, 11.9 min).
+   - Not tested until step 6 starts other cores: IPIs between cores, and
+     `ipiStallCoreCallback` on either path.
+   - To check in step 7: upstream saves the user's FS and GS bases in
+     `c_entry_hook`, after taking the lock. A thread stalled while its
+     system call waits for the lock never gets there, so a base it changed
+     with `wrfsbase` since its last kernel entry looks lost.
+   - Left for step 7: `remoteQueueUpdate`, `remoteTCBStall`,
+     `switchFpuOwner` on another core, `migrateTCB`,
+     `SysDebugGetThreadAffinity`.
 6. **Starting the other cores.** `boot_cpu_start` (16-bit code copied to
    `BOOT_NODE_PADDR`, under 0x400 bytes), `smp_sys.c` (INIT/SIPI,
    `boot_node`), the TLB bitmap.

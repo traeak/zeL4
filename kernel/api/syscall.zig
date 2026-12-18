@@ -28,6 +28,7 @@ const thread = @import("../kernel/thread.zig");
 const cspace = @import("../kernel/cspace.zig");
 const faulthandler = @import("../kernel/faulthandler.zig");
 const f = @import("failures.zig");
+const ipi = @import("../smp/ipi.zig");
 
 comptime {
     if (config.kernel_mcs) @compileError("MCS system calls are not ported");
@@ -83,8 +84,9 @@ pub fn handleInterruptEntry() f.exception_t {
 /// debug calls in debug builds.
 pub fn handleUnknownSyscall(w: word_t) f.exception_t {
     if (config.enable_smp_support) {
-        if (w == sysWord(.SysDebugSendIPI) or w == sysWord(.SysDebugGetThreadAffinity))
-            @panic("SMP debug syscalls are not ported yet (M8 step 7)");
+        if (w == sysWord(.SysDebugGetThreadAffinity))
+            @panic("SysDebugGetThreadAffinity is not ported yet (M8 step 7)");
+        if (config.debug_build and w == sysWord(.SysDebugSendIPI)) return ipi.handle_SysDebugSendIPI();
     }
     if (config.printing) {
         if (w == sysWord(.SysDebugPutChar)) {

@@ -83,6 +83,8 @@ fn init_irqs(root_cnode_cap: st.cap_t) void {
     while (i <= hw.maxIRQ) : (i += 1) {
         if (i == hw.irq_timer) {
             interrupt.setIRQState(st.IRQTimer, i);
+        } else if (config.enable_smp_support and (i == hw.irq_remote_call_ipi or i == hw.irq_reschedule_ipi)) {
+            interrupt.setIRQState(st.IRQIPI, i);
         } else if (config.iommu and i == hw.irq_iommu) {
             interrupt.setIRQState(st.IRQReserved, i);
         } else if (i == 2 and !config.irq_ioapic) {

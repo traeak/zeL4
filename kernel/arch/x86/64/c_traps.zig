@@ -23,9 +23,12 @@ const api = @import("api");
 const shared = @import("shared_types");
 const m = @import("../machine.zig");
 const smp = @import("model/smp.zig");
+const lock = @import("../../../smp/lock.zig");
 
 export fn c_nested_interrupt(i: i32) callconv(.c) void {
-    // Not a real entry point: just record the IRQ and return.
+    // This is not a real entry point, so we do not grab locks or
+    // run c_entry/exit_hooks, since this occurs only if we're already
+    // running inside the kernel. Just record the irq and return
     std.debug.assert(sd.ARCH_NODE_STATE().x86KSPendingInterrupt == hw.int_invalid);
     sd.ARCH_NODE_STATE().x86KSPendingInterrupt = i;
 }
@@ -52,7 +55,12 @@ comptime {
 }
 
 export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
+    // Only grab the lock if we are not handling 'int_remote_call_ipi' interrupt
+    // also flag this lock as IRQ lock if handling the irq interrupts.
+    lock.NODE_LOCK_IF(i != hw.int_remote_call_ipi, hw.int_irq_min <= i and i <= hw.int_irq_max);
+
     c_entry_hook();
+    if (i != hw.int_remote_call_ipi) lock.assertHeld();
     const cur = ks.NODE_STATE().ksCurThread;
     if (i == hw.int_page_fault) {
         // Error code is in Error. Pull out bit 4, which is whether it was
@@ -115,6 +123,7 @@ fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_
 /// `sys` is a syscall_t, a word (seL4 compares it as unsigned against
 /// SYSCALL_MIN/MAX, the same range as these signed comparisons).
 fn slowpath(sys: i64) noreturn {
+    lock.assertHeld();
     // check for undefined syscall
     if (sys < api.SYSCALL_MIN or api.SYSCALL_MAX < sys) {
         // ksKernelEntry.word is already the syscall number
@@ -132,7 +141,12 @@ fn slowpath(sys: i64) noreturn {
 export fn c_handle_syscall(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) callconv(.c) noreturn {
     const cur = ks.NODE_STATE().ksCurThread;
     // syscall leaves NextIP after the instruction; FaultIP is the instruction.
+    // Must happen before NODE_LOCK_SYS so that lock exit via IPI stall restores
+    // the correct program counter.
     sd.setRegister(cur, sd.FaultIP, sd.getRegister(cur, sd.NextIP) - 2);
+
+    lock.NODE_LOCK_SYS();
+
     c_entry_hook();
     if (config.debug_build) {
         benchmark_debug_syscall_start(cptr, msgInfo, sys);
@@ -191,9 +205,12 @@ const iret_stack = if (config.enable_smp_support)
 else
     "leaq x64KSIRQStack + 8, %%rsp\n";
 
-export fn restore_user_context() callconv(.c) noreturn {
+pub export fn restore_user_context() callconv(.c) noreturn {
     stack.checkCanary(ks.CURRENT_CPU_INDEX());
     c_exit_hook();
+
+    lock.NODE_UNLOCK_IF_HELD();
+
     // If an interrupt arrived while in the kernel, enter it again now.
     if (sd.ARCH_NODE_STATE().x86KSPendingInterrupt != hw.int_invalid) {
         const i = irq.servicePendingIRQ();

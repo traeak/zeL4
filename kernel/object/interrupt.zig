@@ -23,6 +23,7 @@ const syscall = @import("../api/syscall.zig");
 const cnode = @import("cnode.zig");
 const tcbo = @import("tcb.zig");
 const notification = @import("notification.zig");
+const ipi = @import("../smp/ipi.zig");
 const arch_interrupt = @import("../arch/x86/object/interrupt.zig");
 
 const irq_t = irq.irq_t;
@@ -191,7 +192,12 @@ pub fn handleInterrupt(irq_v: irq_t) void {
             irq.maskInterrupt(true, irq_v);
             if (config.irq_reporting) io.printf("Received disabled IRQ: {d}\n", .{irq_v});
         },
-        else => @panic("Invalid IRQ state"),
+        else => |state| {
+            // IRQIPI exists only with SMP; without it IRQReserved has its value.
+            if (config.enable_smp_support and state == st.IRQIPI) {
+                ipi.handleIPI(irq_v, true);
+            } else @panic("Invalid IRQ state");
+        },
     }
     // Every interrupt is acked, even an inactive one.
     irq.ackInterrupt(irq_v);

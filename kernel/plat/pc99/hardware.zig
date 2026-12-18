@@ -13,6 +13,20 @@ pub const USER_TOP: t.word_t = 0x7FFFFFFFFFFF;
 pub const PADDR_BASE: t.paddr_t = 0x00000000;
 pub const PPTR_BASE: t.pptr_t = 0xffffff8000000000;
 pub const PPTR_TOP: t.pptr_t = 0xffffffff80000000;
+
+/// Below the main kernel window we have any slots for the TLB bitmap
+/// (include/arch/x86/arch/kernel/tlb_bitmap_defs.h; none without SMP).
+pub const TLBBITMAP_ENTRIES_PER_ROOT = t.seL4_WordBits - 1;
+pub const TLBBITMAP_ROOT_ENTRIES = if (config.enable_smp_support) (config.max_num_nodes - 1) / TLBBITMAP_ENTRIES_PER_ROOT + 1 else 0;
+pub const TLBBITMAP_PML4_RESERVED: t.word_t = TLBBITMAP_ROOT_ENTRIES * t.BIT(t.PML4_INDEX_OFFSET);
+pub const TLBBITMAP_PPTR: t.pptr_t = PPTR_BASE - TLBBITMAP_PML4_RESERVED;
+
+comptime {
+    // ensure the user top and tlb bitmap do not overlap if multicore
+    if (config.enable_smp_support and t.GET_PML4_INDEX(USER_TOP) == t.GET_PML4_INDEX(TLBBITMAP_PPTR))
+        @compileError("user_top_tlbbitmap_no_overlap");
+}
+
 pub const KERNEL_ELF_PADDR_BASE: t.paddr_t = 0x00100000;
 pub const KERNEL_ELF_BASE: t.pptr_t = PPTR_TOP + KERNEL_ELF_PADDR_BASE;
 pub const KDEV_BASE: t.pptr_t = 0xffffffffc0000000;

@@ -283,7 +283,7 @@ pub fn init_sys_state(
 
     // create the initial thread
     const initial = kboot.create_initial_thread(root_cnode_cap, it_vspace_cap, ui_info.v_entry, bi_frame_vptr, ipcbuf_vptr, ipcbuf_cap) orelse return false;
-    kboot.init_core_state(initial);
+    kboot.init_core_state(st.TCB_REF(initial));
 
     // No IOMMU: the bootinfo says so.
     kboot.ndks_boot.bi_frame.numIOPTLevels = @bitCast(@as(t.sword_t, -1));

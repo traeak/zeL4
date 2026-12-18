@@ -24,7 +24,7 @@
 //
 // Not ported yet, with a loud failure where reachable:
 //   - VBE information for the bootinfo frame (Multiboot 1 graphics modes)
-//   - SMP (M8), IOMMU/DMAR (M9)
+//   - IOMMU/DMAR (M9)
 
 const std = @import("std");
 const config = @import("config");
@@ -52,6 +52,7 @@ const ks = @import("../../../model/statedata.zig");
 const smp = @import("../64/model/smp.zig");
 const thread = @import("../../../kernel/thread.zig");
 const lock = @import("../../../smp/lock.zig");
+const smp_sys = @import("smp_sys.zig");
 
 extern const _start: u8;
 extern const ki_end: u8;
@@ -289,7 +290,7 @@ fn try_boot_sys() bool {
 
     if (config.enable_smp_support) {
         // copy boot code for APs to lower memory to run in real mode
-        // (copy_boot_code_aps: M8 step 6)
+        if (!smp_sys.copy_boot_code_aps(boot_state.mem_lower)) return false;
         // Initialize any kernel TLS
         smp.mode_init_tls(0);
     }
@@ -357,8 +358,9 @@ fn try_boot_sys() bool {
 
     if (config.irq_ioapic) ioapic.ioapic_init(1, &boot_state.cpus, boot_state.num_ioapic);
 
+    // initialize BKL before booting up APs
     if (config.enable_smp_support) lock.clh_lock_init();
-    // (start_boot_aps: M8 step 6)
+    if (config.enable_smp_support) smp_sys.start_boot_aps();
 
     // grab BKL before leaving the kernel
     lock.NODE_LOCK_SYS();

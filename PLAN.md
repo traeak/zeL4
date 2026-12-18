@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 5 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 6 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1549,7 +1549,48 @@ Steps:
      `SysDebugGetThreadAffinity`.
 6. **Starting the other cores.** `boot_cpu_start` (16-bit code copied to
    `BOOT_NODE_PADDR`, under 0x400 bytes), `smp_sys.c` (INIT/SIPI,
-   `boot_node`), the TLB bitmap.
+   `boot_node`), the TLB bitmap. *Done (2026-12-18).*
+   - `head.zig` (`boot_cpu_start`, `_start_ap64`, `_entry_ap64`),
+     `kernel/arch/x86/kernel/smp_sys.zig`, `apic_send_init_ipi` and
+     `apic_send_startup_ipi`, `init_core_state` taking a scheduler action,
+     and `try_boot_sys` calling `copy_boot_code_aps` and `start_boot_aps`.
+     The cores start one at a time, set themselves up, and idle.
+   - `kernel/arch/x86/kernel/tlb_bitmap.zig` and `TLBBITMAP_PPTR`: set in
+     `setVMRoot`, cleared in `invalidateLocalASID`, copied by
+     `copyGlobalMappings`. Nothing reads it yet (`tlb_bitmap_get`: step
+     7), so no test can show a mistake in it.
+   - The kernel gives its boot memory (`.phys`, `.boot`) to user space.
+     A core uses it only until it increments `smp_aps_index`, which node 0
+     waits for; from there on it runs only `.text`. (Upstream's
+     `init_core_state` is `BOOT_CODE` although `boot_node` calls it after
+     that point, the race its comment on `boot_node` describes.)
+   - zeL4 only: `boot_node` paints its stack (the canary) and asserts that
+     it holds the lock.
+   - New step `test-bootlog-smp` (brought forward from step 8):
+     `test-bootlog-smp1`, and the same comparison at `-smp 2`, `4` and
+     `8`. All match with no new mask. The threads all run on node 0 until
+     step 7; the scheduler dump lists each node's idle thread, which the
+     node itself adds, so the comparison shows that every node got there.
+   - Plants at `-smp 4`, each failing: no startup IPI, no copy of the boot
+     code, no `smp_aps_index` increment, every node using node 0's data, no
+     stack paint (hang, reset or panic); no lock in `boot_node`, node 0 not
+     waiting for the new node (caught by the log comparison only: the root
+     task itself still passes; the latter prints a log too large to read).
+   - Temporary check, not in the build: node 0 made 20,000 remote calls (the
+     four address space invalidations) to all nodes at once, then sent a
+     reschedule. Each node served every call, between 4,600 and 10,400 of
+     them while waiting for the lock and the rest by interrupt, and the tests
+     still passed; KVM and the emulator, Debug and ReleaseSafe.
+   - On one core in ReleaseSafe only `init_core_state` differs from
+     `29b0b15`, besides `userError` line numbers.
+   - The full matrix passes with `test-ref-smp` and `test-bootlog-smp`
+     (8.2, 8.0, 21.7, 12.6 min).
+   - Not tested: threads on other nodes and `ipiStallCoreCallback` (step
+     7); GRUB and UEFI (step 8); hardware (step 9). A panic on one node does
+     not stop the others, as upstream's `halt`.
+   - To check in step 8: `copy_boot_code_aps` writes to 0x1000 before the
+     root task is loaded from its module, and GRUB's multiboot2 may put a
+     module below 1 MiB (M7). Upstream does not check that they are apart.
 7. **The rest.** Affinity (`TCBSetAffinity`) and migration, remote stalls,
    FPU ownership across cores, TLB shootdowns, and the remaining
    `ENABLE_SMP_SUPPORT` sites.

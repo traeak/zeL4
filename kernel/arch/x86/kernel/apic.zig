@@ -5,6 +5,7 @@
 // src/arch/x86/kernel/x2apic.c and include/arch/x86/arch/kernel/xapic.h:
 //   Copyright 2014, General Dynamics C4 Systems
 
+const std = @import("std");
 const config = @import("config");
 const s = @import("structures");
 const t = @import("../../../types.zig");
@@ -148,6 +149,59 @@ pub fn apic_init(mask_legacy_irqs: bool) bool {
 
 pub fn apic_ack_active_interrupt() void {
     apic_write_reg(APIC_EOI, 0);
+}
+
+pub fn apic_send_init_ipi(cpu_id: smp.cpu_id_t) void {
+    apic_write_icr(
+        s.apic_icr2_t.new(
+            @intCast(cpu_id), // dest
+        ).words[0],
+        s.apic_icr1_t.new(
+            0, // dest_shorthand
+            1, // trigger_mode
+            1, // level
+            0, // delivery_status
+            0, // dest_mode
+            5, // delivery_mode
+            0, // vector
+        ).words[0],
+    );
+    apic_write_icr(
+        s.apic_icr2_t.new(
+            @intCast(cpu_id), // dest
+        ).words[0],
+        s.apic_icr1_t.new(
+            0, // dest_shorthand
+            1, // trigger_mode
+            0, // level
+            0, // delivery_status
+            0, // dest_mode
+            5, // delivery_mode
+            0, // vector
+        ).words[0],
+    );
+}
+
+pub fn apic_send_startup_ipi(cpu_id: smp.cpu_id_t, startup_addr: t.paddr_t) void {
+    // check if 4K aligned
+    std.debug.assert(t.IS_ALIGNED(startup_addr, t.PAGE_BITS));
+    // check if startup_addr < 640K
+    std.debug.assert(startup_addr < 0xa0000);
+
+    apic_write_icr(
+        s.apic_icr2_t.new(
+            @intCast(cpu_id), // dest
+        ).words[0],
+        s.apic_icr1_t.new(
+            0, // dest_shorthand
+            0, // trigger_mode
+            0, // level
+            0, // delivery_status
+            0, // dest_mode
+            6, // delivery_mode
+            @intCast(startup_addr >> t.PAGE_BITS), // vector
+        ).words[0],
+    );
 }
 
 /// `vector` is the interrupt vector (upstream's irq_t parameter).

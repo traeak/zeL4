@@ -83,6 +83,8 @@ const all_files = .{
 const smp_files = if (config.enable_smp_support) .{
     @import("arch/x86/64/model/smp.zig"),
     @import("arch/x86/64/smp/ipi.zig"),
+    @import("arch/x86/kernel/smp_sys.zig"),
+    @import("arch/x86/kernel/tlb_bitmap.zig"),
     @import("arch/x86/model/smp.zig"),
     @import("arch/x86/smp/ipi.zig"),
     @import("smp/ipi.zig"),

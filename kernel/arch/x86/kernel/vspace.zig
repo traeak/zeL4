@@ -24,6 +24,7 @@ const kboot = @import("../../../kernel/boot.zig");
 const apic = @import("apic.zig");
 const fbcon = @import("../../../plat/pc99/fbcon.zig");
 const traps = @import("../64/traps.zig");
+const tlb_bitmap = @import("tlb_bitmap.zig");
 const ipi = @import("../smp/ipi.zig");
 const mode_ipi = @import("../64/smp/ipi.zig");
 
@@ -159,6 +160,9 @@ pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool
             );
         }
     }
+
+    // initialize the TLB bitmap
+    if (config.enable_smp_support) tlb_bitmap.tlb_bitmap_init(&sd.x64KSKernelPML4);
 
     // In boot code, so fine to just trash everything here.
     m.invalidateLocalTranslationAll();
@@ -590,8 +594,10 @@ pub fn create_it_address_space(root_cnode_cap: st.cap_t, it_v_reg: t.v_region_t)
 
 /// Copy the kernel's mappings into a new top-level table.
 pub fn copyGlobalMappings(new_vspace: *[512]s.pml4e_t) void {
-    // Without SMP there is no TLB bitmap, so TLBBITMAP_PPTR is PPTR_BASE.
-    var i = t.GET_PML4_INDEX(hw.PPTR_BASE);
+    // Copy from the tlbbitmap_pptr so that we copy the default entries of the
+    // tlb bitmap (if it exists). If it doesn't exist then this loop
+    // will be equivalent to copying from PPTR_BASE
+    var i = t.GET_PML4_INDEX(hw.TLBBITMAP_PPTR);
     while (i < t.BIT(t.PML4_INDEX_BITS)) : (i += 1) {
         new_vspace[i] = sd.x64KSKernelPML4[i];
     }
@@ -676,6 +682,7 @@ pub fn setVMRoot(tcb: *st.tcb_t) void {
     }
     const cr3 = makeCR3(hw.pptr_to_paddr(@intFromPtr(pml4)), asid);
     if (getCurrentUserCR3().words[0] != cr3.words[0]) {
+        if (config.enable_smp_support) tlb_bitmap.tlb_bitmap_set(pml4, ks.CURRENT_CPU_INDEX());
         setCurrentUserCR3(cr3);
     }
 }
@@ -773,12 +780,16 @@ pub fn invalidateLocalPageStructureCacheASID(root: t.paddr_t, asid: asid_t) void
 }
 
 pub fn invalidateLocalASID(vspace: *vspace_root_t, asid: asid_t) void {
-    _ = vspace;
     invalidateLocalPCID(INVPCID_TYPE_SINGLE, 0, asid);
+    if (config.enable_smp_support) {
+        if (hw.pptr_to_paddr(@intFromPtr(vspace)) != getCurrentUserVSpaceRoot()) {
+            tlb_bitmap.tlb_bitmap_unset(vspace, ks.CURRENT_CPU_INDEX());
+        }
+    }
 }
 
 // tlb.h: `mask` selects remote cores for shootdowns, which only exist with
-// SMP. Every caller still passes 0 (the TLB bitmap: M8 steps 6 and 7).
+// SMP. Every caller still passes 0 (M8 step 7: tlb_bitmap_get).
 
 pub fn invalidatePageStructureCacheASID(root: t.paddr_t, asid: asid_t, mask: t.word_t) void {
     invalidateLocalPageStructureCacheASID(root, asid);

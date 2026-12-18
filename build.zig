@@ -384,33 +384,38 @@ pub fn build(b: *std.Build) void {
         test_bootlog.dependOn(&diff.step);
     }
 
-    // M8: the SMP configuration on one CPU (-smp 1), zeL4 against the SMP
-    // reference, boot to halt.
+    // M8: the SMP configuration, zeL4 against the SMP reference, boot to
+    // halt: on one CPU, and on two, four and eight (below, at and above the
+    // node limit).
     const test_bootlog_smp1 = b.step("test-bootlog-smp1", "Compare zeL4's SMP kernel with the SMP reference on one CPU, boot log to halt (M8)");
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello }) |task| {
-        const end_marker = "Kernel entry via";
-        var logs: [2]std.Build.LazyPath = undefined;
-        for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
-            const run = b.addRunArtifact(qemu_check);
-            run.setName(b.fmt("{s} smp1 log {s}", .{ task.name, if (i == 0) "reference" else "zeL4" }));
-            run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
-            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-smp1-{s}.log", .{ task.name, if (i == 0) "ref" else "zel4" }));
-            run.addArgs(&.{ "--", "qemu-system-x86_64" });
-            run.addArgs(&qemuArgs(qemu_cpu, kvm));
-            run.addArgs(&.{ "-smp", "1" });
-            run.addArg("-kernel");
-            run.addFileArg(k);
-            run.addArg("-initrd");
-            run.addArtifactArg(task);
-            run.has_side_effects = true;
+    const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
+    test_bootlog_smp.dependOn(test_bootlog_smp1);
+    for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello }) |task| {
+            const end_marker = "Kernel entry via";
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("{s} smp{s} log {s}", .{ task.name, n, if (i == 0) "reference" else "zeL4" }));
+                run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-smp{s}-{s}.log", .{ task.name, n, if (i == 0) "ref" else "zel4" }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(qemu_cpu, kvm));
+                run.addArgs(&.{ "-smp", n });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(task);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff smp{s} {s}", .{ n, task.name }));
+            diff.addArg(end_marker);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            (if (std.mem.eql(u8, n, "1")) test_bootlog_smp1 else test_bootlog_smp).dependOn(&diff.step);
         }
-        const diff = b.addRunArtifact(bootlog_diff);
-        diff.setName(b.fmt("bootlog-diff smp1 {s}", .{task.name}));
-        diff.addArg(end_marker);
-        diff.addFileArg(logs[0]);
-        diff.addFileArg(logs[1]);
-        diff.has_side_effects = true;
-        test_bootlog_smp1.dependOn(&diff.step);
     }
 
     // ---- IPC benchmark ------------------------------------------------------

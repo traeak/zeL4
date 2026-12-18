@@ -441,15 +441,20 @@ fn athread_setRegister(tcb: *tcb_t, v: t.word_t) void {
     sd.setRegister(tcb, sd.capRegister, v);
 }
 
-pub fn init_core_state(scheduler_action: *tcb_t) void {
+/// `scheduler_action` as ksSchedulerAction: an action or a TCB reference.
+pub fn init_core_state(scheduler_action: t.word_t) void {
     if (config.have_fpu) ks.NODE_STATE().ksCurFPUOwner = null;
     if (config.debug_build) {
         // add initial threads to the debug queue
         ks.NODE_STATE().ksDebugTCBs = null;
-        tcbq.tcbDebugAppend(scheduler_action);
+        if (scheduler_action != ks.SchedulerAction_ResumeCurrentThread and
+            scheduler_action != ks.SchedulerAction_ChooseNewThread)
+        {
+            tcbq.tcbDebugAppend(@ptrFromInt(scheduler_action));
+        }
         tcbq.tcbDebugAppend(ks.NODE_STATE().ksIdleThread);
     }
-    ks.NODE_STATE().ksSchedulerAction = st.TCB_REF(scheduler_action);
+    ks.NODE_STATE().ksSchedulerAction = scheduler_action;
     ks.NODE_STATE().ksCurThread = ks.NODE_STATE().ksIdleThread;
     // No SMP support for domains.
     ks.ksCurDomain = 0;

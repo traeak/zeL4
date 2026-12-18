@@ -61,7 +61,7 @@ user/                         root tasks: stub, bidump, tests, rt, hello, ipcben
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-ref-smp` | M8: each root task of the SMP configuration on the SMP reference kernel (`.ref/build-smp`, `zig build ref-smp`), four CPU models, `-smp` 2, 4 and 8 |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
-| `zig build test-bootlog-smp1` | M8: the SMP kernel's output equals the SMP reference's on one CPU (`-smp 1`), boot to halt |
+| `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe, ReleaseFast) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test; framebuffer console) to `zig-out/usb`; build it with `--release=safe` |

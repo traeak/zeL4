@@ -61,6 +61,12 @@ pub fn ipiStallCoreCallback(irqPath: bool) void {
     const cpu = smp.getCurrentCPUIndex();
     const node = &lock.big_kernel_lock.node[cpu];
 
+    // zeL4: save the thread's FS and GS bases before switching away from it.
+    // Upstream leaves that to c_entry_hook, which runs only once the kernel
+    // entry has the lock; a thread stalled while its entry waits for the lock
+    // would lose a base it had set since its last entry.
+    c_traps.c_entry_hook();
+
     if (lock.clh_is_self_in_queue() and !irqPath) {
         // The current thread is running as we would replace this thread with an idle thread
         //

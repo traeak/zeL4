@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 6 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 7 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1593,7 +1593,71 @@ Steps:
      module below 1 MiB (M7). Upstream does not check that they are apart.
 7. **The rest.** Affinity (`TCBSetAffinity`) and migration, remote stalls,
    FPU ownership across cores, TLB shootdowns, and the remaining
-   `ENABLE_SMP_SUPPORT` sites.
+   `ENABLE_SMP_SUPPORT` sites. *Done (2026-12-18).* Threads run on every
+   core.
+   - `decodeSetAffinity`, `invokeTCB_SetAffinity`, `remoteQueueUpdate`,
+     `remoteTCBStall`, `SCHED_ENQUEUE` and `SCHED_APPEND` in `tcb.zig`;
+     `migrateTCB` in `kernel/model/smp.zig`; ready queues, bitmaps and FPU
+     owner of the thread's node; `possibleSwitchTo`'s affinity test; the
+     stalls in `decodeTCBInvocation` and `finaliseCap`;
+     `tlb_bitmap_get` at the 13 shootdown sites;
+     `SysDebugGetThreadAffinity`. Of the sites listed under step 4,
+     `setIRQState` and `AckIRQ` need nothing on x86 (Arm only).
+   - New test section, `user/tests/smp.zig` (SMP configuration only, so in
+     `test-ref-smp` and `test-bootlog-smp`): affinity errors, workers on
+     each core, IPC, signals and kernel error messages from other cores,
+     migrating blocked and running threads (with their FPU state) and the
+     root task, suspending, deleting and re-prioritising running threads,
+     2,000 suspend/resume rounds of a thread in a system call loop, and
+     unmapping at every level a page another core has used. The rules that
+     keep its output independent of timing are at the top of the file.
+     Written and repeated on the reference first; the final version matches
+     in 96 of 96 runs (both kernels, KVM and the emulator, `-smp` 2, 4 and
+     8, eight each).
+   - **Upstream bug 1, fixed in zeL4: a TLB shootdown race.**
+     `unmapPageTable`, `unmapPageDirectory` and `unmapPDPT` flush the
+     other cores before they clear the entry. A thread running on another
+     core can load the old translation again in between, and nothing flushes
+     it afterwards (the last invalidation covers the paging-structure
+     caches, not that page), so it keeps access to the frame after the
+     unmap. Unmapping the frame then flushes nothing either, as the lookup
+     finds no table. With a thread on another core reading the page, the
+     reads went on after a page table unmap in 18 of 18 emulator and 1 of 28
+     KVM runs of the reference, and in 10 of 10 KVM runs of zeL4 with
+     upstream's order; in none of 10 with zeL4's order, the entry cleared
+     first. Only the page table case was seen; the other two have the same
+     order. `unmapPage` clears first in both.
+   - **Upstream bug 2, fixed in zeL4: lost FS and GS bases** (suspected in
+     step 5). A thread stalled while its system call waits for the lock
+     loses a base it set since its last kernel entry. A thread setting its
+     FS base before each system call, suspended and resumed 40,000 times by
+     another core, lost it 167 to 512 times a run on the reference in the
+     emulator and 6 to 16 times under KVM; zeL4 the same way lost 302 to 437
+     and 2 to 6. zeL4 now saves both bases in `ipiStallCoreCallback`: none
+     lost in six runs.
+   - Neither bug is in the compared output, as the reference fails. The test
+     of the upper levels therefore uses a core that waits without reading,
+     and the checks with a racing reader and with the FS base were
+     temporary. A step that runs them on zeL4 only is wanted (step 8). They
+     have not been reported upstream.
+   - Plants at `-smp 4`, each failing: no `remoteQueueUpdate`; no stall in
+     `decodeTCBInvocation` or `finaliseCap`; no reschedule after a stall;
+     shootdown mask 0; no `tlb_bitmap_set`; the FPU owner switched on or
+     looked up on the wrong core; no `fpuRelease` in `migrateTCB`; no
+     affinity test in `possibleSwitchTo`; the bitmap of the wrong core; no
+     `ThreadState_Restart` in the stall.
+   - On one core in ReleaseSafe the code differs from `b523603` only in the
+     order of the three unmaps and in `userError` line numbers and padding.
+   - The full matrix passes (8.2, 8.1, 26.1, 15.2 min).
+   - Not tested: threads in different address spaces on different cores
+     (`hwASIDInvalidate`, deleting a VSpace in use on another core) and
+     interrupts to other cores, both left to sel4test in step 8; GRUB, UEFI
+     and hardware with several cores.
+   - To check in step 8: `flushTable` flushes only if the calling thread's
+     own address space is the one changed (without PCID). When a thread in
+     another address space unmaps a page table, a core running the changed
+     one looks left with stale translations. Upstream code, ported as is;
+     read, not tested.
 8. **Checks.** Every root task on both SMP kernels with `bootlog-diff`, at
    `-smp` below, at and above the node limit; a new root task using
    `SetAffinity` (one thread prints); sel4test built for the SMP

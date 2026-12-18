@@ -12,6 +12,7 @@ const sel4 = @import("../api/sel4.zig");
 const st = @import("../object/structures.zig");
 const ks = @import("../model/statedata.zig");
 const afpu = @import("../arch/x86/machine/fpu.zig");
+const ipi = @import("../arch/x86/smp/ipi.zig");
 
 const tcb_t = st.tcb_t;
 
@@ -28,18 +29,21 @@ pub fn switchLocalFpuOwner(new_owner: ?*tcb_t) void {
 }
 
 pub fn switchFpuOwner(new_owner: ?*tcb_t, cpu: usize) void {
-    _ = cpu;
-    switchLocalFpuOwner(new_owner);
+    if (config.enable_smp_support and cpu != ks.CURRENT_CPU_INDEX()) {
+        ipi.doRemoteswitchFpuOwner(new_owner, cpu);
+    } else {
+        switchLocalFpuOwner(new_owner);
+    }
 }
 
 /// Prepare for the deletion of `thread`.
 pub fn fpuRelease(thread: *tcb_t) void {
-    if (nativeThreadUsingFPU(thread)) switchFpuOwner(null, 0);
+    if (nativeThreadUsingFPU(thread)) switchFpuOwner(null, st.tcbNode(thread));
 }
 
 /// Whether `thread`'s state is the one in the FPU.
 pub inline fn nativeThreadUsingFPU(thread: *const tcb_t) bool {
-    return thread == ks.NODE_STATE().ksCurFPUOwner;
+    return thread == ks.NODE_STATE_ON_CORE(st.tcbNode(thread)).ksCurFPUOwner;
 }
 
 pub inline fn lazyFPURestore(thread: *tcb_t) void {

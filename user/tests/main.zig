@@ -9,7 +9,8 @@
 //   both kernels (the RAM untypeds below 8 MiB differ, see PLAN.md M3).
 // - Slots are fixed offsets in the root CNode, not taken from the bootinfo.
 // - Threads are ordered by priority and blocking, never by the timer, and
-//   only the root task prints while more than one thread is runnable.
+//   only the root task prints while more than one thread is runnable (on
+//   several cores: see smp.zig).
 
 const c = @import("common.zig");
 const rt = @import("rt");
@@ -36,6 +37,7 @@ pub fn main(bi: *const c.BootInfo) void {
     @import("vspace.zig").run();
     @import("io.zig").run();
     @import("hostile.zig").run();
+    if (@import("sel4").types.CONFIG_ENABLE_SMP_SUPPORT) @import("smp.zig").run();
 
     print("ZEL4-TESTS-END failures={d}\n", .{c.failures});
     if (c.failures == 0) print("ZEL4-TESTS-OK\n", .{});

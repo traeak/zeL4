@@ -727,7 +727,7 @@ const USER_STACK_TRACE_LENGTH = 16;
 
 pub const isVTableRoot = st.isVTableRoot;
 
-// ---- TLB maintenance (non-PCID, single core) ----
+// ---- TLB maintenance (non-PCID) ----
 
 pub const INVPCID_TYPE_ADDR: t.word_t = 0;
 pub const INVPCID_TYPE_SINGLE: t.word_t = 1;
@@ -789,7 +789,12 @@ pub fn invalidateLocalASID(vspace: *vspace_root_t, asid: asid_t) void {
 }
 
 // tlb.h: `mask` selects remote cores for shootdowns, which only exist with
-// SMP. Every caller still passes 0 (M8 step 7: tlb_bitmap_get).
+// SMP.
+
+/// SMP_TERNARY(tlb_bitmap_get(vspace), 0)
+inline fn tlbMask(vspace: *const vspace_root_t) t.word_t {
+    return if (config.enable_smp_support) tlb_bitmap.tlb_bitmap_get(vspace) else 0;
+}
 
 pub fn invalidatePageStructureCacheASID(root: t.paddr_t, asid: asid_t, mask: t.word_t) void {
     invalidateLocalPageStructureCacheASID(root, asid);
@@ -1036,7 +1041,7 @@ pub fn flushTable(vspace: *vspace_root_t, vptr: t.word_t, pt: *[512]s.pte_t, asi
             if (config.support_pcid or (isValidNativeRoot(threadRoot) and
                 st.pptr_of_cap(threadRoot) == @intFromPtr(vspace)))
             {
-                invalidateTranslationSingleASID(vptr +% (i << t.PAGE_BITS), asid, 0);
+                invalidateTranslationSingleASID(vptr +% (i << t.PAGE_BITS), asid, tlbMask(vspace));
             }
         }
     }
@@ -1070,7 +1075,7 @@ pub fn unmapPage(page_size: t.word_t, asid: asid_t, vptr: t.vptr_t, pptr: t.pptr
         },
     }
 
-    invalidateTranslationSingleASID(vptr, asid, 0);
+    invalidateTranslationSingleASID(vptr, asid, tlbMask(vroot));
 }
 
 pub fn unmapPageTable(asid: asid_t, vaddr: t.vptr_t, pt: *[512]s.pte_t) void {
@@ -1087,24 +1092,26 @@ pub fn unmapPageTable(asid: asid_t, vaddr: t.vptr_t, pt: *[512]s.pte_t) void {
         pdSlot.pde_pt_ptr_get_present() != 0 and
         pdSlot.pde_pt_ptr_get_pt_base_address() == hw.pptr_to_paddr(@intFromPtr(pt)))) return;
 
-    flushTable(vroot, vaddr, pt, asid);
-
+    // zeL4: upstream flushes first, so a thread running on another core can
+    // load the old translation again before the entry is cleared.
     pdSlot.* = makeUserPDEInvalid();
 
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, 0);
+    flushTable(vroot, vaddr, pt, asid);
+
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, tlbMask(vroot));
 }
 
 fn performX86PageInvocationMapPTE(cap: cap_t, ctSlot: *cte_t, ptSlot: *s.pte_t, pte: s.pte_t, vspace: *vspace_root_t) exception_t {
     ctSlot.cap = cap;
     ptSlot.* = pte;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), tlbMask(vspace));
     return .EXCEPTION_NONE;
 }
 
 fn performX86PageInvocationMapPDE(cap: cap_t, ctSlot: *cte_t, pdSlot: *s.pde_t, pde: s.pde_t, vspace: *vspace_root_t) exception_t {
     ctSlot.cap = cap;
     pdSlot.* = pde;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.frame_cap_get_capFMappedASID(), tlbMask(vspace));
     return .EXCEPTION_NONE;
 }
 
@@ -1334,7 +1341,7 @@ fn performX86PageTableInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
 fn performX86PageTableInvocationMap(cap: cap_t, ctSlot: *cte_t, pde: s.pde_t, pdSlot: *s.pde_t, root: *vspace_root_t) exception_t {
     ctSlot.cap = cap;
     pdSlot.* = pde;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(root)), cap.page_table_cap_get_capPTMappedASID(), 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(root)), cap.page_table_cap_get_capPTMappedASID(), tlbMask(root));
     return .EXCEPTION_NONE;
 }
 
@@ -1713,17 +1720,17 @@ fn flushPD(vspace: *vspace_root_t, vptr: t.word_t, pd: *[512]s.pde_t, asid: asid
     _ = pd;
     // Clearing the entire PCID vs flushing the virtual addresses one by one
     // using invlpg: choose the easy way, invalidate the PCID.
-    invalidateASID(vspace, asid, 0);
+    invalidateASID(vspace, asid, tlbMask(vspace));
 }
 
 fn flushPDPT(vspace: *vspace_root_t, vptr: t.word_t, pdpt: *[512]s.pdpte_t, asid: asid_t) void {
     _ = vptr;
     _ = pdpt;
-    invalidateASID(vspace, asid, 0);
+    invalidateASID(vspace, asid, tlbMask(vspace));
 }
 
 pub fn hwASIDInvalidate(asid: asid_t, vspace: *vspace_root_t) void {
-    invalidateASID(vspace, asid, 0);
+    invalidateASID(vspace, asid, tlbMask(vspace));
 }
 
 pub fn unmapPageDirectory(asid: asid_t, vaddr: t.vptr_t, pd: *[512]s.pde_t) void {
@@ -1740,11 +1747,13 @@ pub fn unmapPageDirectory(asid: asid_t, vaddr: t.vptr_t, pd: *[512]s.pde_t) void
         pdptSlot.pdpte_pd_ptr_get_present() != 0 and
         pdptSlot.pdpte_pd_ptr_get_pd_base_address() == hw.pptr_to_paddr(@intFromPtr(pd)))) return;
 
-    flushPD(vroot, vaddr, pd, asid);
-
+    // zeL4: upstream flushes first, so a thread running on another core can
+    // load the old translation again before the entry is cleared.
     pdptSlot.* = makeUserPDPTEInvalid();
 
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, 0);
+    flushPD(vroot, vaddr, pd, asid);
+
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vroot)), asid, tlbMask(vroot));
 }
 
 fn performX64PageDirectoryInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
@@ -1764,7 +1773,7 @@ fn performX64PageDirectoryInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_
 fn performX64PageDirectoryInvocationMap(cap: cap_t, ctSlot: *cte_t, pdpte: s.pdpte_t, pdptSlot: *s.pdpte_t, vspace: *vspace_root_t) exception_t {
     ctSlot.cap = cap;
     pdptSlot.* = pdpte;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.page_directory_cap_get_capPDMappedASID(), 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.page_directory_cap_get_capPDMappedASID(), tlbMask(vspace));
     return .EXCEPTION_NONE;
 }
 
@@ -1872,9 +1881,11 @@ pub fn unmapPDPT(asid: asid_t, vaddr: t.vptr_t, pdpt: *[512]s.pdpte_t) void {
     if (!(pml4Slot.ptr_get_present() != 0 and
         pml4Slot.ptr_get_pdpt_base_address() == hw.pptr_to_paddr(@intFromPtr(pdpt)))) return;
 
-    flushPDPT(vroot, vaddr, pdpt, asid);
-
+    // zeL4: upstream flushes first, so a thread running on another core can
+    // load the old translation again before the entry is cleared.
     pml4Slot.* = makeUserPML4EInvalid();
+
+    flushPDPT(vroot, vaddr, pdpt, asid);
 }
 
 fn performX64PDPTInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
@@ -1890,7 +1901,7 @@ fn performX64PDPTInvocationUnmap(cap: cap_t, ctSlot: *cte_t) exception_t {
 fn performX64PDPTInvocationMap(cap: cap_t, ctSlot: *cte_t, pml4e: s.pml4e_t, pml4Slot: *s.pml4e_t, vspace: *vspace_root_t) exception_t {
     ctSlot.cap = cap;
     pml4Slot.* = pml4e;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.pdpt_cap_get_capPDPTMappedASID(), 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), cap.pdpt_cap_get_capPDPTMappedASID(), tlbMask(vspace));
     return .EXCEPTION_NONE;
 }
 
@@ -2010,7 +2021,7 @@ pub fn modeUnmapPage(page_size: t.word_t, vroot: *vspace_root_t, vaddr: t.vptr_t
 
 fn updatePDPTE(asid: asid_t, pdpte: s.pdpte_t, pdptSlot: *s.pdpte_t, vspace: *vspace_root_t) exception_t {
     pdptSlot.* = pdpte;
-    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), asid, 0);
+    invalidatePageStructureCacheASID(hw.pptr_to_paddr(@intFromPtr(vspace)), asid, tlbMask(vspace));
     return .EXCEPTION_NONE;
 }
 

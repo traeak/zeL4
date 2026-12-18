@@ -125,7 +125,7 @@ pub fn restart(target: *tcb_t) void {
         endpoint.cancelIPC(target);
         cnode.setupReplyMaster(target);
         setThreadState(target, st.ThreadState_Restart);
-        tcbq.tcbSchedEnqueue(target);
+        tcbq.SCHED_ENQUEUE(target);
         possibleSwitchTo(target);
     }
 }
@@ -293,14 +293,14 @@ pub fn schedule() void {
             const fastfail = ks.NODE_STATE().ksCurThread == ks.NODE_STATE().ksIdleThread or
                 candidate.tcbPriority < ks.NODE_STATE().ksCurThread.tcbPriority;
             if (fastfail and !isHighestPrio(ks.ksCurDomain, candidate.tcbPriority)) {
-                tcbq.tcbSchedEnqueue(candidate);
+                tcbq.SCHED_ENQUEUE(candidate);
                 // we can't, need to reschedule
                 ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
                 scheduleChooseNewThread();
             } else if (was_runnable and candidate.tcbPriority == ks.NODE_STATE().ksCurThread.tcbPriority) {
                 // Append the candidate to the end of the queue, so that the
                 // current thread, enqueued at the start, is picked.
-                tcbq.tcbSchedAppend(candidate);
+                tcbq.SCHED_APPEND(candidate);
                 ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
                 scheduleChooseNewThread();
             } else {
@@ -344,7 +344,7 @@ pub fn setDomain(tptr: *tcb_t, dom: st.dom_t) void {
     tcbq.tcbSchedDequeue(tptr);
     tptr.tcbDomain = dom;
     if (isSchedulable(tptr)) {
-        tcbq.tcbSchedEnqueue(tptr);
+        tcbq.SCHED_ENQUEUE(tptr);
     }
     if (tptr == ks.NODE_STATE().ksCurThread) {
         rescheduleRequired();
@@ -371,12 +371,14 @@ pub fn setPriority(tptr: *tcb_t, prio: st.prio_t) void {
 /// entry. Do not queue it yet: it waits in ksSchedulerAction, on which the
 /// scheduler acts.
 pub fn possibleSwitchTo(target: *tcb_t) void {
-    if (ks.ksCurDomain != target.tcbDomain) {
-        tcbq.tcbSchedEnqueue(target);
+    if (ks.ksCurDomain != target.tcbDomain or
+        (config.enable_smp_support and st.tcbNode(target) != ks.CURRENT_CPU_INDEX()))
+    {
+        tcbq.SCHED_ENQUEUE(target);
     } else if (ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread) {
         // Too many threads want special treatment, use regular queues.
         rescheduleRequired();
-        tcbq.tcbSchedEnqueue(target);
+        tcbq.SCHED_ENQUEUE(target);
     } else {
         ks.NODE_STATE().ksSchedulerAction = st.TCB_REF(target);
     }
@@ -419,7 +421,7 @@ pub fn rescheduleRequired() void {
     if (ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread and
         ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ChooseNewThread)
     {
-        tcbq.tcbSchedEnqueue(schedulerActionTcb());
+        tcbq.SCHED_ENQUEUE(schedulerActionTcb());
     }
     ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
 }

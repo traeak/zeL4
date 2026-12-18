@@ -36,7 +36,7 @@ export fn c_nested_interrupt(i: i32) callconv(.c) void {
 // ---- entry and exit hooks (include/kernel/traps.h, arch traps.h) ----
 
 /// Save the user's FS and GS bases (they can change them with FSGSBASE).
-inline fn c_entry_hook() void {
+pub inline fn c_entry_hook() void {
     const cur = ks.NODE_STATE().ksCurThread;
     sd.setRegister(cur, sd.FS_BASE, m.x86_read_fs_base());
     sd.setRegister(cur, sd.GS_BASE, m.x86_read_gs_base());

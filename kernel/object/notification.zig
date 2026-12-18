@@ -143,7 +143,7 @@ pub fn cancelAllSignals(ntfnPtr: *notification_t) void {
 
         while (thread_) |th| : (thread_ = th.tcbEPNext) {
             thread.setThreadState(th, st.ThreadState_Restart);
-            tcbq.tcbSchedEnqueue(th);
+            tcbq.SCHED_ENQUEUE(th);
         }
         thread.rescheduleRequired();
     }

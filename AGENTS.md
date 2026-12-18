@@ -108,7 +108,11 @@ demand.
   kernel), which are GPL-2.0-only (the font header in the fb patch is
   Spleen's, BSD-2-Clause); `tools/ref/sel4test-patches/` (patches to sel4test and
   its libraries) is BSD-2-Clause, as they are. Don't derive BSD code from GPL code.
-- **Not ported** (fail loudly where reachable): MCS, SMP, VT-x, IOMMU,
+- **SMP** is a second configuration (`-smp` names; four nodes). Code only it
+  uses sits behind `config.enable_smp_support`; the files in `kernel.zig`'s
+  `smp_files` are compiled for it alone. Where zeL4 fixes an upstream race, a
+  comment starting `zeL4:` says so, and `PLAN.md` has the evidence.
+- **Not ported** (fail loudly where reachable): MCS, VT-x, IOMMU,
   capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
 
 ## Tests that compare with the reference

@@ -166,6 +166,7 @@ pub fn finaliseCap(cap: cap_t, final: bool, exposed: bool) finaliseCap_ret_t {
         .thread_cap => {
             if (final) {
                 const tcb = st.TCB_PTR(cap.thread_cap_get_capTCBPtr());
+                if (config.enable_smp_support) tcbo.remoteTCBStall(tcb);
                 const cte_ptr = st.TCB_PTR_CTE_PTR(tcb, st.tcbCTable);
                 notification.unbindNotification(tcb);
                 thread.@"suspend"(tcb);

@@ -256,7 +256,7 @@ pub fn cancelAllIPC(epptr: *endpoint_t) void {
 
             while (thread_) |th| : (thread_ = th.tcbEPNext) {
                 thread.setThreadState(th, st.ThreadState_Restart);
-                tcbq.tcbSchedEnqueue(th);
+                tcbq.SCHED_ENQUEUE(th);
             }
 
             thread.rescheduleRequired();
@@ -284,7 +284,7 @@ pub fn cancelBadgedSends(epptr: *endpoint_t, badge: t.word_t) void {
 
                 if (b == badge) {
                     thread.setThreadState(th, st.ThreadState_Restart);
-                    tcbq.tcbSchedEnqueue(th);
+                    tcbq.SCHED_ENQUEUE(th);
                     queue = tcbq.tcbEPDequeue(th, queue);
                 }
                 thread_ = next;

@@ -84,8 +84,18 @@ pub fn handleInterruptEntry() f.exception_t {
 /// debug calls in debug builds.
 pub fn handleUnknownSyscall(w: word_t) f.exception_t {
     if (config.enable_smp_support) {
-        if (w == sysWord(.SysDebugGetThreadAffinity))
-            @panic("SysDebugGetThreadAffinity is not ported yet (M8 step 7)");
+        if (config.debug_build and w == sysWord(.SysDebugGetThreadAffinity)) {
+            const cptr = sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister);
+            const lu_ret = cspace.lookupCapAndSlot(ks.NODE_STATE().ksCurThread, cptr);
+            // ensure we got a TCB cap
+            if (lu_ret.cap.get_capType() != .thread_cap) {
+                io.userError(@src(), "SysDebugGetThreadAffinity: cap is not a TCB, halting", .{});
+                halt();
+            }
+            const affinity = st.TCB_PTR(lu_ret.cap.thread_cap_get_capTCBPtr()).tcbAffinity;
+            sd.setRegister(ks.NODE_STATE().ksCurThread, sd.capRegister, affinity);
+            return .EXCEPTION_NONE;
+        }
         if (config.debug_build and w == sysWord(.SysDebugSendIPI)) return ipi.handle_SysDebugSendIPI();
     }
     if (config.printing) {

@@ -20,6 +20,8 @@ const fpu = @import("../machine/fpu.zig");
 const cnode = @import("cnode.zig");
 const objecttype = @import("objecttype.zig");
 const notification = @import("notification.zig");
+const arch_ipi = @import("../arch/x86/smp/ipi.zig");
+const smp = @import("../model/smp.zig");
 const cspace = @import("../kernel/cspace.zig");
 const kthread = @import("../kernel/thread.zig");
 const sd = @import("../arch/x86/model/statedata.zig");
@@ -84,21 +86,21 @@ pub inline fn invert_l1index(l1index: t.word_t) t.word_t {
     return inverted;
 }
 
-fn addToBitmap(dom: t.word_t, prio: t.word_t) void {
+fn addToBitmap(cpu: t.word_t, dom: t.word_t, prio: t.word_t) void {
     const l1index = prio_to_l1index(prio);
     const l1index_inverted = invert_l1index(l1index);
-    ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] |= t.BIT(l1index);
+    ks.NODE_STATE_ON_CORE(cpu).ksReadyQueuesL1Bitmap[dom] |= t.BIT(l1index);
     // The L1 index is inverted for the L2 lookup so that high-priority
     // threads' L2 words share a cache line with the L1 word.
-    ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] |= t.BIT(prio & t.MASK(ks.wordRadix));
+    ks.NODE_STATE_ON_CORE(cpu).ksReadyQueuesL2Bitmap[dom][l1index_inverted] |= t.BIT(prio & t.MASK(ks.wordRadix));
 }
 
-fn removeFromBitmap(dom: t.word_t, prio: t.word_t) void {
+fn removeFromBitmap(cpu: t.word_t, dom: t.word_t, prio: t.word_t) void {
     const l1index = prio_to_l1index(prio);
     const l1index_inverted = invert_l1index(l1index);
-    ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] &= ~t.BIT(prio & t.MASK(ks.wordRadix));
-    if (ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] == 0) {
-        ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] &= ~t.BIT(l1index);
+    ks.NODE_STATE_ON_CORE(cpu).ksReadyQueuesL2Bitmap[dom][l1index_inverted] &= ~t.BIT(prio & t.MASK(ks.wordRadix));
+    if (ks.NODE_STATE_ON_CORE(cpu).ksReadyQueuesL2Bitmap[dom][l1index_inverted] == 0) {
+        ks.NODE_STATE_ON_CORE(cpu).ksReadyQueuesL1Bitmap[dom] &= ~t.BIT(l1index);
     }
 }
 
@@ -175,9 +177,9 @@ pub fn tcbSchedEnqueue(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const queue = ks.NODE_STATE().ksReadyQueues[idx];
-        if (tcb_queue_empty(queue)) addToBitmap(dom, prio);
-        ks.NODE_STATE().ksReadyQueues[idx] = tcb_queue_prepend(queue, tcb);
+        const queue = ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx];
+        if (tcb_queue_empty(queue)) addToBitmap(st.tcbNode(tcb), dom, prio);
+        ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx] = tcb_queue_prepend(queue, tcb);
         tcb.tcbState.ptr_set_tcbQueued(1);
     }
 }
@@ -188,9 +190,9 @@ pub fn tcbSchedAppend(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const queue = ks.NODE_STATE().ksReadyQueues[idx];
-        if (tcb_queue_empty(queue)) addToBitmap(dom, prio);
-        ks.NODE_STATE().ksReadyQueues[idx] = tcb_queue_append(queue, tcb);
+        const queue = ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx];
+        if (tcb_queue_empty(queue)) addToBitmap(st.tcbNode(tcb), dom, prio);
+        ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx] = tcb_queue_append(queue, tcb);
         tcb.tcbState.ptr_set_tcbQueued(1);
     }
 }
@@ -201,11 +203,23 @@ pub fn tcbSchedDequeue(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const new_queue = tcb_queue_remove(ks.NODE_STATE().ksReadyQueues[idx], tcb);
-        ks.NODE_STATE().ksReadyQueues[idx] = new_queue;
+        const new_queue = tcb_queue_remove(ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx], tcb);
+        ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksReadyQueues[idx] = new_queue;
         tcb.tcbState.ptr_set_tcbQueued(0);
-        if (tcb_queue_empty(new_queue)) removeFromBitmap(dom, prio);
+        if (tcb_queue_empty(new_queue)) removeFromBitmap(st.tcbNode(tcb), dom, prio);
     }
+}
+
+/// SCHED_ENQUEUE: for a thread that may belong to another node.
+pub inline fn SCHED_ENQUEUE(tcb: *tcb_t) void {
+    tcbSchedEnqueue(tcb);
+    if (config.enable_smp_support) remoteQueueUpdate(tcb);
+}
+
+/// SCHED_APPEND, like SCHED_ENQUEUE.
+pub inline fn SCHED_APPEND(tcb: *tcb_t) void {
+    tcbSchedAppend(tcb);
+    if (config.enable_smp_support) remoteQueueUpdate(tcb);
 }
 
 /// Prepend a TCB to the debug list of its node's TCBs.
@@ -370,6 +384,76 @@ pub fn copyMRs(sender: *tcb_t, sendBuf: ?[*]word_t, receiver: *tcb_t, recvBuf: ?
     return i;
 }
 
+/// This checks if the current updated to scheduler queue is changing the previous scheduling
+/// decision made by the scheduler. If its a case, an `irq_reschedule_ipi` is sent
+pub fn remoteQueueUpdate(tcb: *tcb_t) void {
+    if (config.enable_smp_support) {
+        // only ipi if the target is for the current domain
+        if (tcb.tcbAffinity != ks.CURRENT_CPU_INDEX() and tcb.tcbDomain == ks.ksCurDomain) {
+            const targetCurThread = ks.NODE_STATE_ON_CORE(tcb.tcbAffinity).ksCurThread;
+
+            // reschedule if the target core is idle or we are waking a higher priority thread (or
+            // if a new irq would need to be set on MCS)
+            if (targetCurThread == ks.NODE_STATE_ON_CORE(tcb.tcbAffinity).ksIdleThread or
+                targetCurThread.tcbPriority < tcb.tcbPriority)
+            {
+                sd.ARCH_NODE_STATE().ipiReschedulePending |= t.BIT(tcb.tcbAffinity);
+            }
+        }
+    }
+}
+
+/// This makes sure the the TCB is not being run on other core.
+/// It would request 'IpiRemoteCall_Stall' to switch the core from this TCB
+/// We also request the 'irq_reschedule_ipi' to restore the state of target core
+pub fn remoteTCBStall(tcb: *tcb_t) void {
+    if (config.enable_smp_support) {
+        if (tcb.tcbAffinity != ks.CURRENT_CPU_INDEX() and
+            ks.NODE_STATE_ON_CORE(tcb.tcbAffinity).ksCurThread == tcb)
+        {
+            arch_ipi.doRemoteStall(tcb.tcbAffinity);
+            sd.ARCH_NODE_STATE().ipiReschedulePending |= t.BIT(tcb.tcbAffinity);
+        }
+    }
+}
+
+fn invokeTCB_SetAffinity(thread: *tcb_t, affinity: word_t) exception_t {
+    if (config.enable_smp_support) {
+        // remove the tcb from scheduler queue in case it is already in one
+        // and add it to new queue if required
+        tcbSchedDequeue(thread);
+        smp.migrateTCB(thread, affinity);
+        if (kthread.isRunnable(thread)) {
+            SCHED_APPEND(thread);
+        }
+        // reschedule current cpu if tcb moves itself
+        if (thread == ks.NODE_STATE().ksCurThread) {
+            kthread.rescheduleRequired();
+        }
+    }
+    return .EXCEPTION_NONE;
+}
+
+fn decodeSetAffinity(cap: cap_t, length: word_t, buffer: ?[*]word_t) exception_t {
+    if (length < 1) {
+        io.userError(@src(), "TCB SetAffinity: Truncated message.", .{});
+        f.current_syscall_error.type = f.seL4_TruncatedMessage;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    const tcb = st.TCB_PTR(cap.thread_cap_get_capTCBPtr());
+
+    const affinity = syscall.getSyscallArg(0, buffer);
+    if (ks.ksNumCPUs <= affinity) {
+        io.userError(@src(), "TCB SetAffinity: Requested CPU does not exist.", .{});
+        f.current_syscall_error.type = f.seL4_IllegalOperation;
+        return .EXCEPTION_SYSCALL_ERROR;
+    }
+
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
+    return invokeTCB_SetAffinity(tcb, affinity);
+}
+
 fn invokeSetTLSBase(thread: *tcb_t, tls_base: word_t) exception_t {
     const archInfo = athread.Arch_getSanitiseRegisterInfo(thread);
     sd.setRegister(thread, sd.TLS_BASE, ars.sanitiseRegister(sd.TLS_BASE, tls_base, archInfo));
@@ -441,6 +525,9 @@ fn decodeSetFlags(cap: cap_t, length: word_t, call: bool, buffer: ?[*]word_t) ex
 // functions directly. This is a significant deviation from the Haskell
 // spec.
 pub fn decodeTCBInvocation(invLabel: word_t, length: word_t, cap: cap_t, slot: *cte_t, call: bool, buffer: ?[*]word_t) exception_t {
+    // Stall the core if we are operating on a remote TCB that is currently running
+    if (config.enable_smp_support) remoteTCBStall(st.TCB_PTR(cap.thread_cap_get_capTCBPtr()));
+
     switch (@as(api.invocation_label_t, @fromBackingInt(@intCast(invLabel)))) {
         // Second level of decoding
         .TCBReadRegisters => return decodeReadRegisters(cap, length, call, buffer),
@@ -468,7 +555,7 @@ pub fn decodeTCBInvocation(invLabel: word_t, length: word_t, cap: cap_t, slot: *
         .TCBSetFlags => return decodeSetFlags(cap, length, call, buffer),
         else => |label| {
             if (config.enable_smp_support) {
-                if (label == .TCBSetAffinity) @panic("TCBSetAffinity is not ported yet (M8 step 7)");
+                if (label == .TCBSetAffinity) return decodeSetAffinity(cap, length, buffer);
             }
             // Haskell: "throw IllegalOperation"
             io.userError(@src(), "TCB: Illegal operation.", .{});

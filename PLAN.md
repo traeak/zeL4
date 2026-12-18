@@ -1,7 +1,7 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 5 and the reference framebuffer console done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done (see Milestones).
 
 ## What this is and is not
 
@@ -680,7 +680,7 @@ Not yet covered:
 **M7. Real hardware.** Boot through GRUB/UEFI. *Check: sel4test on the Ryzen 5
 3600, and on an Intel Skylake-or-later machine when one is available.*
 
-*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a, 4 and 5 and the reference framebuffer console done.* Sub-steps below. Steps 1 to 4 run in QEMU and
+*Status: in progress; steps 1, 2, 2a, 2b, 3, 3a, 4 and 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done.* Sub-steps below. Steps 1 to 4 run in QEMU and
 stay comparable with the reference; steps 5 and 6 are on the test machine.
 
 Spike (2026-12-16, QEMU q35, OVMF `edk2-x86_64-code.fd`, GRUB 2.12 built with
@@ -1083,7 +1083,9 @@ Proposed steps:
      EFI System Partition, or MBR); copy the contents of `zig-out/usb`
      (the `EFI` and `boot` directories) to its root. Firmware: Secure
      Boot off, boot the stick in UEFI mode (no CSM needed).
-6. **Hardware runs** on the test machine (not the dev host, which only
+6. **Hardware runs** (*done on the Ryzen 5 3600, 2026-12-17: every root
+   task and sel4test pass on both kernels; an Intel machine is still to
+   come*) on the test machine (not the dev host, which only
    builds the stick). There is no captured log, so the check is what the
    screen shows: each root task's final marker, then sel4test's summary
    (127 tests, all passed) on zeL4, from the patched sel4test image (step
@@ -1170,7 +1172,10 @@ Proposed steps:
      - sel4test: fails the same way on both kernels, before any test: its
        HPET driver (libplatsupport) stops with "hpet_init@hpet.c:222 This
        driver expects hpet timer0 to be 64bit", then "Failed to setup the
-       timers" and abort. This machine's HPET timer 0 is 32-bit. A sel4test problem, not a kernel one; it needs a
+       timers" and abort. This machine's HPET timer 0 is 32-bit (Linux
+       on it: "hpet0: 3 comparators, 32-bit 14.318180 MHz counter", at MMIO
+       0xfed00000, vendor 0x1022 (AMD) in the HPET id 0x10228201; AMI
+       firmware). A sel4test problem, not a kernel one; it needs a
        sel4test patch (another timer, such as the PIT, when the HPET is not
        usable) before sel4test can run here.
      - Fix (2026-12-17): `tools/ref/sel4test-patches/0002-sel4test-use-the-pit-when-the-hpet-is-32-bit.patch`
@@ -1194,6 +1199,13 @@ Proposed steps:
        the 64-bit HPET, the runs are unchanged. The full set of steps
        passes under KVM and the emulator, in Debug and ReleaseSafe (6.9,
        6.3, 19.0 and 10.6 minutes).
+     - On the test machine (2026-12-17, stick with the patched sel4test):
+       "zeL4: sel4test" and "reference: sel4test" both end with "Test suite
+       passed. 127 tests passed. 56 tests disabled." and "All is well in
+       the universe". The last screens agree apart from `userError` line
+       numbers (decodeX86MMUInvocation/1474 and /1427 on zeL4, /1370 and
+       /1307 on the reference) and object addresses. The PIT message had
+       wrapped off the screen by the end.
    - Wanted later (decided 2026-12-17): run with Above 4G Decoding and
      Resizable BAR on. Both consoles then need to map a framebuffer above
      4 GiB (possibly above the kernel window's 512 GiB), in zeL4 and in the

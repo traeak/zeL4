@@ -5,6 +5,9 @@
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
 // Not ported: CONFIG_USE_LOGICAL_IDS, and the clock sync test (MCS only).
+//
+// Difference from upstream: copy_boot_code_aps refuses to overwrite the boot
+// module (see there).
 
 const std = @import("std");
 const config = @import("config");
@@ -91,6 +94,16 @@ pub fn copy_boot_code_aps(mem_lower: u32) bool {
     if (mem_lower_bytes < boot_node_top) {
         io.printf("Need lower physical memory up to {d} to be free. Multiboot reports only up to {d}\n", .{
             boot_node_top, mem_lower_bytes,
+        });
+        return false;
+    }
+
+    // zeL4: GRUB's multiboot2 puts a module wherever it fits, low memory
+    // included, and the root task is not loaded from its module yet.
+    const boot_state = &boot_sys.boot_state;
+    if (boot_state.boot_module_start < boot_node_top and BOOT_NODE_PADDR < boot_state.boot_module_end) {
+        io.printf("AP boot code at 0x{x} would overwrite the boot module at 0x{x}\n", .{
+            @as(word_t, BOOT_NODE_PADDR), boot_state.boot_module_start,
         });
         return false;
     }

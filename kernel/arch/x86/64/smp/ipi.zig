@@ -3,9 +3,14 @@
 // x86_64 remote calls (SMP only). Ported from seL4 src/arch/x86/64/smp/ipi.c
 // and include/arch/x86/arch/64/mode/smp/ipi.h:
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
+//
+// Difference from upstream: the InvalidateASID call leaves an address space
+// that is being deleted (see there).
 
 const t = @import("../../../../types.zig");
 const st = @import("../../../../object/structures.zig");
+const ks = @import("../../../../model/statedata.zig");
+const hw = @import("../../../../plat/pc99/hardware.zig");
 const ipi = @import("../../../../smp/ipi.zig");
 const arch_ipi = @import("../../smp/ipi.zig");
 const vspace = @import("../../kernel/vspace.zig");
@@ -27,7 +32,18 @@ pub fn Mode_handleRemoteCall(call: IpiModeRemoteCall_t, arg0: word_t, arg1: word
     switch (call) {
         .IpiRemoteCall_InvalidatePCID => vspace.invalidateLocalPCID(arg0, arg1, arg2),
 
-        .IpiRemoteCall_InvalidateASID => vspace.invalidateLocalASID(@ptrFromInt(arg0), arg1),
+        .IpiRemoteCall_InvalidateASID => {
+            const vspace_root: *vspace.vspace_root_t = @ptrFromInt(arg0);
+            // zeL4: when the address space is being deleted, leave it.
+            // Upstream only flushes here and calls setVMRoot on the deleting
+            // core alone, so a thread running in it on this core runs on,
+            // with page tables that can be freed and reused. If it stays
+            // valid (flushPD, flushPDPT), setVMRoot changes nothing.
+            if (hw.pptr_to_paddr(arg0) == vspace.getCurrentUserVSpaceRoot()) {
+                vspace.setVMRoot(ks.NODE_STATE().ksCurThread);
+            }
+            vspace.invalidateLocalASID(vspace_root, arg1);
+        },
 
         else => @panic("Invalid remote call"),
     }

@@ -4,8 +4,9 @@
 // Ported from seL4 src/smp/ipi.c and include/smp/ipi.h:
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// Difference from upstream: handleIPI reads the remote call and its
-// arguments only once this core's IPI flag is set (see there).
+// Differences from upstream: handleIPI reads the remote call and its
+// arguments only once this core's IPI flag is set, and ipiStallCoreCallback
+// saves the thread's FS and GS bases (see there).
 
 const std = @import("std");
 const config = @import("config");

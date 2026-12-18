@@ -7,15 +7,26 @@
 # every Kernel* value is given here; the resulting gen_config.json must
 # equal the reference build's, or the build fails.
 #
-# Usage: sel4test-build.sh <sel4test-tree> <ref-out-dir> [<build-dir> -DX=Y...]
+# Usage: sel4test-build.sh <sel4test-tree> <ref-out-dir> [smp | <build-dir> -DX=Y...]
 # <ref-out-dir> is build.sh's output (its venv and oracle/kernel_config.json).
 # Produces <build-dir>/images/{kernel,sel4test-driver-image}-x86_64-pc99
-# (<build-dir> defaults to <sel4test-tree>/build). Extra -D options, for
+# (<build-dir> defaults to <sel4test-tree>/build). With "smp", the config of
+# the SMP reference (build.sh smp: four cores, one domain) in
+# <sel4test-tree>/build-smp, checked against oracle-smp. Extra -D options, for
 # experiments, override the ones below and skip the config check.
 set -eu
 tree=$(cd "$1" && pwd)
 ref=$(cd "$2" && pwd)
 bdir=${3:-$tree/build}
+nodes=1
+domains=16
+oracle="$ref/oracle"
+if [ "$bdir" = smp ]; then
+    bdir="$tree/build-smp"
+    nodes=4
+    domains=1
+    oracle="$ref/oracle-smp"
+fi
 shift 2
 [ $# -eq 0 ] || shift
 
@@ -41,13 +52,13 @@ cd "$bdir"
         -DKernelDebugBuild=ON \
         -DKernelPrinting=ON \
         -DKernelIsMCS=OFF \
-        -DKernelMaxNumNodes=1 \
+        -DKernelMaxNumNodes=$nodes \
         -DKernelOptimisation=-O2 \
         -DKernelRetypeFanOutLimit=256 \
         -DKernelBenchmarks=none \
         -DKernelDangerousCodeInjection=OFF \
         -DKernelFastpath=OFF \
-        -DKernelNumDomains=16 \
+        -DKernelNumDomains=$domains \
         -DKernelRootCNodeSizeBits=13 \
         -DKernelMaxNumBootinfoUntypedCaps=230 \
         -DKernelFSGSBase=inst \
@@ -60,7 +71,7 @@ cd "$bdir"
         -DKernelXSaveSize=832 \
         "$@" >cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
 
-want="$ref/oracle/kernel_config.json"
+want="$oracle/kernel_config.json"
 got="$bdir/kernel/gen_config/kernel/gen_config.json"
 if [ $# -eq 0 ] && ! cmp -s "$want" "$got"; then
     echo "sel4test-build: kernel config differs from the reference build:" >&2

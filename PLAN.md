@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 7 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 8 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1638,8 +1638,8 @@ Steps:
    - Neither bug is in the compared output, as the reference fails. The test
      of the upper levels therefore uses a core that waits without reading,
      and the checks with a racing reader and with the FS base were
-     temporary. A step that runs them on zeL4 only is wanted (step 8). They
-     have not been reported upstream.
+     temporary; step 8 has them as `test-races-smp`. They have not been
+     reported upstream.
    - Plants at `-smp 4`, each failing: no `remoteQueueUpdate`; no stall in
      `decodeTCBInvocation` or `finaliseCap`; no reschedule after a stall;
      shootdown mask 0; no `tlb_bitmap_set`; the FPU owner switched on or
@@ -1653,16 +1653,78 @@ Steps:
      (`hwASIDInvalidate`, deleting a VSpace in use on another core) and
      interrupts to other cores, both left to sel4test in step 8; GRUB, UEFI
      and hardware with several cores.
-   - To check in step 8: `flushTable` flushes only if the calling thread's
-     own address space is the one changed (without PCID). When a thread in
-     another address space unmaps a page table, a core running the changed
-     one looks left with stale translations. Upstream code, ported as is;
-     read, not tested.
+   - `flushTable` flushes only if the calling thread's own address space is
+     the one changed (without PCID): see step 8, upstream bug 3.
 8. **Checks.** Every root task on both SMP kernels with `bootlog-diff`, at
    `-smp` below, at and above the node limit; a new root task using
    `SetAffinity` (one thread prints); sel4test built for the SMP
    configuration, its multicore tests repeated on the reference first; the
-   GRUB/UEFI steps; a planted bug for each new check.
+   GRUB/UEFI steps; a planted bug for each new check. *Done (2026-12-18).*
+   - The root tasks on both SMP kernels: `test-bootlog-smp` (steps 6 and
+     7). `SetAffinity` is tested in `user/tests/smp.zig`, not in a root
+     task of its own.
+   - `test-sel4test-smp`: sel4test built for the SMP reference's exact
+     configuration (`sel4test-build.sh ... smp`, in `build-smp` of its
+     tree) on both kernels with four cores. 130 tests run, the five
+     `MULTICORE` tests and the SMP IPC and FPU tests among them, with
+     threads of different address spaces on different cores. First four runs
+     each on the reference and on zeL4 under KVM: all passed; since then it
+     has also passed under the emulator, in the matrix.
+   - `test-bootlog-smp-grub` and `test-sel4test-smp-grub` (in
+     `test-grub`): the same through GRUB/UEFI, at `-smp` 4 and 8 and at 4,
+     against the patched reference in the SMP configuration
+     (`build.sh patched-smp`, `.ref/build-patched-smp`).
+   - `test-races-smp`: `user/tests/races.zig`, on zeL4 only, at `-smp` 2, 4
+     and 8: the four upstream bugs zeL4 fixes. It counts reads and system
+     calls that went wrong, so no result depends on how long anything takes.
+     The reference fails it: in one run each, KVM 5 and the emulator 8 of
+     its checks, with the page directory and PDPT cases of bug 1 (5 of 100
+     rounds each) seen for the first time.
+   - **Upstream bug 3, fixed in zeL4: no shootdown from another address
+     space.** Without PCID, `flushTable` flushes only if the address space
+     changed is the calling thread's. On one core no other can be in the
+     TLB, but with SMP another core may be running it: when a thread in
+     address space A unmaps a page table of address space B, a thread of B on
+     another core keeps its access to the pages. It needs no race: in 50 of
+     50 rounds on the reference, KVM and the emulator. zeL4 always flushes
+     with SMP. Not reported upstream.
+   - **Upstream bug 4, fixed in zeL4: a deleted address space stays in use
+     on other cores.** `deleteASID` and `deleteASIDPool` flush the other
+     cores but call `setVMRoot` only on the deleting one. A thread running
+     on another core runs on in the deleted address space, and its page
+     tables can be retyped and reused while that core still walks them. No
+     race is needed: 50 of 50 rounds on the reference, KVM and the emulator,
+     whether the PML4, its untyped or the ASID pool goes. (What happens once
+     the tables are reused was not tried.) zeL4 clears the ASID's entry
+     before the flush, and the remote call then runs `setVMRoot` on a core
+     that is in the address space. Tested with a thread that only computes
+     and with one that makes system calls all the time, so that it is often
+     waiting for the lock when the call comes. Not reported upstream.
+   - Upstream fixed the same bug as bug 2 for Arm (`578e1c557`,
+     `4a69ef85b`, 2026-10-28, both in our revision; sel4test's `TLS0008`),
+     not for x86. All four were found at `c98d70adf`; later upstream code
+     was not looked at.
+   - zeL4 only: `copy_boot_code_aps` refuses to boot if the boot module
+     overlaps the startup code at 0x1000 (step 6's open point), shown with a
+     planted module address. GRUB has put modules at 0x78000 at the lowest
+     so far.
+   - sel4test suspends a helper before it destroys its process, so it does
+     not cover deleting an address space in use, which step 7 left to it;
+     `races.zig` does.
+   - Plants: each fix undone, and for bug 4 each of its three parts, fails
+     `test-races-smp`'s task in 6 of 6 runs (KVM and the emulator, `-smp`
+     4); the fixed kernel passes 18 of 18 (`-smp` 2, 4 and 8). Shootdown
+     mask 0 fails all four new steps.
+   - On one core in ReleaseSafe the code differs from `d824c50` only in
+     `finaliseCap` (the order in `deleteASID` and `deleteASIDPool`, inlined
+     there) and in a `userError` line number in `checkValidIPCBuffer`.
+   - The full matrix, now with `test-sel4test`, `test-sel4test-smp` and
+     `test-races-smp`, passes (12.6, 10.8, 28.6, 16.4 min). The system call
+     cases in `races.zig` came after it; the steps without GRUB, sel4test and
+     `test-gen` were rerun with them in the four configurations and pass.
+   - Not tested: interrupts delivered to other cores (upstream sends every
+     device interrupt to node 0 on x86), the framebuffer console and the USB
+     stick with SMP; hardware (step 9).
 9. **Hardware.** The Ryzen 5 3600 (6 cores, 12 threads; 4 nodes at first,
    so its other APICs are "Not recording this APIC").
 

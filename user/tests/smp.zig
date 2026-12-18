@@ -83,6 +83,9 @@ const Cmd = enum(Word) {
     /// The same, with a system call each time round, whose result shows
     /// whether the kernel skipped it.
     spin_syscall,
+    /// Set another FS base before each system call, for ever, and count in
+    /// `skipped` how often it is not there afterwards (races.zig).
+    spin_base,
     /// Read the word at mr0 and count, for ever.
     spin_read,
     /// Read the word at mr0, count, wait for go without entering the kernel,
@@ -145,6 +148,24 @@ fn handle(id: Word, m: Msg) ?Msg {
                 @as(*volatile Word, &skipped).* += 1;
             }
             counter(id).* +%= 1;
+        },
+        .spin_base => while (true) {
+            const n = counter(id).*;
+            const lost = asm volatile (
+                \\rdfsbase %%r8
+                \\movq %%rsp, %%rbx
+                \\wrfsbase %[v]
+                \\syscall
+                \\movq %%rbx, %%rsp
+                \\rdfsbase %%rax
+                \\wrfsbase %%r8
+                \\subq %[v], %%rax
+                : [r] "={rax}" (-> Word),
+                : [v] "{r12}" ((n & 0xffff) + 1 << 12),
+                  [yield] "{rdx}" (@as(i64, @backingInt(sel4.Sys.SysYield))),
+                : .{ .rbx = true, .rcx = true, .rdx = true, .r8 = true, .r11 = true, .memory = true });
+            if (lost != 0) @as(*volatile Word, &skipped).* += 1;
+            counter(id).* = n +% 1;
         },
         .spin_read => asm volatile (
             \\1: movq (%[p]), %%rax
@@ -304,10 +325,7 @@ fn expectTrue(name: []const u8, got: bool) void {
     expectEq(name, @intFromBool(got), 1);
 }
 
-pub fn run() void {
-    print("== smp\n", .{});
-    const n: Word = c.bi.numNodes;
-
+fn setup() void {
     c.check("retype remote fault ep", c.retypeAt(sel4.EndpointObject, 0, slot(fault_ep)));
     c.check("retype ntfn", c.retypeAt(sel4.NotificationObject, 0, slot(ntfn_to)));
     c.check("retype ntfn", c.retypeAt(sel4.NotificationObject, 0, slot(ntfn_back)));
@@ -315,6 +333,13 @@ pub fn run() void {
     create(0, "remote0");
     create(1, "remote1");
     create(2, "remote2");
+}
+
+pub fn run() void {
+    print("== smp\n", .{});
+    const n: Word = c.bi.numNodes;
+
+    setup();
 
     expect("setaffinity truncated", sel4.invoke(tcbSlot(0), .TCBSetAffinity, &.{}, &.{}), sel4.TruncatedMessage);
     expect("setaffinity past the last core", setAffinity(tcbSlot(0), n), sel4.IllegalOperation);
@@ -452,27 +477,43 @@ fn priorities() void {
     run1("echo", 1, .echo, &.{13});
 }
 
+const base: Word = 3 << 39; // PML4 slot 3: not used elsewhere
+/// A frame, page table, page directory and PDPT for it.
+const caps = [4]Word{ slot(640), slot(641), slot(642), slot(643) };
+const unmaps = [4]sel4.Label{ .X86PageUnmap, .X86PageTableUnmap, .X86PageDirectoryUnmap, .X86PDPTUnmap };
+
+fn retypePaging() void {
+    c.check("retype frame", c.retypeAt(sel4.X86_4K, 0, caps[0]));
+    c.check("retype pt", c.retypeAt(sel4.X86_PageTableObject, 0, caps[1]));
+    c.check("retype pd", c.retypeAt(sel4.X86_PageDirectoryObject, 0, caps[2]));
+    c.check("retype pdpt", c.retypeAt(sel4.X86_PDPTObject, 0, caps[3]));
+}
+
+/// Map the frame at `base` in the root task's VSpace, through all levels.
+fn mapAll() void {
+    c.check("map pdpt", sel4.invoke(caps[3], .X86PDPTMap, &.{ base, 0 }, &.{vs}));
+    c.check("map pd", sel4.invoke(caps[2], .X86PageDirectoryMap, &.{ base, 0 }, &.{vs}));
+    c.check("map pt", sel4.invoke(caps[1], .X86PageTableMap, &.{ base, 0 }, &.{vs}));
+    c.check("map page", sel4.invoke(caps[0], .X86PageMap, &.{ base, 0x3, 0 }, &.{vs}));
+}
+
+/// Unmap whatever is left of it.
+fn unmapAll() void {
+    for (caps, unmaps) |cap, unmap| c.check("unmap the rest", sel4.invoke(cap, unmap, &.{}, &.{}));
+}
+
 /// Unmap a page at each level while its translation is in another core's TLB:
 /// that core's next read must fault. At the page level the other core reads
 /// all the time. At the levels above, the reference kernel flushes before it
 /// clears the entry, so such a reader can load the translation again and read
 /// on (PLAN.md, M8 step 7); there the other core waits without reading.
 fn shootdowns() void {
-    const base: Word = 3 << 39; // PML4 slot 3: not used elsewhere
-    const caps = [4]Word{ slot(640), slot(641), slot(642), slot(643) };
-    c.check("retype frame", c.retypeAt(sel4.X86_4K, 0, caps[0]));
-    c.check("retype pt", c.retypeAt(sel4.X86_PageTableObject, 0, caps[1]));
-    c.check("retype pd", c.retypeAt(sel4.X86_PageDirectoryObject, 0, caps[2]));
-    c.check("retype pdpt", c.retypeAt(sel4.X86_PDPTObject, 0, caps[3]));
+    retypePaging();
     const names = [5][]const u8{ "unmap page being read", "unmap page", "unmap pt", "unmap pd", "unmap pdpt" };
     const levels = [5]usize{ 0, 0, 1, 2, 3 };
-    const unmaps = [4]sel4.Label{ .X86PageUnmap, .X86PageTableUnmap, .X86PageDirectoryUnmap, .X86PDPTUnmap };
 
     for (names, levels, 0..) |name, level, i| {
-        c.check("map pdpt", sel4.invoke(caps[3], .X86PDPTMap, &.{ base, 0 }, &.{vs}));
-        c.check("map pd", sel4.invoke(caps[2], .X86PageDirectoryMap, &.{ base, 0 }, &.{vs}));
-        c.check("map pt", sel4.invoke(caps[1], .X86PageTableMap, &.{ base, 0 }, &.{vs}));
-        c.check("map page", sel4.invoke(caps[0], .X86PageMap, &.{ base, 0x3, 0 }, &.{vs}));
+        mapAll();
         @atomicStore(Word, &go, 0, .release);
         start(0, if (i == 0) .spin_read else .read_twice, &.{base});
         started(0);
@@ -487,6 +528,254 @@ fn shootdowns() void {
         doSuspend(0);
         restart(0);
         run1("echo after fault", 0, .echo, &.{i});
-        for (caps, unmaps) |cap, unmap| c.check("unmap the rest", sel4.invoke(cap, unmap, &.{}, &.{}));
+        unmapAll();
     }
+}
+
+// ---- races (races.zig) ----
+
+/// Checks that the reference kernel fails (PLAN.md, M8 steps 7 and 8): the
+/// root task of test-races-smp, which only zeL4 runs. Nothing here depends on
+/// how long anything takes: a failure is a read or a system call that went
+/// wrong, counted.
+pub fn races() void {
+    print("== races\n", .{});
+    if (c.bi.numNodes == 1) {
+        print("  FAIL: needs more than one core\n", .{});
+        c.failures += 1;
+        return;
+    }
+    setup();
+    expect("setaffinity", setAffinity(tcbSlot(0), 1), sel4.NoError);
+    restart(0);
+    run1("echo", 0, .echo, &.{1});
+    retypePaging();
+
+    // A thread on another core reads the page all the time while the root
+    // task unmaps it, at each level.
+    for ([4][]const u8{ "page", "pt", "pd", "pdpt" }, 0..) |name, level| {
+        var bad: Word = 0;
+        for (0..100) |_| {
+            mapAll();
+            start(0, .spin_read, &.{base});
+            started(0);
+            c.check("unmap", sel4.invoke(caps[level], unmaps[level], &.{}, &.{}));
+            // One count may belong to a read from before the unmap.
+            if (!faults(counter(0).* +% 2)) bad += 1;
+            c.check("suspend reader", sel4.invoke(tcbSlot(0), .TCBSuspend, &.{}, &.{}));
+            restart(0);
+            unmapAll();
+        }
+        print("unmap {s} under a reader, 100 times: ", .{name});
+        expectEq("reads after it", bad, 0);
+    }
+
+    // The same by a thread in another address space, at the levels whose
+    // unmap flushes more than one page. The reader waits without reading, so
+    // only a missing flush can let it read on.
+    makeOther(sel4.CapInitThreadASIDPool, c.ut);
+    for ([4][]const u8{ "page", "pt", "pd", "pdpt" }, 0..) |name, level| {
+        // Many times: a hypervisor can flush a TLB at any moment, which
+        // hides a missing flush.
+        var bad: Word = 0;
+        for (0..50) |_| {
+            mapAll();
+            @atomicStore(Word, &go, 0, .release);
+            start(0, .read_twice, &.{base});
+            started(0);
+            if (otherInvokes(caps[level], unmaps[level]) != sel4.NoError) bad += 1;
+            @atomicStore(Word, &go, 1, .release);
+            if (!faults(2)) bad += 1;
+            c.check("suspend reader", sel4.invoke(tcbSlot(0), .TCBSuspend, &.{}, &.{}));
+            restart(0);
+            unmapAll();
+        }
+        print("unmap {s} from another address space, 50 times: ", .{name});
+        expectEq("reads after it", bad, 0);
+    }
+
+    c.check("delete other tcb", sel4.cnodeDelete(root, other_tcb, depth));
+    for ([_]Word{ other_pml4, other_ep, slot(653), slot(654), slot(655), slot(656) }) |cap| {
+        c.check("delete", sel4.cnodeDelete(root, cap, depth));
+    }
+
+    // Deleting the address space a thread on another core runs in.
+    for ([_]bool{ false, true }) |calls| {
+        for ([_]Deletion{ .vspace, .untyped, .pool }, [_][]const u8{ "vspace", "untyped", "asid pool" }) |what, name| {
+            var bad: Word = 0;
+            for (0..50) |_| {
+                if (!deleteRunning(what, calls)) bad += 1;
+            }
+            print("delete {s} of a running thread{s}, 50 times: ", .{ name, if (calls) " making system calls" else "" });
+            expectEq("ran on after it", bad, 0);
+        }
+    }
+
+    // Stalls of a thread that sets its FS base and enters the kernel, with
+    // threads on the remaining cores keeping the kernel lock busy.
+    for (1..max) |i| if (i + 1 < c.bi.numNodes) {
+        c.check("setaffinity", setAffinity(tcbSlot(i), i + 1));
+        restart(i);
+        start(i, .spin_syscall, &.{sel4.capIdentify(cmdSlot(i))});
+        started(i);
+    };
+    skipped = 0;
+    start(0, .spin_base, &.{});
+    started(0);
+    for (0..20000) |_| {
+        c.check("suspend", sel4.invoke(tcbSlot(0), .TCBSuspend, &.{}, &.{}));
+        c.check("resume", sel4.invoke(tcbSlot(0), .TCBResume, &.{}, &.{}));
+    }
+    expectTrue("the thread runs", moves(0));
+    doSuspend(0);
+    expectEq("lost FS bases in 20000 stalls", @as(*volatile Word, &skipped).*, 0);
+}
+
+/// Whether worker 0 faults before its counter reaches `limit`.
+fn faults(limit: Word) bool {
+    return faultsBefore(counter(0), limit);
+}
+
+/// Whether a fault arrives before `count` reaches `limit`.
+fn faultsBefore(count: *volatile Word, limit: Word) bool {
+    const t0 = rdtsc();
+    while (rdtsc() -% t0 < 40_000_000_000) {
+        const m = sel4.nbRecv(slot(fault_ep));
+        if (m.badge != 0) return true;
+        if (limit <= count.*) return false;
+        std.atomic.spinLoopHint();
+    }
+    return false;
+}
+
+const other_tcb = slot(650);
+const other_pml4 = slot(651);
+const other_ep = slot(652);
+
+/// The only page in the other address space. Makes the system call its
+/// registers hold, sends the reply's tag to the endpoint r13 and spins.
+export fn zel4_other_entry() align(4096) callconv(.naked) noreturn {
+    asm volatile (
+        \\movq %rsp, %rbx
+        \\syscall
+        \\movq %rsi, %r10
+        \\movq %r13, %rdi
+        \\movq %rbp, %rsi
+        \\movq %r14, %rdx
+        \\syscall
+        \\1: pause
+        \\jmp 1b
+        // zel4_other_spin: count at rdi for ever.
+        \\.global zel4_other_spin
+        \\zel4_other_spin:
+        \\incq (%rdi)
+        \\jmp zel4_other_spin
+        // zel4_other_calls: the same with a system call (rdx) each time.
+        \\.global zel4_other_calls
+        \\zel4_other_calls:
+        \\incq (%rdi)
+        \\syscall
+        \\jmp zel4_other_calls
+    );
+}
+extern const zel4_other_spin: u8;
+extern const zel4_other_calls: u8;
+
+/// What deleteRunning deletes.
+const Deletion = enum {
+    /// The PML4's capabilities, the thread's own first.
+    vspace,
+    /// Its untyped's children: the thread's own capability is the last, and
+    /// still in place when the address space goes.
+    untyped,
+    /// The ASID pool.
+    pool,
+};
+
+/// Delete the address space, or its ASID pool, of a thread that runs on
+/// another core: it must not run on there once the deletion returns. With
+/// `calls` it makes system calls, so that it is often waiting for the kernel
+/// lock when its address space goes.
+fn deleteRunning(what: Deletion, calls: bool) bool {
+    const pool = what == .pool;
+    const pool_ut = slot(660);
+    const pool_cap = slot(661);
+    const code = @intFromPtr(&zel4_other_entry);
+    // In the other address space the counter's frame is in the code's page
+    // table, at an address its code does not use.
+    const there = (code & ~@as(Word, 0x1fffff)) + 0x1ff000;
+    const copy = slot(662);
+    if (pool) {
+        c.check("retype pool untyped", c.retypeAt(sel4.UntypedObject, 12, pool_ut));
+        c.check("make pool", sel4.invoke(sel4.CapASIDControl, .X86ASIDControlMakePool, &.{ pool_cap, depth }, &.{ pool_ut, root }));
+    }
+    if (what == .untyped) c.check("retype pml4 untyped", c.retypeAt(sel4.UntypedObject, 12, pool_ut));
+    makeOther(if (pool) pool_cap else sel4.CapInitThreadASIDPool, if (what == .untyped) pool_ut else c.ut);
+    mapAll();
+    const count: *volatile Word = @ptrFromInt(base);
+    count.* = 0;
+    c.check("copy counter frame", sel4.cnodeCopy(root, copy, depth, root, caps[0], depth, sel4.AllRights));
+    c.check("map counter", sel4.invoke(copy, .X86PageMap, &.{ there, 0x3, 0 }, &.{other_pml4}));
+    c.check("move other", setAffinity(other_tcb, 1));
+    var regs: [20]Word = @splat(0);
+    regs[0] = @intFromPtr(if (calls) &zel4_other_calls else &zel4_other_spin); // rip
+    regs[6] = @bitCast(@as(i64, @backingInt(sel4.Sys.SysYield))); // rdx
+    regs[8] = there; // rdi
+    c.check("start other", w.writeRegisters(other_tcb, true, &regs));
+    const t0 = rdtsc();
+    while (count.* == 0 and rdtsc() -% t0 < 40_000_000_000) std.atomic.spinLoopHint();
+    const ran = count.* != 0;
+
+    switch (what) {
+        .vspace => {
+            c.check("revoke pml4", sel4.cnodeRevoke(root, other_pml4, depth));
+            c.check("delete pml4", sel4.cnodeDelete(root, other_pml4, depth));
+        },
+        .untyped, .pool => c.check("revoke untyped", sel4.cnodeRevoke(root, pool_ut, depth)),
+    }
+    const ok = ran and faultsBefore(count, count.* +% 2);
+
+    c.check("delete other tcb", sel4.cnodeDelete(root, other_tcb, depth));
+    unmapAll();
+    for ([_]Word{ other_pml4, other_ep, slot(653), slot(654), slot(655), slot(656), copy, pool_ut }) |cap| {
+        c.check("delete", sel4.cnodeDelete(root, cap, depth));
+    }
+    return ok;
+}
+
+/// A thread on the root task's core, below it, in an address space with
+/// nothing but zel4_other_entry's page.
+fn makeOther(asid_pool: Word, pml4_ut: Word) void {
+    const code = @intFromPtr(&zel4_other_entry);
+    const frame = slot(653);
+    c.check("retype pml4", sel4.untypedRetype(pml4_ut, sel4.X64_PML4Object, 0, root, 0, 0, other_pml4, 1));
+    c.check("assign asid", sel4.invoke(asid_pool, .X86ASIDPoolAssign, &.{}, &.{other_pml4}));
+    c.check("retype pdpt", c.retypeAt(sel4.X86_PDPTObject, 0, slot(654)));
+    c.check("retype pd", c.retypeAt(sel4.X86_PageDirectoryObject, 0, slot(655)));
+    c.check("retype pt", c.retypeAt(sel4.X86_PageTableObject, 0, slot(656)));
+    c.check("map pdpt", sel4.invoke(slot(654), .X86PDPTMap, &.{ code, 0 }, &.{other_pml4}));
+    c.check("map pd", sel4.invoke(slot(655), .X86PageDirectoryMap, &.{ code, 0 }, &.{other_pml4}));
+    c.check("map pt", sel4.invoke(slot(656), .X86PageTableMap, &.{ code, 0 }, &.{other_pml4}));
+    c.check("copy code frame", sel4.cnodeCopy(root, frame, depth, root, w.frameCap(code), depth, sel4.AllRights));
+    c.check("map code frame", sel4.invoke(frame, .X86PageMap, &.{ code, 0x2, 0 }, &.{other_pml4}));
+    c.check("retype ep", c.retypeAt(sel4.EndpointObject, 0, other_ep));
+    c.check("retype tcb", c.retypeAt(sel4.TCBObject, 0, other_tcb));
+    c.check("configure other", sel4.tcbConfigure(other_tcb, faultSlot(0), root, other_pml4, 0, 0));
+    c.check("set other priority", w.setPriority(other_tcb, self, w.prio));
+}
+
+/// Have that thread invoke `cap`, without arguments; the reply's label.
+fn otherInvokes(cap: Word, label: sel4.Label) Word {
+    c.check("suspend other", sel4.invoke(other_tcb, .TCBSuspend, &.{}, &.{}));
+    var regs: [20]Word = @splat(0);
+    regs[0] = @intFromPtr(&zel4_other_entry); // rip
+    regs[6] = @bitCast(@as(i64, @backingInt(sel4.Sys.SysCall))); // rdx
+    regs[7] = @bitCast(sel4.MessageInfo{ .label = @truncate(@backingInt(label)) }); // rsi
+    regs[8] = cap; // rdi
+    regs[9] = @bitCast(sel4.MessageInfo{ .length = 1 }); // rbp
+    regs[15] = other_ep; // r13
+    regs[16] = @bitCast(@as(i64, @backingInt(sel4.Sys.SysSend))); // r14
+    c.check("start other", w.writeRegisters(other_tcb, true, &regs));
+    const reply: sel4.MessageInfo = @bitCast(sel4.recv(other_ep).mr[0]);
+    return reply.label;
 }

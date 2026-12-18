@@ -11,6 +11,13 @@
 // the TLB inlines of include/arch/x86/arch/64/mode/machine.h and the
 // tlb.h headers. Also include/arch/x86/arch/kernel/vspace.h and
 // include/arch/x86/arch/64/mode/kernel/vspace.h. No PCID, no SKIM window.
+//
+// Differences from upstream, for SMP (marked "zeL4:"; PLAN.md, M8):
+//   - unmapPageTable, unmapPageDirectory and unmapPDPT clear the entry before
+//     they flush;
+//   - flushTable flushes whatever address space the current thread is in;
+//   - deleteASID and deleteASIDPool clear the ASID's entry before they flush,
+//     and the other cores then leave the address space.
 
 const std = @import("std");
 const config = @import("config");
@@ -872,6 +879,8 @@ pub fn deleteASIDPool(asid_base: asid_t, pool: *st.asid_pool_t) void {
     std.debug.assert(t.IS_ALIGNED(asid_base, st.asidLowBits));
 
     if (sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] == pool) {
+        // zeL4: first, as in deleteASID; upstream does it after the loop.
+        sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] = null;
         var offset: t.word_t = 0;
         while (offset < t.BIT(st.asidLowBits)) : (offset += 1) {
             const asid_map = pool.array[offset];
@@ -880,7 +889,6 @@ pub fn deleteASIDPool(asid_base: asid_t, pool: *st.asid_pool_t) void {
                 hwASIDInvalidate(asid_base + offset, vspace);
             }
         }
-        sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] = null;
         setVMRoot(ks.NODE_STATE().ksCurThread);
     }
 }
@@ -912,8 +920,10 @@ pub fn deleteASID(asid: asid_t, vspace: *vspace_root_t) void {
     if (asid_map.get_type() == .asid_map_vspace and
         asid_map.asid_map_vspace_get_vspace_root() == @intFromPtr(vspace))
     {
-        hwASIDInvalidate(asid, vspace);
+        // zeL4: the entry goes first, so that the other cores leave the
+        // address space (Mode_handleRemoteCall). Upstream flushes first.
         poolPtr.array[st.ASID_LOW(asid)] = s.asid_map_t.asid_map_none_new();
+        hwASIDInvalidate(asid, vspace);
         setVMRoot(ks.NODE_STATE().ksCurThread);
     }
 }
@@ -1038,7 +1048,11 @@ pub fn flushTable(vspace: *vspace_root_t, vptr: t.word_t, pt: *[512]s.pte_t, asi
     var i: t.word_t = 0;
     while (i < t.BIT(t.PT_INDEX_BITS)) : (i += 1) {
         if (pt[i].get_present() != 0) {
-            if (config.support_pcid or (isValidNativeRoot(threadRoot) and
+            // zeL4: with SMP always, as another core may run the changed
+            // address space whatever the current thread's is. Upstream
+            // checks only the current thread's and leaves that core's
+            // translations in place.
+            if (config.support_pcid or config.enable_smp_support or (isValidNativeRoot(threadRoot) and
                 st.pptr_of_cap(threadRoot) == @intFromPtr(vspace)))
             {
                 invalidateTranslationSingleASID(vptr +% (i << t.PAGE_BITS), asid, tlbMask(vspace));

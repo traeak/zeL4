@@ -15,7 +15,8 @@
 # benchmark (zig build bench-ipc). With "smp", the unpatched source for
 # four cores (CONFIG_MAX_NUM_NODES=4; upstream allows SMP only with one
 # scheduling domain, so CONFIG_NUM_DOMAINS=1) in <out-dir>/build-smp, with
-# its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8);
+# its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8). With
+# "patched-smp", "patched" and "smp" together, in <out-dir>/build-patched-smp;
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -33,7 +34,11 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build="$out/build"
 
-if [ "$variant" = patched ] || [ "$variant" = patched-fb ]; then
+if [ "$variant" = patched-smp ]; then
+    nodes=4
+    domains=1
+fi
+if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = patched-smp ]; then
     here=$(cd "$(dirname "$0")" && pwd)
     patchfiles="$here/patches/*.patch"
     [ "$variant" = patched-fb ] && patchfiles="$patchfiles $here/fb-patches/*.patch"

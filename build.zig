@@ -418,6 +418,13 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // M8: checks that the SMP reference fails, on zeL4 alone (PLAN.md, M8
+    // steps 7 and 8).
+    const test_races_smp = b.step("test-races-smp", "zeL4's SMP kernel: races between cores that the reference has, -smp 2, 4 and 8 (M8)");
+    for ([_][]const u8{ "2", "4", "8" }) |n| {
+        test_races_smp.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_smp32, smp.races.?, &.{"ZEL4-RACES-OK"}, &.{ "-smp", n }));
+    }
+
     // ---- IPC benchmark ------------------------------------------------------
     // user/ipcbench on zeL4 (ReleaseSafe and ReleaseFast kernels) and on the
     // reference kernel in three builds: the test reference (debug build,
@@ -538,6 +545,39 @@ pub fn build(b: *std.Build) void {
         test_sel4test.dependOn(&diff.step);
     }
 
+    // The same for the SMP configuration on four cores (M8).
+    const test_sel4test_smp = b.step("test-sel4test-smp", "Run sel4test on the SMP reference and zeL4's SMP kernel, four cores, and compare the results (M8)");
+    const build_st_smp = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test", ".ref", "smp" });
+    build_st_smp.has_side_effects = true;
+    build_st_smp.step.dependOn(&ref_smp_build.step);
+    // Both builds install into the same .ref/venv.
+    build_st_smp.step.dependOn(&build_st.step);
+    {
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("sel4test smp {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.step.dependOn(&build_st_smp.step);
+            run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-smp-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            var args = qemuArgs(qemu_cpu, kvm);
+            args[1] = "pc";
+            args[5] = "3G";
+            run.addArgs(&args);
+            run.addArgs(&.{ "-smp", "4", "-kernel" });
+            run.addFileArg(k);
+            run.addArgs(&.{ "-initrd", ".ref/sel4test/build-smp/images/sel4test-driver-image-x86_64-pc99" });
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff smp");
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_smp.dependOn(&diff.step);
+    }
+
     // ---- GRUB/UEFI boot (M7) ------------------------------------------------
     // The same checks with the kernels booted by GRUB 2 (Multiboot 2) under
     // OVMF instead of QEMU's -kernel (Multiboot 1). GRUB takes the ELF64
@@ -618,6 +658,60 @@ pub fn build(b: *std.Build) void {
         diff.has_side_effects = true;
         test_sel4test_grub.dependOn(&diff.step);
     }
+    // The SMP configuration through GRUB (M8): each root task with four and
+    // eight CPUs, and sel4test with four, against the patched SMP reference.
+    const ref_patched_smp_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-smp" });
+    ref_patched_smp_build.has_side_effects = true;
+    ref_patched_smp_build.step.dependOn(&ref_build.step);
+    b.step("ref-patched-smp", "Build the patched reference kernel in the SMP configuration, for the GRUB/UEFI steps (M8)").dependOn(&ref_patched_smp_build.step);
+    var grub_smp = grub;
+    grub_smp.ref_kernel = b.path(".ref/build-patched-smp/kernel.elf");
+    grub_smp.ref_dep = &ref_patched_smp_build.step;
+    grub_smp.zel4_kernel = kernel_smp.getEmittedBin();
+    const test_bootlog_smp_grub = b.step("test-bootlog-smp-grub", "Compare zeL4's SMP kernel with the patched SMP reference through GRUB/UEFI, boot log to halt, -smp 4 and 8 (M8)");
+    for ([_][]const u8{ "4", "8" }) |n| {
+        grub_smp.qemu_extra = b.allocator.dupe([]const u8, &.{ "-smp", n }) catch @panic("OOM");
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello }) |task| {
+            const end_marker = "Kernel entry via";
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]bool{ true, false }, 0..) |is_ref, i| {
+                logs[i] = grubRun(b, qemu_check, grub_smp, is_ref, qemu_cpu, kvm, task.getEmittedBin(), null, task.name, &.{end_marker}, .{
+                    .name = b.fmt("grub-{s}-smp{s}-{s}.log", .{ task.name, n, if (is_ref) "ref" else "zel4" }),
+                    .linger_ms = "500",
+                }, null).log.?;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff grub smp{s} {s}", .{ n, task.name }));
+            diff.addArg(end_marker);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_bootlog_smp_grub.dependOn(&diff.step);
+        }
+    }
+    const test_sel4test_smp_grub = b.step("test-sel4test-smp-grub", "Run the patched sel4test through GRUB/UEFI on the patched SMP reference and zeL4's SMP kernel, four cores, and compare the results (M8)");
+    {
+        const build_st_patched_smp = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test-patched", ".ref", "smp" });
+        build_st_patched_smp.has_side_effects = true;
+        build_st_patched_smp.step.dependOn(&ref_smp_build.step);
+        build_st_patched_smp.step.dependOn(&build_st_patched.step);
+        build_st_patched_smp.step.dependOn(&build_st_smp.step);
+        grub_smp.qemu_extra = &.{ "-smp", "4" };
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, 0..) |is_ref, i| {
+            logs[i] = grubRun(b, qemu_check, grub_smp, is_ref, qemu_cpu, kvm, b.path(".ref/sel4test-patched/build-smp/images/sel4test-driver-image-x86_64-pc99"), &build_st_patched_smp.step, "sel4test", &.{"Test suite "}, .{
+                .name = b.fmt("grub-sel4test-smp-{s}.log", .{if (is_ref) "ref" else "zel4"}),
+                .linger_ms = "1000",
+            }, null).log.?;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff grub smp");
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_smp_grub.dependOn(&diff.step);
+    }
+
     // sel4test with its timer on the PIT, as on the test machine, whose
     // HPET is 32-bit (tools/ref/sel4test-patches/0002; PLAN.md, M7 step 6):
     // QEMU's HPET is always 64-bit, so the runs turn it off, and with no
@@ -908,6 +1002,8 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_bootlog_grub);
     test_grub.dependOn(test_sel4test_grub);
     test_grub.dependOn(test_sel4test_pit_grub);
+    test_grub.dependOn(test_bootlog_smp_grub);
+    test_grub.dependOn(test_sel4test_smp_grub);
     test_grub.dependOn(test_fbcon_grub);
     test_grub.dependOn(test_fbcon_ref_grub);
     test_grub.dependOn(test_fbcon_remap_grub);
@@ -1201,6 +1297,8 @@ const Configured = struct {
     bidump: *std.Build.Step.Compile,
     hello: *std.Build.Step.Compile,
     tests: *std.Build.Step.Compile,
+    /// SMP configuration only.
+    races: ?*std.Build.Step.Compile,
 };
 
 /// Generate the code for a configuration and build its libsel4 and root
@@ -1305,9 +1403,8 @@ fn configure(
     // instance of the generated stubs over rec_sys.zig, which records each
     // stub's reply so the tests can print all of it.
     const tests = userImage(b, b.fmt("tests-roottask{s}", .{suffix}), "user/tests/main.zig", user_target, optimize);
-    tests.root_module.addImport("api", api_module);
-    tests.root_module.addImport("sel4", libsel4.sel4);
-    tests.root_module.addImport("rt", rt_module);
+    // races: with the same modules, the checks only zeL4 passes (M8).
+    const races = if (kconfig.max_num_nodes == 1) null else userImage(b, b.fmt("races-roottask{s}", .{suffix}), "user/tests/races.zig", user_target, optimize);
     const rec_sys = b.createModule(.{
         .root_source_file = b.path("user/tests/rec_sys.zig"),
         .imports = &.{
@@ -1315,17 +1412,23 @@ fn configure(
             .{ .name = "sel4_sys_real", .module = libsel4.sys },
         },
     });
-    tests.root_module.addImport("rec_sys", rec_sys);
     // A copy: one file cannot be the root of two modules in one image.
     const client_rec_zig = b.addWriteFiles().addCopyFile(client_zig, "sel4_client_rec.zig");
-    tests.root_module.addImport("client_rec", b.createModule(.{
+    const client_rec = b.createModule(.{
         .root_source_file = client_rec_zig,
         .imports = &.{
             .{ .name = "api", .module = api_module },
             .{ .name = "sel4_types", .module = libsel4.types },
             .{ .name = "sel4_sys", .module = rec_sys },
         },
-    }));
+    });
+    for ([_]?*std.Build.Step.Compile{ tests, races }) |task| if (task) |tk| {
+        tk.root_module.addImport("api", api_module);
+        tk.root_module.addImport("sel4", libsel4.sel4);
+        tk.root_module.addImport("rt", rt_module);
+        tk.root_module.addImport("rec_sys", rec_sys);
+        tk.root_module.addImport("client_rec", client_rec);
+    };
 
     return .{
         .kconfig = kconfig,
@@ -1341,6 +1444,7 @@ fn configure(
         .bidump = bidump,
         .hello = hello,
         .tests = tests,
+        .races = races,
     };
 }
 

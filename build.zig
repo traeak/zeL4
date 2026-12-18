@@ -23,7 +23,8 @@
 //   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
 //                             needs grub-mkstandalone, OVMF); test-fbcon-grub, zeL4's framebuffer console;
-//                             test-usb, the USB stick tree booted entry by entry
+//                             test-usb, the USB stick tree booted entry by entry;
+//                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
 const std = @import("std");
@@ -571,6 +572,30 @@ pub fn build(b: *std.Build) void {
         diff.has_side_effects = true;
         test_sel4test_grub.dependOn(&diff.step);
     }
+    // sel4test with its timer on the PIT, as on the test machine, whose
+    // HPET is 32-bit (tools/ref/sel4test-patches/0002; PLAN.md, M7 step 6):
+    // QEMU's HPET is always 64-bit, so the runs turn it off, and with no
+    // HPET in the ACPI tables sel4test uses the PIT. Both kernels' results
+    // must agree.
+    const test_sel4test_pit_grub = b.step("test-sel4test-pit-grub", "Run the patched sel4test through GRUB/UEFI with QEMU's HPET off (the PIT) on the patched reference and zeL4 and compare the results");
+    {
+        var grub_pit = grub;
+        grub_pit.qemu_extra = &.{ "-machine", "hpet=off" };
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, 0..) |is_ref, i| {
+            const r = grubRun(b, qemu_check, grub_pit, is_ref, qemu_cpu, kvm, b.path(sel4test_patched_image), &build_st_patched.step, "sel4test", &.{"Test suite "}, .{
+                .name = b.fmt("grub-sel4test-pit-{s}.log", .{if (is_ref) "ref" else "zel4"}),
+                .linger_ms = "1000",
+            }, null);
+            logs[i] = r.log.?;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff grub pit");
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_pit_grub.dependOn(&diff.step);
+    }
 
     // The framebuffer console (PLAN.md, M7 step 4): with fb_console on both
     // kernels, the serial output must still equal the reference's, and
@@ -792,6 +817,7 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_ref_cpus_grub);
     test_grub.dependOn(test_bootlog_grub);
     test_grub.dependOn(test_sel4test_grub);
+    test_grub.dependOn(test_sel4test_pit_grub);
     test_grub.dependOn(test_fbcon_grub);
     test_grub.dependOn(test_fbcon_ref_grub);
     test_grub.dependOn(test_usb);
@@ -1099,6 +1125,8 @@ const Grub = struct {
     /// The step that builds ref_kernel (a path written by a script).
     ref_dep: *std.Build.Step,
     zel4_kernel: std.Build.LazyPath,
+    /// More QEMU arguments for every run.
+    qemu_extra: []const []const u8 = &.{},
 };
 
 /// GRUB as one standalone EFI image (BOOTX64.EFI) from the host's
@@ -1228,6 +1256,7 @@ fn grubRun(
     run.addArg("-drive");
     run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
     run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+    run.addArgs(grub.qemu_extra);
     if (fb) |f| run.addArgs(f.qemu);
     run.has_side_effects = true;
     return .{ .step = &run.step, .log = saved, .screen = screen };

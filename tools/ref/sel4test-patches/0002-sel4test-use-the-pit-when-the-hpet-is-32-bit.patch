@@ -1,0 +1,89 @@
+SPDX-License-Identifier: BSD-2-Clause
+Derived from sel4test apps/sel4test-driver/src/main.c and util_libs
+libplatsupport (src/plat/pc99/ltimer.c, src/plat/pc99/hpet.c,
+plat_include/pc99/platsupport/plat/hpet.h):
+  Copyright 2017, Data61, CSIRO (ABN 41 687 119 230)
+
+zeL4 patch to sel4test, applied after 0001 by tools/ref/sel4test-patch.sh
+only to the patched copy (.ref/sel4test-patched).
+
+sel4test: use the PIT when the HPET's timer 0 is 32-bit
+
+hpet_init requires a 64-bit timer 0 ("This driver expects hpet timer0 to be
+64bit"). On the test machine (Ryzen 5 3600) the HPET's timer 0 is 32-bit, so
+the sel4test driver's timer setup failed and it aborted before any test
+(PLAN.md, M7 step 6). Two changes let it use the PIT instead:
+
+- ltimer_hpet_describe_with_region, which already maps the HPET to read its
+  capabilities, now also checks timer 0's size (hpet_supports_64bit_timer0)
+  and fails when it is 32-bit; _ltimer_default_describe then uses the PIT,
+  as it does when there is no HPET. A 64-bit HPET (QEMU's) is used as
+  before.
+- The driver never set up the IO port ops, so pit_init failed (EINVAL)
+  whenever the PIT was chosen, also without an HPET at all. init_env now
+  calls sel4platsupport_new_arch_ops after sel4platsupport_new_io_ops.
+
+diff -ruN a/projects/sel4test/apps/sel4test-driver/src/main.c b/projects/sel4test/apps/sel4test-driver/src/main.c
+--- a/projects/sel4test/apps/sel4test-driver/src/main.c
++++ b/projects/sel4test/apps/sel4test-driver/src/main.c
+@@ -122,6 +122,11 @@
+ 
+     error = sel4platsupport_new_io_ops(&env->vspace, &env->vka, &env->simple, &env->ops);
+     ZF_LOGF_IF(error, "Failed to initialise IO ops");
++
++    /* the IO port ops on x86 (nothing on other architectures): the PIT, the
++     * timer used without a usable HPET, is driven through IO ports */
++    error = sel4platsupport_new_arch_ops(&env->ops, &env->simple, &env->vka);
++    ZF_LOGF_IF(error, "Failed to initialise arch IO ops");
+ }
+ 
+ /* Free a list of objects */
+diff -ruN a/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/hpet.h b/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/hpet.h
+--- a/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/hpet.h
++++ b/projects/util_libs/libplatsupport/plat_include/pc99/platsupport/plat/hpet.h
+@@ -50,6 +50,10 @@
+ bool hpet_supports_fsb_delivery(void *vaddr);
+ 
+ /* Queries the HPET device mapped at the provided vaddr and returns
++ * whether timer0 is 64 bit, which hpet_init requires */
++bool hpet_supports_64bit_timer0(void *vaddr);
++
++/* Queries the HPET device mapped at the provided vaddr and returns
+  * the mask of interrupts supported by IOAPIC delivery */
+ uint32_t hpet_ioapic_irq_delivery_mask(void *vaddr);
+ 
+diff -ruN a/projects/util_libs/libplatsupport/src/plat/pc99/hpet.c b/projects/util_libs/libplatsupport/src/plat/pc99/hpet.c
+--- a/projects/util_libs/libplatsupport/src/plat/pc99/hpet.c
++++ b/projects/util_libs/libplatsupport/src/plat/pc99/hpet.c
+@@ -191,6 +191,13 @@
+     return !!(timer0_config_low & BIT(TN_FSB_INT_DEL_CAP));
+ }
+ 
++bool hpet_supports_64bit_timer0(void *vaddr)
++{
++    hpet_timer_t *timer0 = hpet_get_hpet_timer(vaddr, 0);
++    uint32_t timer0_config_low = timer0->config;
++    return !!(timer0_config_low & BIT(TN_SIZE_CAP));
++}
++
+ uint32_t hpet_ioapic_irq_delivery_mask(void *vaddr)
+ {
+     hpet_timer_t *timer0 = hpet_get_hpet_timer(vaddr, 0);
+diff -ruN a/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c b/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
+--- a/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
++++ b/projects/util_libs/libplatsupport/src/plat/pc99/ltimer.c
+@@ -485,6 +485,14 @@
+         return ENOSYS;
+     }
+ 
++    /* hpet_init only drives a 64 bit timer0; with a 32 bit one (as on the
++     * zeL4 test machine) fail here, so _ltimer_default_describe uses the PIT */
++    if (!hpet_supports_64bit_timer0(vaddr)) {
++        ZF_LOGE("HPET timer0 is not 64 bit: using the PIT instead");
++        ps_pmem_unmap(&ops, region, vaddr);
++        return ENOSYS;
++    }
++
+     /* first try to use MSIs */
+     if (hpet_supports_fsb_delivery(vaddr)) {
+         irq->type = PS_MSI;

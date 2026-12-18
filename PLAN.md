@@ -1133,6 +1133,71 @@ Proposed steps:
      bring back, with photos of both kernels' last screens.
    - Record here: the machine model and CPU, and for each entry on each
      kernel its last lines or the photo's reading.
+   - GRUB always prints "WARNING: no console will be available to OS"
+     when it loads either kernel (also in QEMU): their Multiboot 2 headers
+     ask for no console, and GRUB still sets the graphics mode. It is not
+     an error. A screen that keeps GRUB's text after it means the console
+     did not start (on the test machine: Above 4G Decoding on; the runs
+     need it and Resizable BAR off).
+   Results:
+   - 2026-12-17, first run: with Above 4G Decoding on, every entry left
+     GRUB's text on the screen (the console off: framebuffer above 4 GiB,
+     as expected). With it and Resizable BAR off, "zeL4: stub" ran
+     to the end on the screen (1680x1050 over HDMI to DVI, so 2x glyphs):
+     `ZEL4-STUB-OK`, the halt report and `ZEL4-USER-TICKS-OK` (kernel
+     stack high water 1008 bytes, ReleaseSafe). The boot log shows several CPU
+     entries in the MADT (the photo shows APIC ids up to 0xd, all but the
+     first "Not recording": single core), two IOAPICs (the second not recorded), 6 available
+     memory regions up to 0x83f380000 (about 33 GiB) and 1 CPU detected.
+     CPU: AMD Ryzen 5 3600 (Zen 2, 6 cores, 12 threads, which fits the
+     MADT's APIC ids up to 0xd); machine model not recorded.
+   - 2026-12-17, all ten entries (photos, not kept in the repo):
+     - stub, bidump, tests, hello: pass on both kernels (`ZEL4-STUB-OK`;
+       `ZEL4-PREEMPT-OK`, zeL4 also `ZEL4-USER-TICKS-OK`, 70 ticks;
+       `ZEL4-TESTS-END failures=0`, `ZEL4-TESTS-OK`; `ZEL4-HELLO-OK`).
+       The visible lines agree between the kernels apart from what
+       `bootlog-diff` masks (`userError` line numbers such as
+       decodeInvocation/469 against /643, the load address of the image,
+       0x187000 against 0x763000, and the reserved region's end). zeL4's
+       kernel stack high water: 1008 (stub, bidump), 1200 (tests), 1160
+       (hello) bytes.
+     - zeL4's hello run printed "Received unhandled reserved IRQ: 7" once,
+       before `ZEL4-HELLO-BEGIN`; the reference's run did not. IRQ 7 is
+       the legacy PIC's spurious vector, which can arrive at any time even
+       with the PIC masked, and upstream prints the same message for it; to
+       be checked with repeated runs on both kernels before calling it
+       timing.
+     - sel4test: fails the same way on both kernels, before any test: its
+       HPET driver (libplatsupport) stops with "hpet_init@hpet.c:222 This
+       driver expects hpet timer0 to be 64bit", then "Failed to setup the
+       timers" and abort. This machine's HPET timer 0 is 32-bit. A sel4test problem, not a kernel one; it needs a
+       sel4test patch (another timer, such as the PIT, when the HPET is not
+       usable) before sel4test can run here.
+     - Fix (2026-12-17): `tools/ref/sel4test-patches/0002-sel4test-use-the-pit-when-the-hpet-is-32-bit.patch`
+       (BSD-2-Clause). `ltimer_hpet_describe_with_region` checks timer 0's
+       size (new `hpet_supports_64bit_timer0`) and fails for a 32-bit one,
+       printing "HPET timer0 is not 64 bit: using the PIT instead" (at
+       error level, since sel4test shows only errors), so
+       `_ltimer_default_describe` takes its PIT path. That path had never
+       worked in the driver: it did not set up the IO port ops, so
+       `pit_init` returned EINVAL ("Failed to setup the timers", also the
+       failure step 3a saw without ACPI tables). The driver now calls
+       `sel4platsupport_new_arch_ops`. The timer firmware setting is not
+       offered on the test machine's board.
+     - Checks: `zig build test-sel4test-pit-grub` (part of `test-grub`)
+       runs the patched sel4test on both kernels with QEMU's HPET off
+       (`-machine hpet=off`; QEMU's HPET is always 64-bit), so sel4test uses
+       the PIT: 127 tests agree, all passing. Before the IO port fix it
+       failed on both kernels at the timer setup. Forcing the new check to
+       report 32-bit (restored) made `test-sel4test-grub` print the message
+       and pass on the PIT on both kernels, with QEMU's HPET present. With
+       the 64-bit HPET, the runs are unchanged. The full set of steps
+       passes under KVM and the emulator, in Debug and ReleaseSafe (6.9,
+       6.3, 19.0 and 10.6 minutes).
+   - Wanted later (decided 2026-12-17): run with Above 4G Decoding and
+     Resizable BAR on. Both consoles then need to map a framebuffer above
+     4 GiB (possibly above the kernel window's 512 GiB), in zeL4 and in the
+     reference patch, checked in QEMU with a high BAR first.
 
 Hardware risks, to be observed on the reference first if it can show
 output (see open questions):

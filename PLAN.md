@@ -1345,6 +1345,50 @@ M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether
 they are right.
 
+## IPC benchmark
+
+Added 2026-12-17: `zig build bench-ipc` runs `user/ipcbench` on five
+kernels, one after another under QEMU (`-cpu EPYC`, KVM by default), and
+`tools/ipcbench-report` prints a table. Timing only: nothing is compared,
+and no other step runs it.
+- The root task (ReleaseFast, the same image on every kernel) and a server
+  thread at the same priority (`seL4_MaxPrio`, so upstream's fastpath may
+  take both directions) measure, in TSC ticks per operation, the median and
+  the minimum of 101 batches of 1000 after 2000 warm-up operations:
+  `seL4_Yield` (a system call that switches to no other thread), and
+  `seL4_Call` answered by `seL4_ReplyRecv` with 0, 4 (all in registers,
+  the fastpath's limit) and 10 words (6 through the IPC buffer).
+- Kernels: the reference as tested (debug build, fastpath off,
+  `.ref/build`); the reference without `CONFIG_DEBUG_BUILD` (printing
+  kept) with the fastpath off and on (`tools/ref/build.sh bench` and
+  `bench-fastpath`, `.ref/build-bench*`); zeL4 built ReleaseSafe and
+  ReleaseFast (`zel4Kernel` in build.zig; zeL4's config is always the debug
+  build's). Without `CONFIG_DEBUG_BUILD` the root task's final
+  `seL4_DebugHalt` is an unknown system call; the marker comes first.
+- First results, on the dev host (Ryzen 7 5700X, KVM), three runs. Medians
+  move by about 10% between runs, so only differences larger than that
+  mean anything. One run:
+```
+kernel                                   yield             call0             call4            call10
+reference debug                  357.5 (284.5)   1953.6 (1819.2)   2050.4 (1842.3)   2057.5 (1813.6)
+reference release                302.7 (268.3)   1824.7 (1590.1)   1805.5 (1642.2)   1813.8 (1663.3)
+reference release+fastpath       287.4 (250.1)   1397.5 (1221.7)   1430.0 (1351.6)   1914.0 (1621.5)
+zeL4 safe                        346.6 (267.2)   2021.3 (1608.3)   2071.1 (1732.7)   2132.1 (1760.3)
+zeL4 fast                        309.2 (289.7)   1977.4 (1749.8)   2024.2 (1563.8)   2030.6 (1806.2)
+```
+  Over the three runs: a round trip costs about 2000-2150 ticks on zeL4
+  (Safe and Fast alike), about 1950-2000 on the reference as tested, about
+  1800 on the reference release build, and about 1330-1400 with its
+  fastpath (0 and 4 words; 10 words always take the slow path). So zeL4's
+  slow path is within about 10-15% of upstream's release build, and the
+  fastpath saves about a quarter of a round trip; `seL4_Yield` is about
+  300 ticks everywhere.
+- Open: why a round trip costs about 2000 ticks under KVM, several times a
+  bare system call (the TSC runs at a fixed rate, not the core clock;
+  hardware numbers will tell); where zeL4's extra 10-15% goes (profile
+  before guessing); runs on the test machine (the stick has neither the
+  benchmark nor the release kernels yet); a port of the fastpath.
+
 ## Userspace, drivers and the GPU
 
 The kernel drives only what it needs itself: a debug serial port, timers and

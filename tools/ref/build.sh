@@ -9,7 +9,10 @@
 # <out-dir>/build-patched, for the GRUB/UEFI runs (PLAN.md, M7). With
 # "patched-fb", tools/ref/fb-patches/*.patch too (the framebuffer console),
 # in <out-dir>/src-patched-fb and <out-dir>/build-patched-fb, for the test
-# machine;
+# machine. With "bench" or "bench-fastpath", the unpatched source without
+# CONFIG_DEBUG_BUILD (printing kept), with the IPC fastpath off or on, in
+# <out-dir>/build-bench or <out-dir>/build-bench-fastpath, for the IPC
+# benchmark (zig build bench-ipc);
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -18,6 +21,8 @@ set -eu
 src=$(cd "$1" && pwd)
 out=$2
 variant=${3:-}
+debug=ON
+fastpath=OFF
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build="$out/build"
@@ -43,6 +48,10 @@ if [ "$variant" = patched ] || [ "$variant" = patched-fb ]; then
     fi
     src=$psrc
     build="$out/build-$variant"
+elif [ "$variant" = bench ] || [ "$variant" = bench-fastpath ]; then
+    debug=OFF
+    [ "$variant" = bench-fastpath ] && fastpath=ON
+    build="$out/build-$variant"
 elif [ -n "$variant" ]; then
     echo "build.sh: unknown variant '$variant'" >&2
     exit 2
@@ -62,9 +71,9 @@ cmake -S "$src" -B "$build" -G Ninja \
         -C "$src/configs/X64_verified.cmake" \
         -DCROSS_COMPILER_PREFIX= \
         -DKernelVerificationBuild=OFF \
-        -DKernelDebugBuild=ON \
+        -DKernelDebugBuild=$debug \
         -DKernelPrinting=ON \
-        -DKernelFastpath=OFF \
+        -DKernelFastpath=$fastpath \
         -DKernelFSGSBase=inst \
         -DKernelSupportPCID=OFF \
         -DKernelSkimWindow=OFF \

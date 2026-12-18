@@ -37,6 +37,7 @@ tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's
 tools/fbcon-check             decodes a screenshot of zeL4's framebuffer console against the serial log
 tools/sel4test-diff           compares sel4test results test by test
+tools/ipcbench-report         tabulates the IPC benchmark's output
 tools/ref                     reference kernel and sel4test fetch and build scripts;
                               patches/ for the patched reference (GPL-2.0-only),
                               fb-patches/ for its framebuffer console variant (GPL-2.0-only),
@@ -44,7 +45,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests, rt, hello, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -60,6 +61,7 @@ user/                         root tasks: stub, bidump, tests, rt, hello (BSD-2-
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
+| `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe, ReleaseFast) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test; framebuffer console) to `zig-out/usb`; build it with `--release=safe` |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and the USB stick tree (`test-usb`: each menu entry); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 

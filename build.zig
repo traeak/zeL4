@@ -26,6 +26,7 @@
 //                             test-usb, the USB stick tree booted entry by entry;
 //                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
 //                             test-fbcon-remap-grub, both consoles with their own mapping
+//   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
 const std = @import("std");
@@ -163,26 +164,13 @@ pub fn build(b: *std.Build) void {
     });
     const kernel_options = b.addOptions();
     kconfig.addOptions(kernel_options);
-    const kernel_module = b.createModule(.{
-        .root_source_file = b.path("kernel/kernel.zig"),
+    const kernel_parts: KernelParts = .{
         .target = kernel_target,
-        .optimize = optimize,
-        .code_model = .kernel,
-        .red_zone = false,
-        .pic = false,
-        .imports = &.{
-            .{ .name = "config", .module = kernel_options.createModule() },
-            .{ .name = "api", .module = api_module },
-        },
-    });
-    for (zconfig.bitfields, 0..) |bf, i| kernel_module.addImport(bf.name, bitfield_modules[i]);
-    const kernel = b.addExecutable(.{
-        .name = "zel4-kernel",
-        .root_module = kernel_module,
-        .use_llvm = true,
-    });
-    kernel.entry = .{ .symbol_name = "_start" };
-    kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
+        .options = kernel_options,
+        .api = api_module,
+        .bitfields = &bitfield_modules,
+    };
+    const kernel = zel4Kernel(b, "zel4-kernel", optimize, kernel_parts);
     b.installArtifact(kernel);
 
     // Multiboot 1 loaders take an ELF32 image.
@@ -440,6 +428,75 @@ pub fn build(b: *std.Build) void {
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
         test_bootlog.dependOn(&diff.step);
+    }
+
+    // ---- IPC benchmark ------------------------------------------------------
+    // user/ipcbench on zeL4 (ReleaseSafe and ReleaseFast kernels) and on the
+    // reference kernel in three builds: the test reference (debug build,
+    // fastpath off), and without CONFIG_DEBUG_BUILD with the fastpath off and
+    // on (tools/ref/build.sh bench, bench-fastpath). The root task is the same
+    // ReleaseFast image on every kernel. The runs go one after another, and
+    // ipcbench-report prints a table. Timing, not compared (PLAN.md, "IPC
+    // benchmark").
+    const ipcbench = userImage(b, "ipcbench-roottask", "user/ipcbench/main.zig", user_target, .ReleaseFast);
+    ipcbench.root_module.addImport("sel4", libsel4.sel4);
+    ipcbench.root_module.addImport("rt", rt_module);
+    const ipcbench_report = b.addExecutable(.{
+        .name = "ipcbench-report",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ipcbench-report/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+        }),
+    });
+    const bench_ipc = b.step("bench-ipc", "Run the IPC benchmark on zeL4 and on the reference kernel (with and without its fastpath) and print a table");
+    {
+        const BenchKernel = struct { label: []const u8, file: []const u8, k32: std.Build.LazyPath };
+        var kernels: [5]BenchKernel = undefined;
+        kernels[0] = .{ .label = "reference debug", .file = "ref-debug", .k32 = ref_kernel32 };
+        for ([_][]const u8{ "bench", "bench-fastpath" }, 1..) |variant, i| {
+            const rb = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", variant });
+            rb.has_side_effects = true;
+            const conv = b.addRunArtifact(elf32);
+            conv.step.dependOn(&rb.step);
+            conv.addFileArg(b.path(b.fmt(".ref/build-{s}/kernel.elf", .{variant})));
+            kernels[i] = .{
+                .label = if (i == 1) "reference release" else "reference release+fastpath",
+                .file = b.fmt("ref-{s}", .{variant}),
+                .k32 = conv.addOutputFileArg(b.fmt("ref-{s}-kernel32.elf", .{variant})),
+            };
+        }
+        for ([_]std.builtin.OptimizeMode{ .ReleaseSafe, .ReleaseFast }, 3..) |mode, i| {
+            const kname = b.fmt("zel4-kernel-bench-{s}", .{@tagName(mode)});
+            const conv = b.addRunArtifact(elf32);
+            conv.addArtifactArg(zel4Kernel(b, kname, mode, kernel_parts));
+            kernels[i] = .{
+                .label = b.fmt("zeL4 {s}", .{@tagName(mode)}),
+                .file = b.fmt("zel4-{s}", .{@tagName(mode)}),
+                .k32 = conv.addOutputFileArg(b.fmt("{s}32.elf", .{kname})),
+            };
+        }
+        const report = b.addRunArtifact(ipcbench_report);
+        report.has_side_effects = true;
+        var prev: ?*std.Build.Step = null;
+        for (kernels) |kd| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("ipcbench {s}", .{kd.label}));
+            run.addArgs(&.{ "--expect", "ZEL4-IPCBENCH-OK", "--timeout", "600" });
+            const log = run.addPrefixedOutputFileArg("--save=", b.fmt("ipcbench-{s}.log", .{kd.file}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArg("-kernel");
+            run.addFileArg(kd.k32);
+            run.addArg("-initrd");
+            run.addArtifactArg(ipcbench);
+            run.has_side_effects = true;
+            // One at a time: runs in parallel would disturb each other.
+            if (prev) |p| run.step.dependOn(p);
+            prev = &run.step;
+            report.addPrefixedFileArg(b.fmt("{s}=", .{kd.label}), log);
+        }
+        bench_ipc.dependOn(&report.step);
     }
 
     // ---- sel4test (M6) ------------------------------------------------------
@@ -1128,6 +1185,39 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
     exe.setLinkerScript(b.path("user/user.ld"));
     b.installArtifact(exe);
     return exe;
+}
+
+/// What the zeL4 kernel image is built from.
+const KernelParts = struct {
+    target: std.Build.ResolvedTarget,
+    options: *std.Build.Step.Options,
+    api: *std.Build.Module,
+    bitfields: []const *std.Build.Module,
+};
+
+/// The zeL4 kernel image (ELF64), built at the given optimisation mode.
+fn zel4Kernel(b: *std.Build, name: []const u8, optimize: std.builtin.OptimizeMode, parts: KernelParts) *std.Build.Step.Compile {
+    const kernel_module = b.createModule(.{
+        .root_source_file = b.path("kernel/kernel.zig"),
+        .target = parts.target,
+        .optimize = optimize,
+        .code_model = .kernel,
+        .red_zone = false,
+        .pic = false,
+        .imports = &.{
+            .{ .name = "config", .module = parts.options.createModule() },
+            .{ .name = "api", .module = parts.api },
+        },
+    });
+    for (zconfig.bitfields, 0..) |bf, i| kernel_module.addImport(bf.name, parts.bitfields[i]);
+    const kernel = b.addExecutable(.{
+        .name = name,
+        .root_module = kernel_module,
+        .use_llvm = true,
+    });
+    kernel.entry = .{ .symbol_name = "_start" };
+    kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
+    return kernel;
 }
 
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {

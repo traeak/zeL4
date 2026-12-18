@@ -22,6 +22,7 @@ const m = @import("../machine.zig");
 const sd = @import("../model/statedata.zig");
 const kboot = @import("../../../kernel/boot.zig");
 const apic = @import("apic.zig");
+const fbcon = @import("../../../plat/pc99/fbcon.zig");
 const traps = @import("../64/traps.zig");
 
 comptime {
@@ -133,6 +134,30 @@ pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool
     );
 
     if (!map_kernel_window_devices(&sd.x64KSKernelPT, num_ioapic, ioapic_paddrs)) return false;
+
+    // zeL4: the framebuffer console's own mapping, when it cannot draw
+    // through the boot page tables (fbcon.zig; PLAN.md, M7): 2 MiB pages in
+    // the device gigabyte, uncached but open to the firmware's
+    // write-combining MTRRs (PCD set, PWT clear: PAT entry 2, UC-, both at
+    // power-on and as init_pat_msr sets it, so also before init_cpu).
+    if (fbcon.kdevMapping()) |fm| {
+        var i: usize = 0;
+        while (i < fm.pages) : (i += 1) {
+            sd.x64KSKernelPD[fbcon.kdev_first_pd + i] = s.pde_t.pde_large_new(
+                0, // xd
+                fm.paddr + i * t.BIT(t.LARGE_PAGE_BITS), // page_base_address
+                0, // pat
+                1, // global
+                0, // dirty
+                0, // accessed
+                1, // cache_disabled
+                0, // write_through
+                0, // super_user
+                1, // read_write
+                1, // present
+            );
+        }
+    }
 
     // In boot code, so fine to just trash everything here.
     m.invalidateLocalTranslationAll();

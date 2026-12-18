@@ -925,7 +925,8 @@ Proposed steps:
      scrolling, because reads from an uncached framebuffer are slow; the
      line after the cursor is cleared so the newest output is easy to find.
    - Mapping: the kernel window covers physical addresses below
-     `PADDR_TOP` (512 GiB). A framebuffer placed above that (above-4G
+     `PADDR_TOP` (510 GiB: `PPTR_TOP - PPTR_BASE`; first written here as
+     512 GiB). A framebuffer placed above that (above-4G
      decoding with a large BAR) needs its own mapping or the firmware
      option turned off. The caching type comes from the firmware's MTRRs
      (normally UC or WC for the BAR); check this, since a cached mapping
@@ -960,7 +961,8 @@ Proposed steps:
      framebuffer below 4 GiB, which head.zig's boot page tables map at
      `PPTR_BASE` and the kernel window maps in every address space after
      that. Anything else leaves the console off without a message. A
-     framebuffer above 4 GiB (above-4G decoding) is not supported yet.
+     framebuffer above 4 GiB (above-4G decoding) is not supported yet
+     (it is now: step 6's results, "Framebuffer above 4 GiB").
    - Drawing as planned: 2x from 1600 pixels wide; `\n` wraps to the top
      and clears the new row and the one after it, only as far as each row
      was drawn (a per-row count; the screen is cleared whole at setup), so
@@ -1024,7 +1026,8 @@ Proposed steps:
      kernel stack high water reported at halt is 7844 bytes in these Debug
      runs (7227 was M3's figure, before M4 to M7).
    - A blank screen without a serial port: a framebuffer above 4 GiB
-     leaves the console off, and output from a panic before
+     leaves the console off (until its own mapping, in step 6's results),
+     and output from a panic before
      `fbcon.setup` (while reading the Multiboot information) is never
      drawn. On the test machine either looks like a dead machine.
    - Untested: hardware. The caching type of the framebuffer comes from
@@ -1107,8 +1110,10 @@ Proposed steps:
      Copy it again whenever the tree changes.
    - Firmware: Secure Boot off (GRUB is unsigned); boot the stick in UEFI
      mode (the "UEFI:" entry if it is listed twice; no CSM); Above 4G
-     Decoding off, and Resizable BAR off if offered (both consoles need
-     the framebuffer below 4 GiB, or the screen stays black after GRUB);
+     Decoding off, and Resizable BAR off if offered (both consoles needed
+     the framebuffer below 4 GiB, or the screen stayed black after GRUB;
+     since the change under "Framebuffer above 4 GiB" in the results,
+     both may be on);
      the onboard or primary display output, where the firmware's GOP
      draws, if there is a choice.
    - Running: GRUB's menu waits for a key, with ten entries, `zeL4: ` and
@@ -1208,8 +1213,57 @@ Proposed steps:
        wrapped off the screen by the end.
    - Wanted later (decided 2026-12-17): run with Above 4G Decoding and
      Resizable BAR on. Both consoles then need to map a framebuffer above
-     4 GiB (possibly above the kernel window's 512 GiB), in zeL4 and in the
+     4 GiB (possibly above the kernel window's 510 GiB), in zeL4 and in the
      reference patch, checked in QEMU with a high BAR first.
+   - Framebuffer above 4 GiB (started 2026-12-17; not yet tried on the
+     test machine):
+     - Both consoles (`kernel/plat/pc99/fbcon.zig`, and `fbcon.c` in
+       `tools/ref/fb-patches`): a framebuffer wholly below 4 GiB is drawn
+       through the boot page tables at once, as before. Any other gets its
+       own mapping: `map_kernel_window` maps it with 2 MiB pages in the
+       device gigabyte (`KDEV_BASE`), PD entries 256 to 510 (up to 510
+       MiB of framebuffer; upstream uses entry 0 for the device page table,
+       entry 1 for the kernel log buffer and entry 511 for the benchmark
+       trace log), uncached but open to the firmware's write-combining
+       MTRRs (PCD set, PWT clear: PAT entry 2, UC-, both at power-on and
+       as `init_pat_msr` sets it, so also before `init_cpu`; the boot
+       window's mapping is write-back). Every address space shares it through the
+       top PML4 entry. The console keeps buffering until `boot_sys` has
+       switched to the kernel's page tables, then starts
+       (`fbcon.windowActive`, `fbcon_window_active`) and draws what was
+       kept: about 3.3 KB in QEMU by then. If the test machine prints more
+       than the 16 KiB buffer holds before that point, the bytes beyond it
+       are dropped: the screen shows the first 16 KiB, then continues from
+       the switch. A panic before that point is not drawn. Physical
+       addresses below 2^51 are accepted (the limit of the 2 MiB entry's
+       address field), so a BAR above the kernel window's 510 GiB works
+       the same way.
+     - No QEMU display puts its framebuffer above 4 GiB (VGA,
+       bochs-display and virtio-vga have 32-bit BARs, at 0x80000000;
+       virtio-gpu-pci gives GRUB no linear framebuffer; ramfb's stays below
+       4 GiB with 8 or 16 GiB of RAM). So a test-only command-line option,
+       `fb_console_remap` (parsed by both kernels, not printed), takes the
+       own-mapping path for any framebuffer. `zig build
+       test-fbcon-remap-grub` (part of `test-grub`): both kernels with it,
+       in the 1920x1080x32 and 1280x2048x32 modes (VGA, 2 MiB-aligned) and
+       with ramfb (`-vga none -device ramfb`: OVMF's framebuffer in RAM, at
+       0x1e8cf000, not 2 MiB-aligned), each root task: `bootlog-diff` of
+       the two kernels and `fbcon-check` of both screens. All 24 screens
+       match. Planted bugs, restored: zeL4 without the offset in the first
+       page failed exactly the four ramfb zeL4 runs; the C mapping one page
+       short made every reference run fault before its end marker.
+     - On the test machine, in this order (copy the stick again first):
+       1. Above 4G Decoding and Resizable BAR off, as in the runs above;
+          in GRUB, press `e` on an entry, add ` fb_console_remap` after
+          `fb_console` on the `multiboot2` line, and boot with Ctrl-X.
+          This tests the new mapping and its cache type on the real GPU
+          apart from the address. Try "zeL4: stub" and "reference: stub".
+       2. Both settings on, the entries unchanged. If the screen stays
+          blank, boot Linux with the same settings and record
+          `sudo dmesg | grep -i -E "efifb|framebuffer"` (the address).
+     - Untested: an address above 4 GiB itself (only on the test machine),
+       and the 2 MiB branch of upstream's `map_kernel_window` (`CONFIG_HUGE_PAGE`
+       off), which the reference build does not use.
 
 Hardware risks, to be observed on the reference first if it can show
 output (see open questions):

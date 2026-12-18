@@ -26,16 +26,27 @@
 //
 // Output from before the framebuffer is known is kept (up to early.len
 // bytes) and drawn when it is. Only a direct-RGB framebuffer of 24 or 32 bits
-// per pixel below 4 GiB is used: head.zig's boot page tables map the first 4
-// GiB at PPTR_BASE, and the kernel window maps it in every address space
-// after that. Anything else leaves the console off, silently.
+// per pixel is used; anything else leaves the console off, silently.
+//
+// Mapping: a framebuffer wholly below 4 GiB is drawn through PPTR_BASE at
+// once: head.zig's boot page tables map the first 4 GiB there, and the
+// kernel window maps it in every address space after that. One anywhere
+// else (above 4 GiB with Above 4G Decoding; possibly above the kernel
+// window's 510 GiB) gets its own mapping: map_kernel_window maps it with 2
+// MiB pages in the kernel's device gigabyte (KDEV_BASE), from PD entry
+// kdev_first_pd, which every address space shares, and the console starts
+// (windowActive) once boot_sys has switched to the kernel's page tables;
+// output until then is kept. A panic before that point is not drawn. The
+// command-line option `fb_console_remap` takes this path for any
+// framebuffer, so QEMU, whose framebuffers are all below 4 GiB, can test it.
 
 const std = @import("std");
 const font = @import("font.zig");
 const hw = @import("hardware.zig");
 const mb2 = @import("../../arch/x86/kernel/multiboot2.zig");
 
-const State = enum(u8) { buffering, off, on };
+/// mapping: on, waiting for its own mapping (windowActive).
+const State = enum(u8) { buffering, off, on, mapping };
 var state: State = .buffering;
 
 var early: [16384]u8 = @splat(0);
@@ -43,6 +54,20 @@ var early_len: usize = 0;
 
 /// Highest physical address the boot page tables map at PPTR_BASE.
 const boot_mapped_top: u64 = 1 << 32;
+/// Physical addresses a 2 MiB page table entry can hold here (51 bits, the
+/// generated pde_large_new's page_base_address field).
+const phys_top: u64 = 1 << 51;
+const large_page: u64 = 1 << 21;
+/// The framebuffer's own mapping: PD entries of the device gigabyte from
+/// here (512 MiB in), at most kdev_max_pages of them (up to entry 510).
+/// Upstream uses entry 0 (the device page table), entry 1 (the kernel log
+/// buffer) and entry 511 (the benchmark trace log); the last two are not
+/// configured here, but stay free.
+pub const kdev_first_pd = 256;
+pub const kdev_max_pages = 255;
+var map_paddr: u64 = 0;
+var map_pages: usize = 0;
+var map_offset: usize = 0;
 /// Screens at least this wide get each font pixel doubled.
 const scale2_width: u32 = 1600;
 const fg: u32 = 0x00ffffff;
@@ -66,33 +91,64 @@ var busy: bool = false;
 
 /// Decide, once the boot information has been read, whether the console is
 /// on; draw what was kept until then.
-pub fn setup(enabled: bool, info: *const mb2.multiboot2_fb_t) void {
+pub fn setup(enabled: bool, remap: bool, info: *const mb2.multiboot2_fb_t) void {
     if (state != .buffering) return;
     state = .off;
-    defer early_len = 0;
-    if (!enabled) return;
+    if (!enabled or !check(remap, info)) early_len = 0;
+}
 
+/// Validate the framebuffer and start the console, or prepare its own
+/// mapping (state mapping); false leaves it off.
+fn check(remap: bool, info: *const mb2.multiboot2_fb_t) bool {
     const addr = info.addr;
     const width = info.width;
     const height = info.height;
-    if (info.type != 1) return; // direct RGB
+    if (info.type != 1) return false; // direct RGB
     bytes_pp = switch (info.bpp) {
         24 => 3,
         32 => 4,
-        else => return,
+        else => return false,
     };
     scale = if (scale2_width <= width) 2 else 1;
     const cw = font.width * scale;
     const ch = font.height * scale;
-    if (@as(u64, info.pitch) < @as(u64, width) * bytes_pp) return;
+    if (@as(u64, info.pitch) < @as(u64, width) * bytes_pp) return false;
     const size = @as(u64, info.pitch) * height;
-    if (addr == 0 or boot_mapped_top < size or boot_mapped_top - size < addr) return;
+    if (addr == 0 or phys_top < size or phys_top - size < addr) return false;
     cols = width / cw;
     rows = height / ch;
-    if (cols == 0 or rows < 2 or max_rows < rows) return;
-
-    base = hw.paddr_to_pptr(addr);
+    if (cols == 0 or rows < 2 or max_rows < rows) return false;
     pitch = info.pitch;
+
+    if (!remap and size <= boot_mapped_top and addr <= boot_mapped_top - size) {
+        start(hw.paddr_to_pptr(addr));
+        return true;
+    }
+    map_paddr = addr & ~(large_page - 1);
+    map_offset = addr - map_paddr;
+    const pages = (map_offset + size + large_page - 1) / large_page;
+    if (kdev_max_pages < pages) return false;
+    map_pages = pages;
+    state = .mapping;
+    return true;
+}
+
+/// The mapping map_kernel_window is to make for the console, if any.
+pub fn kdevMapping() ?struct { paddr: u64, pages: usize } {
+    if (state != .mapping) return null;
+    return .{ .paddr = map_paddr, .pages = map_pages };
+}
+
+/// Called once the kernel's page tables, with the console's mapping, are
+/// in use.
+pub fn windowActive() void {
+    if (state != .mapping) return;
+    start(hw.KDEV_BASE + kdev_first_pd * large_page + map_offset);
+}
+
+/// Clear the screen at `b` and draw what was kept.
+fn start(b: usize) void {
+    base = b;
     var y: usize = 0;
     while (y < rows) : (y += 1) clearCells(y, cols);
     col = 0;
@@ -100,13 +156,14 @@ pub fn setup(enabled: bool, info: *const mb2.multiboot2_fb_t) void {
     esc = 0;
     state = .on;
     for (early[0..early_len]) |c| emit(c);
+    early_len = 0;
 }
 
 /// One byte of debug output.
 pub fn putchar(c: u8) void {
     switch (state) {
         .off => return,
-        .buffering => {
+        .buffering, .mapping => {
             if (early_len < early.len) {
                 early[early_len] = c;
                 early_len += 1;

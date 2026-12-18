@@ -16,24 +16,31 @@ pc99: framebuffer console
 With fb_console on the command line, every byte sent to the debug serial
 port is also drawn on the Multiboot 2 framebuffer, so the kernel's and the
 root task's output can be read on a machine without a serial port. The
-option is not printed and serial output is unchanged.
+option is not printed and serial output is unchanged. A framebuffer not
+wholly below 4 GiB gets its own 2 MiB-page mapping in the device gigabyte
+(KDEV_BASE), made by map_kernel_window, and the console starts once the
+kernel's page tables are in use; fb_console_remap (for tests) does the same
+for any framebuffer.
 
 diff -ruN a/include/arch/x86/arch/kernel/cmdline.h b/include/arch/x86/arch/kernel/cmdline.h
 --- a/include/arch/x86/arch/kernel/cmdline.h
 +++ b/include/arch/x86/arch/kernel/cmdline.h
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,11 @@
      uint16_t debug_port;
  #endif
      bool_t   disable_iommu;
 +    /* zeL4 patch: draw the debug output on the framebuffer too */
 +    bool_t   fb_console;
++    /* zeL4 patch, for tests: give the framebuffer console its own mapping
++     * even below 4 GiB (fbcon.c) */
++    bool_t   fb_console_remap;
  } cmdline_opt_t;
  
  void cmdline_parse(const char *cmdline, cmdline_opt_t *cmdline_opt);
 diff -ruN a/include/plat/pc99/plat/machine/fbcon.h b/include/plat/pc99/plat/machine/fbcon.h
 --- a/include/plat/pc99/plat/machine/fbcon.h
 +++ b/include/plat/pc99/plat/machine/fbcon.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,26 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -45,8 +52,19 @@ diff -ruN a/include/plat/pc99/plat/machine/fbcon.h b/include/plat/pc99/plat/mach
 +#include <types.h>
 +#include <arch/kernel/multiboot2.h>
 +
++/* The framebuffer's own mapping, when it is not wholly below 4 GiB: PD
++ * entries of the device gigabyte (KDEV_BASE) from FBCON_KDEV_FIRST_PD (512
++ * MiB in), at most FBCON_KDEV_MAX_PAGES of them (up to entry 510). Upstream
++ * uses entry 0 (the device page table), entry 1 (the kernel log buffer) and
++ * entry 511 (the benchmark trace log); the last two are not configured
++ * here, but stay free. */
++#define FBCON_KDEV_FIRST_PD 256
++#define FBCON_KDEV_MAX_PAGES 255
++
 +#ifdef CONFIG_PRINTING
-+void fbcon_setup(bool_t enabled, const multiboot2_fb_t *info);
++void fbcon_setup(bool_t enabled, bool_t remap, const multiboot2_fb_t *info);
++bool_t fbcon_kdev_mapping(uint64_t *paddr, word_t *pages);
++void fbcon_window_active(void);
 +void fbcon_putchar(unsigned char c);
 +#endif
 diff -ruN a/include/plat/pc99/plat/machine/fbcon_font.h b/include/plat/pc99/plat/machine/fbcon_font.h
@@ -195,6 +213,58 @@ diff -ruN a/include/plat/pc99/plat/machine/fbcon_font.h b/include/plat/pc99/plat
 +    { 0x00, 0x70, 0x18, 0x18, 0x18, 0x18, 0x0e, 0x0e, 0x18, 0x18, 0x18, 0x18, 0x70, 0x00, 0x00, 0x00 }, /* 0x7d `}` */
 +    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x7e, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x7e `~` */
 +};
+diff -ruN a/src/arch/x86/64/kernel/vspace.c b/src/arch/x86/64/kernel/vspace.c
+--- a/src/arch/x86/64/kernel/vspace.c
++++ b/src/arch/x86/64/kernel/vspace.c
+@@ -16,6 +16,7 @@
+ #include <mode/kernel/tlb.h>
+ #include <arch/kernel/tlb_bitmap.h>
+ #include <object/structures.h>
++#include <plat/machine/fbcon.h>
+ 
+ /* When using the SKIM window to isolate the kernel from the user we also need to
+  * not use global mappings as having global mappings and entries in the TLB is
+@@ -245,6 +246,40 @@
+         return false;
+     }
+ 
++#ifdef CONFIG_PRINTING
++    /* zeL4 patch: the framebuffer console's own mapping, when it cannot draw
++     * through the boot page tables (fbcon.c): 2 MiB pages in the device
++     * gigabyte, uncached but open to the firmware's write-combining MTRRs
++     * (PCD set, PWT clear: PAT entry 2, UC-, both at power-on and as
++     * init_pat_msr sets it, so also before init_cpu) */
++    {
++        uint64_t fb_paddr;
++        word_t fb_pages, i;
++#ifdef CONFIG_HUGE_PAGE
++        pde_t *kdev_pd = x64KSKernelPD;
++#else
++        pde_t *kdev_pd = x64KSKernelPDs[BIT(PDPT_INDEX_BITS) - 1];
++#endif
++        if (fbcon_kdev_mapping(&fb_paddr, &fb_pages)) {
++            for (i = 0; i < fb_pages; i++) {
++                kdev_pd[FBCON_KDEV_FIRST_PD + i] = pde_pde_large_new(
++                                                       0, /* xd */
++                                                       fb_paddr + i * BIT(seL4_LargePageBits),
++                                                       0, /* pat */
++                                                       1, /* global */
++                                                       0, /* dirty */
++                                                       0, /* accessed */
++                                                       1, /* cache disabled */
++                                                       0, /* write through */
++                                                       0, /* super user */
++                                                       1, /* read write */
++                                                       1  /* present */
++                                                   );
++            }
++        }
++    }
++#endif
++
+ #ifdef ENABLE_SMP_SUPPORT
+     /* initialize the TLB bitmap */
+     tlb_bitmap_init(x64KSKernelPML4);
 diff -ruN a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
 --- a/src/arch/x86/kernel/boot_sys.c
 +++ b/src/arch/x86/kernel/boot_sys.c
@@ -206,7 +276,18 @@ diff -ruN a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
  #include <sel4/arch/bootinfo_types.h>
  
  /* addresses defined in linker script */
-@@ -717,6 +718,13 @@
+@@ -161,6 +162,10 @@
+     /* Sync up the compilers view of the world here to force the PD to actually
+      * be set *right now* instead of delayed */
+     asm volatile("" ::: "memory");
++#ifdef CONFIG_PRINTING
++    /* zeL4 patch: a framebuffer console with its own mapping starts now */
++    fbcon_window_active();
++#endif
+ 
+ #ifdef CONFIG_KERNEL_SKIM_WINDOW
+     if (!map_skim_window((vptr_t)ki_skim_start, (vptr_t)ki_skim_end)) {
+@@ -737,6 +742,13 @@
          printf("Boot loader is not multiboot 1 or 2 compliant %lx\n", multiboot_magic);
      }
  
@@ -214,7 +295,7 @@ diff -ruN a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
 +    /* zeL4 patch: the framebuffer console is decided once all the boot
 +     * information is read, since the command line and framebuffer tags may
 +     * come in either order. Multiboot 1 leaves fb_info zero (off). */
-+    fbcon_setup(cmdline_opt.fb_console, &boot_state.fb_info);
++    fbcon_setup(cmdline_opt.fb_console, cmdline_opt.fb_console_remap, &boot_state.fb_info);
 +#endif
 +
      if (result) {
@@ -223,13 +304,14 @@ diff -ruN a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
 diff -ruN a/src/arch/x86/kernel/cmdline.c b/src/arch/x86/kernel/cmdline.c
 --- a/src/arch/x86/kernel/cmdline.c
 +++ b/src/arch/x86/kernel/cmdline.c
-@@ -163,4 +163,7 @@
+@@ -163,4 +163,8 @@
  
      cmdline_opt->disable_iommu = parse_bool(cmdline, cmdline_str_disable_iommu);
      printf("Boot config: disable_iommu = %s\n", cmdline_opt->disable_iommu ? "true" : "false");
 +
 +    /* zeL4 patch: not printed, so the serial output stays upstream's */
 +    cmdline_opt->fb_console = parse_bool(cmdline, "fb_console");
++    cmdline_opt->fb_console_remap = parse_bool(cmdline, "fb_console_remap");
  }
 diff -ruN a/src/plat/pc99/config.cmake b/src/plat/pc99/config.cmake
 --- a/src/plat/pc99/config.cmake
@@ -245,7 +327,7 @@ diff -ruN a/src/plat/pc99/config.cmake b/src/plat/pc99/config.cmake
 diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 --- a/src/plat/pc99/machine/fbcon.c
 +++ b/src/plat/pc99/machine/fbcon.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,347 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -276,10 +358,20 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 + *
 + * Output from before the framebuffer is known is kept (up to
 + * sizeof(fbcon_early) bytes) and drawn when it is. Only a direct-RGB
-+ * framebuffer of 24 or 32 bits per pixel below 4 GiB is used: head.S's boot
-+ * page tables map the first 4 GiB at PPTR_BASE, and the kernel window maps
-+ * it in every address space after that. Anything else leaves the console
-+ * off, silently.
++ * framebuffer of 24 or 32 bits per pixel is used; anything else leaves the
++ * console off, silently.
++ *
++ * Mapping: a framebuffer wholly below 4 GiB is drawn through PPTR_BASE at
++ * once: head.S's boot page tables map the first 4 GiB there, and the kernel
++ * window maps it in every address space after that. One anywhere else
++ * (above 4 GiB with Above 4G Decoding; possibly above the kernel window's
++ * 510 GiB) gets its own mapping: map_kernel_window maps it with 2 MiB pages
++ * in the kernel's device gigabyte (KDEV_BASE), from PD entry
++ * FBCON_KDEV_FIRST_PD, which every address space shares, and the console
++ * starts (fbcon_window_active) once boot_sys has switched to the kernel's
++ * page tables; output until then is kept. A panic before that point is not
++ * drawn. The command-line option `fb_console_remap` takes this path for any
++ * framebuffer, so QEMU, whose framebuffers are all below 4 GiB, can test it.
 + */
 +
 +#include <config.h>
@@ -291,10 +383,12 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +
 +#ifdef CONFIG_PRINTING
 +
++/* fbcon_mapping: on, waiting for its own mapping (fbcon_window_active) */
 +enum fbcon_state {
 +    fbcon_buffering = 0,
 +    fbcon_off = 1,
-+    fbcon_on = 2
++    fbcon_on = 2,
++    fbcon_mapping = 3
 +};
 +static uint8_t fbcon_state;
 +
@@ -303,6 +397,10 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +
 +/* Highest physical address the boot page tables map at PPTR_BASE. */
 +#define FBCON_BOOT_MAPPED_TOP (1ull << 32)
++/* Physical addresses a 2 MiB page table entry can hold here (51 bits, the
++ * pde_large page_base_address field). */
++#define FBCON_PHYS_TOP (1ull << 51)
++#define FBCON_LARGE_PAGE (1ull << 21)
 +/* Screens at least this wide get each font pixel doubled. */
 +#define FBCON_SCALE2_WIDTH 1600
 +#define FBCON_FG 0x00ffffffu
@@ -325,17 +423,24 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +/* Set while drawing, so a fault raised inside the console does not re-enter it. */
 +static bool_t fbcon_busy;
 +
++/* The framebuffer's own mapping (see fbcon.h) */
++static uint64_t fbcon_map_paddr;
++static word_t fbcon_map_pages;
++static word_t fbcon_map_offset;
++
 +static void fbcon_emit(unsigned char c);
 +static void fbcon_clear_cells(word_t r, word_t n);
++static void fbcon_start(word_t b);
 +
-+/* Check the framebuffer and set the screen up; false leaves the console off. */
-+static BOOT_CODE bool_t fbcon_start(const multiboot2_fb_t *info)
++/* Validate the framebuffer and start the console, or prepare its own
++ * mapping (state fbcon_mapping); false leaves it off. */
++static BOOT_CODE bool_t fbcon_check(bool_t remap, const multiboot2_fb_t *info)
 +{
 +    uint64_t addr = info->addr;
 +    word_t width = info->width;
 +    word_t height = info->height;
 +    uint64_t size;
-+    word_t cw, ch, y;
++    word_t cw, ch, pages;
 +
 +    if (info->type != 1) {
 +        return false; /* direct RGB */
@@ -357,7 +462,7 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +        return false;
 +    }
 +    size = (uint64_t)info->pitch * height;
-+    if (addr == 0 || FBCON_BOOT_MAPPED_TOP < size || FBCON_BOOT_MAPPED_TOP - size < addr) {
++    if (addr == 0 || FBCON_PHYS_TOP < size || FBCON_PHYS_TOP - size < addr) {
 +        return false;
 +    }
 +    fbcon_cols = width / cw;
@@ -365,33 +470,72 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +    if (fbcon_cols == 0 || fbcon_rows < 2 || FBCON_MAX_ROWS < fbcon_rows) {
 +        return false;
 +    }
-+
-+    fbcon_base = (word_t)paddr_to_pptr(addr);
 +    fbcon_pitch = info->pitch;
++
++    if (!remap && size <= FBCON_BOOT_MAPPED_TOP && addr <= FBCON_BOOT_MAPPED_TOP - size) {
++        fbcon_start((word_t)paddr_to_pptr(addr));
++        return true;
++    }
++    fbcon_map_paddr = addr & ~(FBCON_LARGE_PAGE - 1);
++    fbcon_map_offset = addr - fbcon_map_paddr;
++    pages = (fbcon_map_offset + size + FBCON_LARGE_PAGE - 1) / FBCON_LARGE_PAGE;
++    if (FBCON_KDEV_MAX_PAGES < pages) {
++        return false;
++    }
++    fbcon_map_pages = pages;
++    fbcon_state = fbcon_mapping;
++    return true;
++}
++
++/* Decide, once the boot information has been read, whether the console is
++ * on; draw what was kept until then. */
++BOOT_CODE void fbcon_setup(bool_t enabled, bool_t remap, const multiboot2_fb_t *info)
++{
++    if (fbcon_state != fbcon_buffering) {
++        return;
++    }
++    fbcon_state = fbcon_off;
++    if (!enabled || !fbcon_check(remap, info)) {
++        fbcon_early_len = 0;
++    }
++}
++
++/* The mapping map_kernel_window is to make for the console, if any. */
++BOOT_CODE bool_t fbcon_kdev_mapping(uint64_t *paddr, word_t *pages)
++{
++    if (fbcon_state != fbcon_mapping) {
++        return false;
++    }
++    *paddr = fbcon_map_paddr;
++    *pages = fbcon_map_pages;
++    return true;
++}
++
++/* Called once the kernel's page tables, with the console's mapping, are in
++ * use. */
++BOOT_CODE void fbcon_window_active(void)
++{
++    if (fbcon_state != fbcon_mapping) {
++        return;
++    }
++    fbcon_start(KDEV_BASE + FBCON_KDEV_FIRST_PD * FBCON_LARGE_PAGE + fbcon_map_offset);
++}
++
++/* Clear the screen at b and draw what was kept. */
++static void fbcon_start(word_t b)
++{
++    word_t y, i;
++
++    fbcon_base = b;
 +    for (y = 0; y < fbcon_rows; y++) {
 +        fbcon_clear_cells(y, fbcon_cols);
 +    }
 +    fbcon_col = 0;
 +    fbcon_row = 0;
 +    fbcon_esc = 0;
-+    return true;
-+}
-+
-+/* Decide, once the boot information has been read, whether the console is
-+ * on; draw what was kept until then. */
-+BOOT_CODE void fbcon_setup(bool_t enabled, const multiboot2_fb_t *info)
-+{
-+    word_t i;
-+
-+    if (fbcon_state != fbcon_buffering) {
-+        return;
-+    }
-+    fbcon_state = fbcon_off;
-+    if (enabled && fbcon_start(info)) {
-+        fbcon_state = fbcon_on;
-+        for (i = 0; i < fbcon_early_len; i++) {
-+            fbcon_emit(fbcon_early[i]);
-+        }
++    fbcon_state = fbcon_on;
++    for (i = 0; i < fbcon_early_len; i++) {
++        fbcon_emit(fbcon_early[i]);
 +    }
 +    fbcon_early_len = 0;
 +}
@@ -403,6 +547,7 @@ diff -ruN a/src/plat/pc99/machine/fbcon.c b/src/plat/pc99/machine/fbcon.c
 +    case fbcon_off:
 +        return;
 +    case fbcon_buffering:
++    case fbcon_mapping:
 +        if (fbcon_early_len < sizeof(fbcon_early)) {
 +            fbcon_early[fbcon_early_len] = c;
 +            fbcon_early_len++;
@@ -553,3 +698,4 @@ diff -ruN a/src/plat/pc99/machine/io.c b/src/plat/pc99/machine/io.c
      /* this will take care of CR/LF handling and call uart_drv_putchar() */
      uart_console_putchar(c);
  }
+

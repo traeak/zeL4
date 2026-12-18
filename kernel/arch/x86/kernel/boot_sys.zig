@@ -245,6 +245,8 @@ fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
     vspace.setCurrentVSpaceRoot(hw.kpptr_to_paddr(&statedata.x64KSKernelPML4), 0);
     // Make the compiler finish all stores before continuing on the new tables.
     asm volatile ("" ::: .{ .memory = true });
+    // zeL4: a framebuffer console with its own mapping starts now (fbcon.zig).
+    fbcon.windowActive();
     if (!boot.init_cpu(config.irq_ioapic)) return false;
     // initialise NDKS and kernel heap
     return boot.init_sys_state(
@@ -528,7 +530,7 @@ export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     // zeL4: the framebuffer console (PLAN.md, M7 step 4) is decided once all
     // the boot information is read, since the command line and framebuffer
     // tags may come in either order. Multiboot 1 leaves fb_info zero (off).
-    fbcon.setup(cmdline_opt.fb_console, &boot_state.fb_info);
+    fbcon.setup(cmdline_opt.fb_console, cmdline_opt.fb_console_remap, &boot_state.fb_info);
     if (result) result = try_boot_sys();
     if (!result) @panic("boot_sys failed for some reason :(\n");
 

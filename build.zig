@@ -24,7 +24,8 @@
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
 //                             needs grub-mkstandalone, OVMF); test-fbcon-grub, zeL4's framebuffer console;
 //                             test-usb, the USB stick tree booted entry by entry;
-//                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off)
+//                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
+//                             test-fbcon-remap-grub, both consoles with their own mapping
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
 const std = @import("std");
@@ -682,6 +683,50 @@ pub fn build(b: *std.Build) void {
     var grub_fb = grub;
     grub_fb.ref_kernel = b.path(".ref/build-patched-fb/kernel.elf");
     grub_fb.ref_dep = &ref_fb_build.step;
+    // Both consoles with their own mapping (fb_console_remap), the path a
+    // framebuffer above 4 GiB takes (PLAN.md, M7): QEMU puts every
+    // framebuffer below 4 GiB, so the option forces it. In the 2x and tall
+    // modes (VGA, 2 MiB-aligned) and with ramfb (OVMF's framebuffer in RAM,
+    // not 2 MiB-aligned), each root task: serial output equal between the
+    // kernels, each screen equal to its serial log.
+    const test_fbcon_remap_grub = b.step("test-fbcon-remap-grub", "Both framebuffer consoles with their own mapping (fb_console_remap) through GRUB/UEFI: serial output equal, screens as the serial logs");
+    {
+        const remap_modes = [_]struct { name: []const u8, gfx: []const u8, qemu: []const []const u8 }{
+            .{ .name = fb_modes[1].name, .gfx = fb_modes[1].gfx, .qemu = fb_modes[1].qemu },
+            .{ .name = fb_modes[2].name, .gfx = fb_modes[2].gfx, .qemu = fb_modes[2].qemu },
+            .{ .name = "ramfb", .gfx = "", .qemu = &.{ "-vga", "none", "-device", "ramfb" } },
+        };
+        for (remap_modes) |mode| for (checks) |c| {
+            const end_marker = "Kernel entry via";
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]bool{ true, false }, 0..) |is_ref, i| {
+                const kname = if (is_ref) "ref" else "zel4";
+                const r = grubRun(b, qemu_check, grub_fb, is_ref, qemu_cpu, kvm, c.task.getEmittedBin(), null, c.task.name, &.{end_marker}, .{
+                    .name = b.fmt("grub-fbremap-{s}-{s}-{s}.log", .{ mode.name, c.task.name, kname }),
+                    .linger_ms = "500",
+                }, .{
+                    .gfx = mode.gfx,
+                    .qemu = mode.qemu,
+                    .screendump = b.fmt("grub-fbremap-{s}-{s}-{s}.ppm", .{ mode.name, c.task.name, kname }),
+                    .cmdline = " fb_console_remap",
+                });
+                logs[i] = r.log.?;
+                const check = b.addRunArtifact(fbcon_check);
+                check.setName(b.fmt("fbcon-check remap {s} {s} {s}", .{ mode.name, c.task.name, kname }));
+                check.addFileArg(r.log.?);
+                check.addFileArg(r.screen.?);
+                check.has_side_effects = true;
+                test_fbcon_remap_grub.dependOn(&check.step);
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff remap {s} {s}", .{ mode.name, c.task.name }));
+            diff.addArg(end_marker);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_fbcon_remap_grub.dependOn(&diff.step);
+        };
+    }
     const test_fbcon_ref_grub = b.step("test-fbcon-ref-grub", "The reference's framebuffer console through GRUB/UEFI: serial output as zeL4's, screen as the serial log");
     for (fb_modes, 0..) |mode, mi| for (checks, 0..) |c, ci| {
         const end_marker = "Kernel entry via";
@@ -820,6 +865,7 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_sel4test_pit_grub);
     test_grub.dependOn(test_fbcon_grub);
     test_grub.dependOn(test_fbcon_ref_grub);
+    test_grub.dependOn(test_fbcon_remap_grub);
     test_grub.dependOn(test_usb);
 
     const test_libsel4 = b.step("test-libsel4", "Check libsel4's types and constants against the reference build's headers");
@@ -1216,7 +1262,7 @@ fn grubRun(
     log: ?struct { name: []const u8, linger_ms: []const u8 },
     // The framebuffer console (fb_console) on, the screen in GRUB's `gfx`
     // mode, and with `screendump` the screen saved under that name at the end.
-    fb: ?struct { gfx: []const u8, qemu: []const []const u8, screendump: ?[]const u8 },
+    fb: ?struct { gfx: []const u8, qemu: []const []const u8, screendump: ?[]const u8, cmdline: []const u8 = "" },
 ) struct { step: *std.Build.Step, log: ?std.Build.LazyPath, screen: ?std.Build.LazyPath } {
     const esp = b.addWriteFiles();
     if (is_ref) esp.step.dependOn(grub.ref_dep);
@@ -1224,7 +1270,7 @@ fn grubRun(
     _ = esp.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
     _ = esp.addCopyFile(if (is_ref) grub.ref_kernel else grub.zel4_kernel, "boot/zel4/kernel");
     _ = esp.addCopyFile(roottask, "boot/zel4/rt");
-    _ = esp.add("boot/zel4/grub.cfg", if (fb) |f| grubCfg(b, " fb_console", f.gfx) else grubCfg(b, "", ""));
+    _ = esp.add("boot/zel4/grub.cfg", if (fb) |f| grubCfg(b, b.fmt(" fb_console{s}", .{f.cmdline}), f.gfx) else grubCfg(b, "", ""));
 
     const run = b.addRunArtifact(qemu_check);
     run.setName(b.fmt("grub {s} {s} {s}{s}", .{ if (is_ref) "reference" else "zeL4", task_name, cpu, if (kvm) " (kvm)" else "" }));

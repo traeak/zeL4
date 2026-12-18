@@ -15,6 +15,9 @@ pub const cmdline_opt_t = struct {
     disable_iommu: bool = false,
     /// zeL4: draw the debug output on the framebuffer too (PLAN.md, M7 step 4).
     fb_console: bool = false,
+    /// zeL4, for tests: give the framebuffer console its own mapping even
+    /// below 4 GiB (fbcon.zig).
+    fb_console_remap: bool = false,
 };
 
 const MAX_CMDLINE_VAL_LEN = 1000;
@@ -132,6 +135,7 @@ pub fn cmdline_parse(cmdline: [*:0]const u8, opt: *cmdline_opt_t) void {
 
     // zeL4: not printed, so the serial output stays the reference kernel's.
     opt.fb_console = parse_bool(cmdline, "fb_console");
+    opt.fb_console_remap = parse_bool(cmdline, "fb_console_remap");
 }
 
 const std = @import("std");

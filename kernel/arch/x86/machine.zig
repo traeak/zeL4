@@ -178,7 +178,7 @@ pub fn x86_rdmsr_safe(reg: u32) rdmsr_safe_result_t {
           [temp] "=&r" (temp),
           [high] "=&{edx}" (high),
           [low] "=&{eax}" (low),
-        : [returnto_addr] "r" (&sd.x86KSGPExceptReturnTo),
+        : [returnto_addr] "r" (&sd.ARCH_NODE_STATE().x86KSGPExceptReturnTo),
           [reg] "{ecx}" (reg),
         : .{ .memory = true });
     return .{ .success = returnto != 0, .value = (@as(u64, high) << 32) | low };

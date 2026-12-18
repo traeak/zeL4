@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0, 1 and 2 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 3 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1397,9 +1397,23 @@ Steps:
    - The trampoline page (`BOOT_NODE_PADDR`, 0x1000) is in OVMF's first
      usable region (`[0, 0xa0000)`). Upstream also checks it against
      Multiboot's `mem_lower`, which Multiboot 2 boots must supply (step 8).
-3. **Node state.** `NODE_STATE` and `ARCH_NODE_STATE` as accessors of
-   `ksSMP[cpu]`, with no change on one core (the single-core boot logs stay
-   identical).
+3. **Node state.** *Done (2026-12-17).* `ksSMP[node]` (`model/statedata.zig`,
+   upstream's `smpStatedata_t`: `cpu`, the x86 `archNodeState_t` with its
+   `modeNodeState_t`, then `system`, `nodeState_t`) holds the node state in
+   both configurations; upstream uses plain globals on one core.
+   `NODE_STATE()`, `NODE_STATE_ON_CORE(core)`, `ARCH_NODE_STATE()` and
+   `MODE_NODE_STATE()` return an entry's struct, so `NODE_STATE(ksCurThread)`
+   reads `ks.NODE_STATE().ksCurThread`. `CURRENT_CPU_INDEX()` is the
+   constant 0 on one core (a compile error under SMP until step 4).
+   - Node state: `ksReadyQueues`, both ready-queue bitmaps,
+     `ksCurThread`, `ksIdleThread`, `ksSchedulerAction`, `ksCurFPUOwner`,
+     `ksDebugTCBs`; arch: `x86KScurInterrupt`, `x86KSPendingInterrupt`,
+     `x86KSCurrentFSBase`, `x86KSCurrentGSBase`, `x86KSGPExceptReturnTo`;
+     mode: `x64KSCurrentCR3`. `ipiReschedulePending` comes with the IPIs
+     (step 5). 206 uses rewritten; the trap stubs' `LOAD_USER_CONTEXT`
+     reads `ksSMP` plus `ksCurThread`'s offset.
+   - The full matrix passes (7.7, 7.5, 23.3, 13.1 min), and `bench-ipc`
+     shows no cost on one core (see "IPC benchmark").
 4. **Per-core entry and data.** `node_info` and the `%gs`-based trap entry
    (`swapgs`), per-core kernel and IRQ stacks, `getCurrentCPUIndex`, and
    the layout constants that change under SMP (read from `hardware.h`).
@@ -1471,10 +1485,26 @@ zeL4 fast                        309.2 (289.7)   1977.4 (1749.8)   2024.2 (1563.
   slow path is within about 10-15% of upstream's release build, and the
   fastpath saves about a quarter of a round trip; `seL4_Yield` is about
   300 ticks everywhere.
-- Open: why a round trip costs about 2000 ticks under KVM, several times a
+- A later run (after M8 step 3, on a quieter host: medians and minima
+  within 2%):
+```
+kernel                                   yield             call0             call4            call10
+reference debug                  244.9 (243.5)   1414.5 (1395.9)   1433.9 (1412.9)   1452.7 (1431.9)
+reference release                215.9 (215.8)   1342.3 (1322.4)   1362.0 (1346.5)   1368.1 (1353.7)
+reference release+fastpath       216.7 (215.8)   1152.1 (1134.0)   1155.9 (1143.5)   1376.2 (1355.8)
+zeL4 safe                        236.8 (235.8)   1397.0 (1377.0)   1415.2 (1388.3)   1426.9 (1407.8)
+zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.9)   1383.7 (1360.7)
+```
+  Here zeL4 ReleaseFast is within 1% of the reference release build on the
+  slow path, and the fastpath saves about 15%. The first three runs were
+  noisier and higher by about half for every kernel; the host's load or
+  clock was different, not the kernels. Compare kernels only within one
+  run.
+- Open: why a round trip costs 1300-2000 ticks under KVM, several times a
   bare system call (the TSC runs at a fixed rate, not the core clock;
-  hardware numbers will tell); where zeL4's extra 10-15% goes (profile
-  before guessing); runs on the test machine (the stick has neither the
+  hardware numbers will tell); whether zeL4's slow path is slower at all
+  (10-15% in the first runs, within 1% in the quieter one; repeat on an
+  idle host or on hardware); runs on the test machine (the stick has neither the
   benchmark nor the release kernels yet); a port of the fastpath.
 
 ## Userspace, drivers and the GPU

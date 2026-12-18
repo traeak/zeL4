@@ -158,13 +158,13 @@ pub fn decodeX86PortControlInvocation(invLabel: t.word_t, length: t.word_t, cptr
         return status;
     }
 
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeX86PortControl(first_port, last_port, destSlot, slot);
 }
 
 fn invokeX86PortIn(invLabel: invocation_label_t, port: u16, call: bool) exception_t {
     var res: u32 = 0;
-    const thr = ks.ksCurThread;
+    const thr = ks.NODE_STATE().ksCurThread;
 
     switch (invLabel) {
         .X86IOPortIn8 => res = m.in8(port),
@@ -179,7 +179,7 @@ fn invokeX86PortIn(invLabel: invocation_label_t, port: u16, call: bool) exceptio
         const length: t.word_t = tcbo.setMR(thr, ipcBuffer, 0, res);
         sd.setRegister(thr, sd.msgInfoRegister, shared.seL4_MessageInfo_t.new(0, 0, 0, length).words[0]);
     }
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Running);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Running);
     return .EXCEPTION_NONE;
 }
 
@@ -214,7 +214,7 @@ pub fn decodeX86PortInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.wor
             else => {},
         }
         if (ret != .EXCEPTION_NONE) return ret;
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeX86PortIn(label, port, call);
     } else if (label == .X86IOPortOut8 or label == .X86IOPortOut16 or label == .X86IOPortOut32) {
         // Ensure the incoming message is long enough for the write.
@@ -245,7 +245,7 @@ pub fn decodeX86PortInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.wor
             else => {},
         }
         if (ret != .EXCEPTION_NONE) return ret;
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeX86PortOut(label, port, data);
     } else {
         io.userError(@src(), "IOPort: Unknown operation.", .{});

@@ -135,7 +135,7 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
                 return status2;
             }
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return invokeIssueIRQHandlerIOAPIC(irq_v, ioapic, pin, level, polarity, vector, destSlot, srcSlot);
         },
         @backingInt(api.invocation_label_t.X86IRQIssueIRQHandlerMSI) => {
@@ -176,7 +176,7 @@ pub fn Arch_decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, src
                 @truncate(handle),
             );
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return Arch_invokeIRQControl(irq_v, destSlot, srcSlot, irqState);
         },
         // the check at the start of this function guarantees we do not get here

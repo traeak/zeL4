@@ -69,21 +69,21 @@ pub inline fn updateRestartPC(tcb: *tcb_t) void {
 }
 
 pub fn getHighestPrio(dom: t.word_t) st.prio_t {
-    std.debug.assert(ks.ksReadyQueuesL1Bitmap[dom] != 0);
-    const l1index = t.seL4_WordBits - 1 - @clz(ks.ksReadyQueuesL1Bitmap[dom]);
+    std.debug.assert(ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] != 0);
+    const l1index = t.seL4_WordBits - 1 - @clz(ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom]);
     const l1index_inverted = tcbq.invert_l1index(l1index);
-    std.debug.assert(ks.ksReadyQueuesL2Bitmap[dom][l1index_inverted] != 0);
-    const l2index = t.seL4_WordBits - 1 - @clz(ks.ksReadyQueuesL2Bitmap[dom][l1index_inverted]);
+    std.debug.assert(ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] != 0);
+    const l2index = t.seL4_WordBits - 1 - @clz(ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted]);
     return tcbq.l1index_to_prio(l1index) | l2index;
 }
 
 pub fn isHighestPrio(dom: t.word_t, prio: st.prio_t) bool {
-    return ks.ksReadyQueuesL1Bitmap[dom] == 0 or getHighestPrio(dom) <= prio;
+    return ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] == 0 or getHighestPrio(dom) <= prio;
 }
 
 /// The pending scheduler action as a TCB (only when it names one).
 inline fn schedulerActionTcb() *tcb_t {
-    return st.TCB_PTR(ks.ksSchedulerAction);
+    return st.TCB_PTR(ks.NODE_STATE().ksSchedulerAction);
 }
 
 pub fn configureIdleThread(tcb: *tcb_t) void {
@@ -93,7 +93,7 @@ pub fn configureIdleThread(tcb: *tcb_t) void {
 }
 
 pub fn activateThread() void {
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     switch (cur.tcbState.get_tsType()) {
         st.ThreadState_Running => {},
         st.ThreadState_Restart => {
@@ -271,16 +271,16 @@ fn scheduleChooseNewThread() void {
 }
 
 pub fn schedule() void {
-    if (ks.ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread) {
+    if (ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread) {
         var was_runnable: bool = undefined;
-        if (isSchedulable(ks.ksCurThread)) {
+        if (isSchedulable(ks.NODE_STATE().ksCurThread)) {
             was_runnable = true;
-            tcbq.tcbSchedEnqueue(ks.ksCurThread);
+            tcbq.tcbSchedEnqueue(ks.NODE_STATE().ksCurThread);
         } else {
             was_runnable = false;
         }
 
-        if (ks.ksSchedulerAction == ks.SchedulerAction_ChooseNewThread) {
+        if (ks.NODE_STATE().ksSchedulerAction == ks.SchedulerAction_ChooseNewThread) {
             scheduleChooseNewThread();
         } else {
             const candidate = schedulerActionTcb();
@@ -289,33 +289,33 @@ pub fn schedule() void {
             // priority, to match the fastpath. Don't look at ksCurThread's
             // priority when it is idle, to respect information flow in
             // non-fastpath cases.
-            const fastfail = ks.ksCurThread == ks.ksIdleThread or
-                candidate.tcbPriority < ks.ksCurThread.tcbPriority;
+            const fastfail = ks.NODE_STATE().ksCurThread == ks.NODE_STATE().ksIdleThread or
+                candidate.tcbPriority < ks.NODE_STATE().ksCurThread.tcbPriority;
             if (fastfail and !isHighestPrio(ks.ksCurDomain, candidate.tcbPriority)) {
                 tcbq.tcbSchedEnqueue(candidate);
                 // we can't, need to reschedule
-                ks.ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
+                ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
                 scheduleChooseNewThread();
-            } else if (was_runnable and candidate.tcbPriority == ks.ksCurThread.tcbPriority) {
+            } else if (was_runnable and candidate.tcbPriority == ks.NODE_STATE().ksCurThread.tcbPriority) {
                 // Append the candidate to the end of the queue, so that the
                 // current thread, enqueued at the start, is picked.
                 tcbq.tcbSchedAppend(candidate);
-                ks.ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
+                ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
                 scheduleChooseNewThread();
             } else {
-                std.debug.assert(candidate != ks.ksCurThread);
+                std.debug.assert(candidate != ks.NODE_STATE().ksCurThread);
                 switchToThread(candidate);
             }
         }
     }
-    ks.ksSchedulerAction = ks.SchedulerAction_ResumeCurrentThread;
+    ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ResumeCurrentThread;
 }
 
 pub fn chooseThread() void {
     const dom: t.word_t = if (1 < ks.numDomains) ks.ksCurDomain else 0;
-    if (ks.ksReadyQueuesL1Bitmap[dom] != 0) {
+    if (ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] != 0) {
         const prio = getHighestPrio(dom);
-        const thread = ks.ksReadyQueues[tcbq.ready_queues_index(dom, prio)].head.?;
+        const thread = ks.NODE_STATE().ksReadyQueues[tcbq.ready_queues_index(dom, prio)].head.?;
         std.debug.assert(isSchedulable(thread));
         switchToThread(thread);
     } else {
@@ -327,12 +327,12 @@ pub fn switchToThread(thread: *tcb_t) void {
     arch.Arch_switchToThread(thread);
     if (config.have_fpu) fpu.lazyFPURestore(thread);
     tcbq.tcbSchedDequeue(thread);
-    ks.ksCurThread = thread;
+    ks.NODE_STATE().ksCurThread = thread;
 }
 
 pub fn switchToIdleThread() void {
     arch.Arch_switchToIdleThread();
-    ks.ksCurThread = ks.ksIdleThread;
+    ks.NODE_STATE().ksCurThread = ks.NODE_STATE().ksIdleThread;
 }
 
 pub fn setDomain(tptr: *tcb_t, dom: st.dom_t) void {
@@ -341,7 +341,7 @@ pub fn setDomain(tptr: *tcb_t, dom: st.dom_t) void {
     if (isSchedulable(tptr)) {
         tcbq.tcbSchedEnqueue(tptr);
     }
-    if (tptr == ks.ksCurThread) {
+    if (tptr == ks.NODE_STATE().ksCurThread) {
         rescheduleRequired();
     }
 }
@@ -354,7 +354,7 @@ pub fn setPriority(tptr: *tcb_t, prio: st.prio_t) void {
     tcbq.tcbSchedDequeue(tptr);
     tptr.tcbPriority = prio;
     if (isRunnable(tptr)) {
-        if (tptr == ks.ksCurThread) {
+        if (tptr == ks.NODE_STATE().ksCurThread) {
             rescheduleRequired();
         } else {
             possibleSwitchTo(tptr);
@@ -368,12 +368,12 @@ pub fn setPriority(tptr: *tcb_t, prio: st.prio_t) void {
 pub fn possibleSwitchTo(target: *tcb_t) void {
     if (ks.ksCurDomain != target.tcbDomain) {
         tcbq.tcbSchedEnqueue(target);
-    } else if (ks.ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread) {
+    } else if (ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread) {
         // Too many threads want special treatment, use regular queues.
         rescheduleRequired();
         tcbq.tcbSchedEnqueue(target);
     } else {
-        ks.ksSchedulerAction = st.TCB_REF(target);
+        ks.NODE_STATE().ksSchedulerAction = st.TCB_REF(target);
     }
 }
 
@@ -383,17 +383,17 @@ pub fn setThreadState(tptr: *tcb_t, ts: t.word_t) void {
 }
 
 pub fn scheduleTCB(tptr: *tcb_t) void {
-    if (tptr == ks.ksCurThread and
-        ks.ksSchedulerAction == ks.SchedulerAction_ResumeCurrentThread and
+    if (tptr == ks.NODE_STATE().ksCurThread and
+        ks.NODE_STATE().ksSchedulerAction == ks.SchedulerAction_ResumeCurrentThread and
         !isSchedulable(tptr))
     {
         // Short-cut rescheduleRequired(): we know what the action is.
-        ks.ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
+        ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
     }
 }
 
 pub fn timerTick() void {
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     const ts = cur.tcbState.get_tsType();
     if (ts == st.ThreadState_Running or (config.vtx and ts == st.ThreadState_RunningVM)) {
         if (1 < cur.tcbTimeSlice) {
@@ -411,10 +411,10 @@ pub fn timerTick() void {
 }
 
 pub fn rescheduleRequired() void {
-    if (ks.ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread and
-        ks.ksSchedulerAction != ks.SchedulerAction_ChooseNewThread)
+    if (ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ResumeCurrentThread and
+        ks.NODE_STATE().ksSchedulerAction != ks.SchedulerAction_ChooseNewThread)
     {
         tcbq.tcbSchedEnqueue(schedulerActionTcb());
     }
-    ks.ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
+    ks.NODE_STATE().ksSchedulerAction = ks.SchedulerAction_ChooseNewThread;
 }

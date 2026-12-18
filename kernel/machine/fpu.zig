@@ -18,13 +18,13 @@ const tcb_t = st.tcb_t;
 /// Switch the owner of the FPU on this core to `new_owner`.
 pub fn switchLocalFpuOwner(new_owner: ?*tcb_t) void {
     afpu.enableFpu();
-    if (ks.ksCurFPUOwner) |owner| afpu.saveFpuState(owner);
+    if (ks.NODE_STATE().ksCurFPUOwner) |owner| afpu.saveFpuState(owner);
     if (new_owner) |owner| {
         afpu.loadFpuState(owner);
     } else {
         afpu.disableFpu();
     }
-    ks.ksCurFPUOwner = new_owner;
+    ks.NODE_STATE().ksCurFPUOwner = new_owner;
 }
 
 pub fn switchFpuOwner(new_owner: ?*tcb_t, cpu: usize) void {
@@ -39,7 +39,7 @@ pub fn fpuRelease(thread: *tcb_t) void {
 
 /// Whether `thread`'s state is the one in the FPU.
 pub inline fn nativeThreadUsingFPU(thread: *const tcb_t) bool {
-    return thread == ks.ksCurFPUOwner;
+    return thread == ks.NODE_STATE().ksCurFPUOwner;
 }
 
 pub inline fn lazyFPURestore(thread: *tcb_t) void {

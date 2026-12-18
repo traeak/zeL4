@@ -74,7 +74,7 @@ pub fn decodeIRQControlInvocation(invLabel: t.word_t, length: t.word_t, srcSlot:
             return status;
         }
 
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeIRQControl(irq_v, destSlot, srcSlot);
     } else {
         return arch_interrupt.Arch_decodeIRQControlInvocation(invLabel, length, srcSlot, buffer);
@@ -91,7 +91,7 @@ pub fn invokeIRQControl(irq_v: irq_t, handlerSlot: *cte_t, controlSlot: *cte_t) 
 pub fn decodeIRQHandlerInvocation(invLabel: t.word_t, irq_v: irq_t) f.exception_t {
     switch (invLabel) {
         @backingInt(api.invocation_label_t.IRQAckIRQ) => {
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             invokeIRQHandler_AckIRQ(irq_v);
             return .EXCEPTION_NONE;
         },
@@ -116,12 +116,12 @@ pub fn decodeIRQHandlerInvocation(invLabel: t.word_t, irq_v: irq_t) f.exception_
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             invokeIRQHandler_SetIRQHandler(irq_v, ntfnCap, slot);
             return .EXCEPTION_NONE;
         },
         @backingInt(api.invocation_label_t.IRQClearIRQHandler) => {
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             invokeIRQHandler_ClearIRQHandler(irq_v);
             return .EXCEPTION_NONE;
         },
@@ -180,7 +180,7 @@ pub fn handleInterrupt(irq_v: irq_t) void {
             irq.maskInterrupt(true, irq_v);
         },
         st.IRQTimer => {
-            if (config.debug_build and ks.ksCurThread != ks.ksIdleThread) zel4_user_timer_ticks += 1;
+            if (config.debug_build and ks.NODE_STATE().ksCurThread != ks.NODE_STATE().ksIdleThread) zel4_user_timer_ticks += 1;
             thread.timerTick();
             // resetTimer(): nothing to do for the periodic APIC timer.
         },

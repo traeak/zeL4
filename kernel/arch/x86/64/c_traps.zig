@@ -25,22 +25,22 @@ const m = @import("../machine.zig");
 
 export fn c_nested_interrupt(i: i32) callconv(.c) void {
     // Not a real entry point: just record the IRQ and return.
-    std.debug.assert(sd.x86KSPendingInterrupt == hw.int_invalid);
-    sd.x86KSPendingInterrupt = i;
+    std.debug.assert(sd.ARCH_NODE_STATE().x86KSPendingInterrupt == hw.int_invalid);
+    sd.ARCH_NODE_STATE().x86KSPendingInterrupt = i;
 }
 
 // ---- entry and exit hooks (include/kernel/traps.h, arch traps.h) ----
 
 /// Save the user's FS and GS bases (they can change them with FSGSBASE).
 inline fn c_entry_hook() void {
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     sd.setRegister(cur, sd.FS_BASE, m.x86_read_fs_base());
     sd.setRegister(cur, sd.GS_BASE, m.x86_read_gs_base());
 }
 
 /// Restore the FS and GS bases of the thread about to run.
 inline fn c_exit_hook() void {
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     m.x86_write_fs_base(sd.getRegister(cur, sd.FS_BASE));
     m.x86_write_gs_base(sd.getRegister(cur, sd.GS_BASE));
 }
@@ -52,7 +52,7 @@ comptime {
 
 export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     c_entry_hook();
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     if (i == hw.int_page_fault) {
         // Error code is in Error. Pull out bit 4, which is whether it was
         // instruction or data.
@@ -65,7 +65,7 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
         ks.ksKernelEntry.setWord(@intCast(i));
         _ = syscall.handleUserLevelFault(@intCast(i), cur.tcbArch.tcbContext.registers[sd.Error]);
     } else if (i < hw.int_trap_min) {
-        sd.x86KScurInterrupt = i;
+        sd.ARCH_NODE_STATE().x86KScurInterrupt = i;
         ks.ksKernelEntry.setPath(.Entry_Interrupt);
         ks.ksKernelEntry.setWord(@intCast(i));
         _ = syscall.handleInterruptEntry();
@@ -90,7 +90,7 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
 
 export fn c_x64_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
     const irq_stack = &sd.x64KSIRQStack[0];
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     sd.setRegister(cur, sd.Error, irq_stack[0]);
     // For an interrupt NextIP and FaultIP are both the instruction the CPU was
     // about to execute: the 5th value pushed by the hardware.
@@ -104,7 +104,7 @@ export fn c_x64_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
 /// Record a syscall entry for debugging (benchmark_debug_syscall_start).
 fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) void {
     const info: shared.seL4_MessageInfo_t = .{ .words = .{msgInfo} };
-    const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
+    const lu_ret = cspace.lookupCapAndSlot(ks.NODE_STATE().ksCurThread, cptr);
     ks.ksKernelEntry.setPath(.Entry_Syscall);
     ks.ksKernelEntry.setSyscallNo(0 -% sys);
     ks.ksKernelEntry.setCapType(@backingInt(lu_ret.cap.get_capType()));
@@ -129,7 +129,7 @@ fn slowpath(sys: i64) noreturn {
 }
 
 export fn c_handle_syscall(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) callconv(.c) noreturn {
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     // syscall leaves NextIP after the instruction; FaultIP is the instruction.
     sd.setRegister(cur, sd.FaultIP, sd.getRegister(cur, sd.NextIP) - 2);
     c_entry_hook();
@@ -153,9 +153,9 @@ export fn handleKernelException(
     cr4: t.word_t,
 ) callconv(.c) t.word_t {
     // A GP fault expected by x86_rdmsr_safe: resume where it asked.
-    if (vector == hw.int_gp_fault and sd.x86KSGPExceptReturnTo != 0) {
-        const ret = sd.x86KSGPExceptReturnTo;
-        sd.x86KSGPExceptReturnTo = 0;
+    if (vector == hw.int_gp_fault and sd.ARCH_NODE_STATE().x86KSGPExceptReturnTo != 0) {
+        const ret = sd.ARCH_NODE_STATE().x86KSGPExceptReturnTo;
+        sd.ARCH_NODE_STATE().x86KSGPExceptReturnTo = 0;
         return ret;
     }
     io.printf("\n========== KERNEL EXCEPTION ==========\n", .{});
@@ -181,7 +181,7 @@ export fn restore_user_context() callconv(.c) noreturn {
     stack.checkCanary();
     c_exit_hook();
     // If an interrupt arrived while in the kernel, enter it again now.
-    if (sd.x86KSPendingInterrupt != hw.int_invalid) {
+    if (sd.ARCH_NODE_STATE().x86KSPendingInterrupt != hw.int_invalid) {
         const i = irq.servicePendingIRQ();
         asm volatile (
             \\movq %[stack_top], %%rsp
@@ -195,7 +195,7 @@ export fn restore_user_context() callconv(.c) noreturn {
         unreachable;
     }
 
-    const cur = ks.ksCurThread;
+    const cur = ks.NODE_STATE().ksCurThread;
     const irqstack = &sd.x64KSIRQStack[0];
 
     if (sd.getRegister(cur, sd.Error) == @as(t.word_t, @bitCast(@as(i64, -1)))) {

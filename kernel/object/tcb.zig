@@ -88,18 +88,18 @@ pub inline fn invert_l1index(l1index: t.word_t) t.word_t {
 fn addToBitmap(dom: t.word_t, prio: t.word_t) void {
     const l1index = prio_to_l1index(prio);
     const l1index_inverted = invert_l1index(l1index);
-    ks.ksReadyQueuesL1Bitmap[dom] |= t.BIT(l1index);
+    ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] |= t.BIT(l1index);
     // The L1 index is inverted for the L2 lookup so that high-priority
     // threads' L2 words share a cache line with the L1 word.
-    ks.ksReadyQueuesL2Bitmap[dom][l1index_inverted] |= t.BIT(prio & t.MASK(ks.wordRadix));
+    ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] |= t.BIT(prio & t.MASK(ks.wordRadix));
 }
 
 fn removeFromBitmap(dom: t.word_t, prio: t.word_t) void {
     const l1index = prio_to_l1index(prio);
     const l1index_inverted = invert_l1index(l1index);
-    ks.ksReadyQueuesL2Bitmap[dom][l1index_inverted] &= ~t.BIT(prio & t.MASK(ks.wordRadix));
-    if (ks.ksReadyQueuesL2Bitmap[dom][l1index_inverted] == 0) {
-        ks.ksReadyQueuesL1Bitmap[dom] &= ~t.BIT(l1index);
+    ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] &= ~t.BIT(prio & t.MASK(ks.wordRadix));
+    if (ks.NODE_STATE().ksReadyQueuesL2Bitmap[dom][l1index_inverted] == 0) {
+        ks.NODE_STATE().ksReadyQueuesL1Bitmap[dom] &= ~t.BIT(l1index);
     }
 }
 
@@ -176,9 +176,9 @@ pub fn tcbSchedEnqueue(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const queue = ks.ksReadyQueues[idx];
+        const queue = ks.NODE_STATE().ksReadyQueues[idx];
         if (tcb_queue_empty(queue)) addToBitmap(dom, prio);
-        ks.ksReadyQueues[idx] = tcb_queue_prepend(queue, tcb);
+        ks.NODE_STATE().ksReadyQueues[idx] = tcb_queue_prepend(queue, tcb);
         tcb.tcbState.ptr_set_tcbQueued(1);
     }
 }
@@ -189,9 +189,9 @@ pub fn tcbSchedAppend(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const queue = ks.ksReadyQueues[idx];
+        const queue = ks.NODE_STATE().ksReadyQueues[idx];
         if (tcb_queue_empty(queue)) addToBitmap(dom, prio);
-        ks.ksReadyQueues[idx] = tcb_queue_append(queue, tcb);
+        ks.NODE_STATE().ksReadyQueues[idx] = tcb_queue_append(queue, tcb);
         tcb.tcbState.ptr_set_tcbQueued(1);
     }
 }
@@ -202,8 +202,8 @@ pub fn tcbSchedDequeue(tcb: *tcb_t) void {
         const dom = tcb.tcbDomain;
         const prio = tcb.tcbPriority;
         const idx = ready_queues_index(dom, prio);
-        const new_queue = tcb_queue_remove(ks.ksReadyQueues[idx], tcb);
-        ks.ksReadyQueues[idx] = new_queue;
+        const new_queue = tcb_queue_remove(ks.NODE_STATE().ksReadyQueues[idx], tcb);
+        ks.NODE_STATE().ksReadyQueues[idx] = new_queue;
         tcb.tcbState.ptr_set_tcbQueued(0);
         if (tcb_queue_empty(new_queue)) removeFromBitmap(dom, prio);
     }
@@ -213,17 +213,17 @@ pub fn tcbSchedDequeue(tcb: *tcb_t) void {
 pub fn tcbDebugAppend(tcb: *tcb_t) void {
     const debug_tcb = st.TCB_PTR_DEBUG_PTR(tcb);
     debug_tcb.tcbDebugPrev = null;
-    debug_tcb.tcbDebugNext = ks.ksDebugTCBs;
-    if (ks.ksDebugTCBs) |head| st.TCB_PTR_DEBUG_PTR(head).tcbDebugPrev = tcb;
-    ks.ksDebugTCBs = tcb;
+    debug_tcb.tcbDebugNext = ks.NODE_STATE().ksDebugTCBs;
+    if (ks.NODE_STATE().ksDebugTCBs) |head| st.TCB_PTR_DEBUG_PTR(head).tcbDebugPrev = tcb;
+    ks.NODE_STATE().ksDebugTCBs = tcb;
 }
 
 pub fn tcbDebugRemove(tcb: *tcb_t) void {
     const debug_tcb = st.TCB_PTR_DEBUG_PTR(tcb);
 
-    std.debug.assert(ks.ksDebugTCBs != null);
-    if (tcb == ks.ksDebugTCBs) {
-        ks.ksDebugTCBs = st.TCB_PTR_DEBUG_PTR(ks.ksDebugTCBs.?).tcbDebugNext;
+    std.debug.assert(ks.NODE_STATE().ksDebugTCBs != null);
+    if (tcb == ks.NODE_STATE().ksDebugTCBs) {
+        ks.NODE_STATE().ksDebugTCBs = st.TCB_PTR_DEBUG_PTR(ks.NODE_STATE().ksDebugTCBs.?).tcbDebugNext;
     } else {
         std.debug.assert(debug_tcb.tcbDebugPrev != null);
         st.TCB_PTR_DEBUG_PTR(debug_tcb.tcbDebugPrev.?).tcbDebugNext = debug_tcb.tcbDebugNext;
@@ -374,7 +374,7 @@ pub fn copyMRs(sender: *tcb_t, sendBuf: ?[*]word_t, receiver: *tcb_t, recvBuf: ?
 fn invokeSetTLSBase(thread: *tcb_t, tls_base: word_t) exception_t {
     const archInfo = athread.Arch_getSanitiseRegisterInfo(thread);
     sd.setRegister(thread, sd.TLS_BASE, ars.sanitiseRegister(sd.TLS_BASE, tls_base, archInfo));
-    if (thread == ks.ksCurThread) {
+    if (thread == ks.NODE_STATE().ksCurThread) {
         // If this is the current thread force a reschedule to ensure that
         // any changes to the TLS_BASE are realized
         kthread.rescheduleRequired();
@@ -392,12 +392,12 @@ fn decodeSetTLSBase(cap: cap_t, length: word_t, buffer: ?[*]word_t) exception_t 
 
     const tls_base = syscall.getSyscallArg(0, buffer);
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeSetTLSBase(st.TCB_PTR(cap.thread_cap_get_capTCBPtr()), tls_base);
 }
 
 fn invokeSetFlags(thread: *tcb_t, clear: word_t, set: word_t, call: bool) void {
-    const cur_thread = ks.ksCurThread;
+    const cur_thread = ks.NODE_STATE().ksCurThread;
     var flags = thread.tcbFlags;
 
     flags &= ~clear;
@@ -432,7 +432,7 @@ fn decodeSetFlags(cap: cap_t, length: word_t, call: bool, buffer: ?[*]word_t) ex
     const clear = syscall.getSyscallArg(0, buffer);
     const set = syscall.getSyscallArg(1, buffer);
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     invokeSetFlags(thread, clear, set, call);
     return .EXCEPTION_NONE;
 }
@@ -449,11 +449,11 @@ pub fn decodeTCBInvocation(invLabel: word_t, length: word_t, cap: cap_t, slot: *
         .TCBCopyRegisters => return decodeCopyRegisters(cap, length, buffer),
         .TCBSuspend => {
             // Jump straight to the invoke
-            kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return invokeTCB_Suspend(st.TCB_PTR(cap.thread_cap_get_capTCBPtr()));
         },
         .TCBResume => {
-            kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return invokeTCB_Resume(st.TCB_PTR(cap.thread_cap_get_capTCBPtr()));
         },
         .TCBConfigure => return decodeTCBConfigure(cap, length, slot, buffer),
@@ -505,7 +505,7 @@ pub fn decodeCopyRegisters(cap: cap_t, length: word_t, buffer: ?[*]word_t) excep
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_CopyRegisters(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         srcTCB,
@@ -546,13 +546,13 @@ pub fn decodeReadRegisters(cap: cap_t, length: word_t, call: bool, buffer: ?[*]w
     const transferArch = atcb.Arch_decodeTransfer(flags >> 8);
 
     const thread = st.TCB_PTR(cap.thread_cap_get_capTCBPtr());
-    if (thread == ks.ksCurThread) {
+    if (thread == ks.NODE_STATE().ksCurThread) {
         io.userError(@src(), "TCB ReadRegisters: Attempted to read our own registers.", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ReadRegisters(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         flags & t.BIT(ReadRegisters_suspend) != 0,
@@ -584,13 +584,13 @@ pub fn decodeWriteRegisters(cap: cap_t, length: word_t, buffer: ?[*]word_t) exce
     const transferArch = atcb.Arch_decodeTransfer(flags >> 8);
 
     const thread = st.TCB_PTR(cap.thread_cap_get_capTCBPtr());
-    if (thread == ks.ksCurThread) {
+    if (thread == ks.NODE_STATE().ksCurThread) {
         io.userError(@src(), "TCB WriteRegisters: Attempted to write our own registers.", .{});
         f.current_syscall_error.type = f.seL4_IllegalOperation;
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_WriteRegisters(thread, flags & t.BIT(WriteRegisters_resume) != 0, w, transferArch, buffer);
 }
 
@@ -675,7 +675,7 @@ pub fn decodeTCBConfigure(cap: cap_t, length: word_t, slot: *cte_t, buffer: ?[*]
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         target,
         slot,
@@ -717,7 +717,7 @@ pub fn decodeSetPriority(cap: cap_t, length: word_t, buffer: ?[*]word_t) excepti
         return status;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         null,
@@ -759,7 +759,7 @@ pub fn decodeSetMCPriority(cap: cap_t, length: word_t, buffer: ?[*]word_t) excep
         return status;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         null,
@@ -808,7 +808,7 @@ pub fn decodeSetSchedParams(cap: cap_t, length: word_t, buffer: ?[*]word_t) exce
         return status;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         null,
@@ -851,7 +851,7 @@ pub fn decodeSetIPCBuffer(cap: cap_t, length: word_t, slot: *cte_t, buffer: ?[*]
         }
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         st.TCB_PTR(cap.thread_cap_get_capTCBPtr()),
         slot,
@@ -930,7 +930,7 @@ pub fn decodeSetSpace(cap: cap_t, length: word_t, slot: *cte_t, buffer: ?[*]word
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_ThreadControl(
         target,
         slot,
@@ -986,7 +986,7 @@ pub fn decodeBindNotification(cap: cap_t) exception_t {
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_NotificationControl(tcb, ntfnPtr);
 }
 
@@ -999,7 +999,7 @@ pub fn decodeUnbindNotification(cap: cap_t) exception_t {
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    kthread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    kthread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeTCB_NotificationControl(tcb, null);
 }
 
@@ -1087,7 +1087,7 @@ pub fn invokeTCB_ThreadControl(
             cnode.cteInsert(bufferCap, bufferSrcSlot.?, bufferSlot);
         }
 
-        if (target == ks.ksCurThread) {
+        if (target == ks.NODE_STATE().ksCurThread) {
             kthread.rescheduleRequired();
         }
     }
@@ -1140,7 +1140,7 @@ pub fn invokeTCB_CopyRegisters(
 
     athread.Arch_postModifyRegisters(dest);
 
-    if (dest == ks.ksCurThread) {
+    if (dest == ks.NODE_STATE().ksCurThread) {
         // If we modified the current thread we may need to reschedule due to
         // changing registers are only reloaded in Arch_switchToThread
         kthread.rescheduleRequired();
@@ -1155,13 +1155,13 @@ pub fn invokeTCB_CopyRegisters(
 // replyFromKernel_success_empty() from running by setting the thread state.
 // Retype does this too.
 pub fn invokeTCB_ReadRegisters(tcb_src: *tcb_t, suspendSource: bool, n: word_t, arch: word_t, call: bool) exception_t {
-    const thread = ks.ksCurThread;
+    const thread = ks.NODE_STATE().ksCurThread;
 
     if (suspendSource) {
         kthread.@"suspend"(tcb_src);
     }
 
-    const e = atcb.Arch_performTransfer(arch, tcb_src, ks.ksCurThread);
+    const e = atcb.Arch_performTransfer(arch, tcb_src, ks.NODE_STATE().ksCurThread);
     if (e != .EXCEPTION_NONE) {
         return e;
     }
@@ -1205,7 +1205,7 @@ pub fn invokeTCB_ReadRegisters(tcb_src: *tcb_t, suspendSource: bool, n: word_t, 
 }
 
 pub fn invokeTCB_WriteRegisters(dest: *tcb_t, resumeTarget: bool, n_in: word_t, arch: word_t, buffer: ?[*]word_t) exception_t {
-    const e = atcb.Arch_performTransfer(arch, ks.ksCurThread, dest);
+    const e = atcb.Arch_performTransfer(arch, ks.NODE_STATE().ksCurThread, dest);
     if (e != .EXCEPTION_NONE) {
         return e;
     }
@@ -1237,7 +1237,7 @@ pub fn invokeTCB_WriteRegisters(dest: *tcb_t, resumeTarget: bool, n_in: word_t, 
         kthread.restart(dest);
     }
 
-    if (dest == ks.ksCurThread) {
+    if (dest == ks.NODE_STATE().ksCurThread) {
         // If we modified the current thread we may need to reschedule due to
         // changing registers are only reloaded in Arch_switchToThread
         kthread.rescheduleRequired();

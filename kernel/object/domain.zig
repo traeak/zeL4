@@ -66,7 +66,7 @@ fn decodeDomainSetSetInvocation(length: t.word_t, buffer: ?[*]t.word_t) f.except
         f.current_syscall_error.invalidArgumentNumber = 1;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     invokeDomainSetSet(st.TCB_PTR(tcap.thread_cap_get_capTCBPtr()), domain);
     return .EXCEPTION_NONE;
 }
@@ -118,7 +118,7 @@ fn decodeDomainScheduleConfigure(length: t.word_t, buffer: ?[*]t.word_t) f.excep
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     invokeDomainScheduleConfigure(index, domain, duration);
     return .EXCEPTION_NONE;
 }
@@ -153,7 +153,7 @@ fn decodeDomainScheduleSetStart(length: t.word_t, buffer: ?[*]t.word_t) f.except
         f.current_syscall_error.type = f.seL4_InvalidArgument;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     invokeDomainScheduleSetStart(index);
     return .EXCEPTION_NONE;
 }

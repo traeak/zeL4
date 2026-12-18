@@ -275,9 +275,9 @@ pub fn init_sys_state(
     kboot.create_idle_thread();
 
     // copy the initial FPU state from the FPU, and check it can be loaded
-    afpu.saveFpuState(ks.ksIdleThread);
-    sd.x86KSnullFpuState = ks.ksIdleThread.tcbArch.tcbContext.fpuState;
-    afpu.loadFpuState(ks.ksIdleThread);
+    afpu.saveFpuState(ks.NODE_STATE().ksIdleThread);
+    sd.x86KSnullFpuState = ks.NODE_STATE().ksIdleThread.tcbArch.tcbContext.fpuState;
+    afpu.loadFpuState(ks.NODE_STATE().ksIdleThread);
 
     // create the initial thread
     const initial = kboot.create_initial_thread(root_cnode_cap, it_vspace_cap, ui_info.v_entry, bi_frame_vptr, ipcbuf_vptr, ipcbuf_cap) orelse return false;

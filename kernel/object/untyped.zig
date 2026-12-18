@@ -253,7 +253,7 @@ pub fn decodeUntypedInvocation(
     const alignedFreeRef = alignUp(freeRef, objectSize);
 
     // Perform the retype.
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return invokeUntyped_Retype(slot, reset, @ptrFromInt(alignedFreeRef), newType, userObjSize, destCNode, nodeOffset, nodeWindow, deviceMemory);
 }
 

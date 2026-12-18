@@ -32,7 +32,7 @@ pub fn Arch_switchToThread(tcb: *tcb_t) void {
 
 pub fn Arch_switchToIdleThread() void {
     // Force the idle thread to run on the kernel page table.
-    vspace.setVMRoot(ks.ksIdleThread);
+    vspace.setVMRoot(ks.NODE_STATE().ksIdleThread);
 }
 
 pub fn Arch_activateIdleThread(tcb: *tcb_t) void {
@@ -56,7 +56,7 @@ pub fn Mode_postModifyRegisters(tptr: *tcb_t) void {
     // Setting Error to 0 forces a return by the interrupt path, which does a
     // full restore. Unless we're the current thread, in which case we still
     // have to go back out via a sysret.
-    if (tptr != ks.ksCurThread) {
+    if (tptr != ks.NODE_STATE().ksCurThread) {
         sd.setRegister(tptr, sd.Error, 0);
     }
 }

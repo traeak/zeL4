@@ -168,7 +168,7 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
             return .EXCEPTION_SYSCALL_ERROR;
         }
 
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         if (isMove) {
             return invokeCNodeMove(newCap, srcSlot, destSlot);
         } else {
@@ -177,12 +177,12 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
     }
 
     if (invLabel == label(L.CNodeRevoke)) {
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeCNodeRevoke(destSlot);
     }
 
     if (invLabel == label(L.CNodeDelete)) {
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeCNodeDelete(destSlot);
     }
 
@@ -193,7 +193,7 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
             return status;
         }
 
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeCNodeSaveCaller(destSlot);
     }
 
@@ -205,7 +205,7 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
             f.current_syscall_error.type = f.seL4_IllegalOperation;
             return .EXCEPTION_SYSCALL_ERROR;
         }
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeCNodeCancelBadgedSends(destCap);
     }
 
@@ -280,7 +280,7 @@ pub fn decodeCNodeInvocation(invLabel: t.word_t, length: t.word_t, cap: cap_t, b
             return .EXCEPTION_SYSCALL_ERROR;
         }
 
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return invokeCNodeRotate(newSrcCap, newPivotCap, srcSlot, pivotSlot, destSlot);
     }
 
@@ -328,7 +328,7 @@ pub fn invokeCNodeRotate(cap1: cap_t, cap2: cap_t, slot1: *cte_t, slot2: *cte_t,
 }
 
 pub fn invokeCNodeSaveCaller(destSlot: *cte_t) f.exception_t {
-    const srcSlot = st.TCB_PTR_CTE_PTR(ks.ksCurThread, st.tcbCaller);
+    const srcSlot = st.TCB_PTR_CTE_PTR(ks.NODE_STATE().ksCurThread, st.tcbCaller);
     const cap = srcSlot.cap;
 
     switch (cap.get_capType()) {

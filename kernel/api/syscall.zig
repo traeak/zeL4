@@ -49,7 +49,7 @@ inline fn sysWord(sys: api.syscall_t) word_t {
 
 pub fn getSyscallArg(i: word_t, ipc_buffer: ?[*]word_t) word_t {
     if (i < mode_rs.n_msgRegisters) {
-        return sd.getRegister(ks.ksCurThread, mode_rs.msgRegisters[i]);
+        return sd.getRegister(ks.NODE_STATE().ksCurThread, mode_rs.msgRegisters[i]);
     }
 
     std.debug.assert(ipc_buffer != null);
@@ -85,7 +85,7 @@ pub fn handleInterruptEntry() f.exception_t {
 pub fn handleUnknownSyscall(w: word_t) f.exception_t {
     if (config.printing) {
         if (w == sysWord(.SysDebugPutChar)) {
-            io.kernel_putchar(@truncate(sd.getRegister(ks.ksCurThread, sd.capRegister)));
+            io.kernel_putchar(@truncate(sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister)));
             return .EXCEPTION_NONE;
         }
         if (w == sysWord(.SysDebugDumpScheduler)) {
@@ -95,20 +95,20 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
     }
     if (config.debug_build) {
         if (w == sysWord(.SysDebugHalt)) {
-            const tptr = ks.ksCurThread;
+            const tptr = ks.NODE_STATE().ksCurThread;
             io.printf("Debug halt syscall from user thread {f} \"{s}\"\n", .{ fmtPtr(@intFromPtr(tptr)), tcbq.threadName(tptr) });
             halt();
         }
         if (w == sysWord(.SysDebugSnapshot)) {
-            const tptr = ks.ksCurThread;
+            const tptr = ks.NODE_STATE().ksCurThread;
             io.printf("Debug snapshot syscall from user thread {f} \"{s}\"\n", .{ fmtPtr(@intFromPtr(tptr)), tcbq.threadName(tptr) });
             @panic("debug_capDL is not ported (capDL)");
         }
         if (w == sysWord(.SysDebugCapIdentify)) {
-            const cptr = sd.getRegister(ks.ksCurThread, sd.capRegister);
-            const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
+            const cptr = sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister);
+            const lu_ret = cspace.lookupCapAndSlot(ks.NODE_STATE().ksCurThread, cptr);
             const cap_type: word_t = @backingInt(lu_ret.cap.get_capType());
-            sd.setRegister(ks.ksCurThread, sd.capRegister, cap_type);
+            sd.setRegister(ks.NODE_STATE().ksCurThread, sd.capRegister, cap_type);
             return .EXCEPTION_NONE;
         }
 
@@ -116,8 +116,8 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
             // This is a syscall meant to aid debugging, so if anything goes
             // wrong then assume the system is completely misconfigured and
             // halt.
-            const cptr = sd.getRegister(ks.ksCurThread, sd.capRegister);
-            const lu_ret = cspace.lookupCapAndSlot(ks.ksCurThread, cptr);
+            const cptr = sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister);
+            const lu_ret = cspace.lookupCapAndSlot(ks.NODE_STATE().ksCurThread, cptr);
             // ensure we got a TCB cap
             if (lu_ret.cap.get_capType() != .thread_cap) {
                 io.userError(@src(), "SysDebugNameThread: cap is not a TCB, halting", .{});
@@ -126,7 +126,7 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
             // Add 1 to the IPC buffer to skip the message info word. (Upstream
             // tests the pointer after adding 1, so a missing buffer is never
             // caught there and the kernel faults reading address 8.)
-            const ipc_buffer = vspace.lookupIPCBuffer(true, ks.ksCurThread) orelse {
+            const ipc_buffer = vspace.lookupIPCBuffer(true, ks.NODE_STATE().ksCurThread) orelse {
                 io.userError(@src(), "SysDebugNameThread: Failed to lookup IPC buffer, halting", .{});
                 halt();
             };
@@ -144,7 +144,7 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
     }
 
     f.current_fault = s.seL4_Fault_t.UnknownSyscall_new(w);
-    faulthandler.handleFault(ks.ksCurThread);
+    faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
 
     thread.schedule();
     thread.activateThread();
@@ -154,7 +154,7 @@ pub fn handleUnknownSyscall(w: word_t) f.exception_t {
 
 pub fn handleUserLevelFault(w_a: word_t, w_b: word_t) f.exception_t {
     f.current_fault = s.seL4_Fault_t.UserException_new(w_a, w_b);
-    faulthandler.handleFault(ks.ksCurThread);
+    faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
 
     thread.schedule();
     thread.activateThread();
@@ -165,9 +165,9 @@ pub fn handleUserLevelFault(w_a: word_t, w_b: word_t) f.exception_t {
 /// `vm_faultType` is a vm_fault_type_t: X86DataFault (0) or
 /// X86InstructionFault (1).
 pub fn handleVMFaultEvent(vm_faultType: word_t) f.exception_t {
-    const status = vspace.handleVMFault(ks.ksCurThread, vm_faultType);
+    const status = vspace.handleVMFault(ks.NODE_STATE().ksCurThread, vm_faultType);
     if (status != .EXCEPTION_NONE) {
-        faulthandler.handleFault(ks.ksCurThread);
+        faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
     }
 
     thread.schedule();
@@ -177,7 +177,7 @@ pub fn handleVMFaultEvent(vm_faultType: word_t) f.exception_t {
 }
 
 fn handleInvocation(isCall: bool, isBlocking: bool) f.exception_t {
-    const thread_ = ks.ksCurThread;
+    const thread_ = ks.NODE_STATE().ksCurThread;
 
     const info = sel4.messageInfoFromWord(sd.getRegister(thread_, sd.msgInfoRegister));
     const cptr = sd.getRegister(thread_, sd.capRegister);
@@ -242,7 +242,7 @@ fn handleInvocation(isCall: bool, isBlocking: bool) f.exception_t {
 }
 
 fn handleReply() void {
-    const callerSlot = st.TCB_PTR_CTE_PTR(ks.ksCurThread, st.tcbCaller);
+    const callerSlot = st.TCB_PTR_CTE_PTR(ks.NODE_STATE().ksCurThread, st.tcbCaller);
     const callerCap = callerSlot.cap;
 
     switch (callerCap.get_capType()) {
@@ -250,8 +250,8 @@ fn handleReply() void {
             if (callerCap.reply_cap_get_capReplyMaster() == 0) {
                 const caller = st.TCB_PTR(callerCap.reply_cap_get_capTCBPtr());
                 // Haskell error: "handleReply: caller must not be the current thread"
-                std.debug.assert(caller != ks.ksCurThread);
-                thread.doReplyTransfer(ks.ksCurThread, caller, callerSlot, callerCap.reply_cap_get_capReplyCanGrant() != 0);
+                std.debug.assert(caller != ks.NODE_STATE().ksCurThread);
+                thread.doReplyTransfer(ks.NODE_STATE().ksCurThread, caller, callerSlot, callerCap.reply_cap_get_capReplyCanGrant() != 0);
                 return;
             }
         },
@@ -264,14 +264,14 @@ fn handleReply() void {
 }
 
 fn handleRecv(isBlocking: bool) void {
-    const epCPtr = sd.getRegister(ks.ksCurThread, sd.capRegister);
+    const epCPtr = sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister);
 
-    const lu_ret = cspace.lookupCap(ks.ksCurThread, epCPtr);
+    const lu_ret = cspace.lookupCap(ks.NODE_STATE().ksCurThread, epCPtr);
 
     if (lu_ret.status != .EXCEPTION_NONE) {
         // current_lookup_fault has been set by lookupCap
         f.current_fault = s.seL4_Fault_t.CapFault_new(epCPtr, 1);
-        faulthandler.handleFault(ks.ksCurThread);
+        faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
         return;
     }
 
@@ -280,38 +280,38 @@ fn handleRecv(isBlocking: bool) void {
             if (lu_ret.cap.endpoint_cap_get_capCanReceive() == 0) {
                 f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(0);
                 f.current_fault = s.seL4_Fault_t.CapFault_new(epCPtr, 1);
-                faulthandler.handleFault(ks.ksCurThread);
+                faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
                 return;
             }
 
-            tcbq.deleteCallerCap(ks.ksCurThread);
-            endpoint.receiveIPC(ks.ksCurThread, lu_ret.cap, isBlocking);
+            tcbq.deleteCallerCap(ks.NODE_STATE().ksCurThread);
+            endpoint.receiveIPC(ks.NODE_STATE().ksCurThread, lu_ret.cap, isBlocking);
         },
         .notification_cap => {
             const ntfnPtr: *s.notification_t = @ptrFromInt(lu_ret.cap.notification_cap_get_capNtfnPtr());
             const boundTCB: ?*tcb_t = @ptrFromInt(ntfnPtr.ptr_get_ntfnBoundTCB());
             if (lu_ret.cap.notification_cap_get_capNtfnCanReceive() == 0 or
-                (boundTCB != null and boundTCB != ks.ksCurThread))
+                (boundTCB != null and boundTCB != ks.NODE_STATE().ksCurThread))
             {
                 f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(0);
                 f.current_fault = s.seL4_Fault_t.CapFault_new(epCPtr, 1);
-                faulthandler.handleFault(ks.ksCurThread);
+                faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
                 return;
             }
 
-            notification.receiveSignal(ks.ksCurThread, lu_ret.cap, isBlocking);
+            notification.receiveSignal(ks.NODE_STATE().ksCurThread, lu_ret.cap, isBlocking);
         },
         else => {
             f.current_lookup_fault = s.lookup_fault_t.missing_capability_new(0);
             f.current_fault = s.seL4_Fault_t.CapFault_new(epCPtr, 1);
-            faulthandler.handleFault(ks.ksCurThread);
+            faulthandler.handleFault(ks.NODE_STATE().ksCurThread);
         },
     }
 }
 
 fn handleYield() void {
-    tcbq.tcbSchedDequeue(ks.ksCurThread);
-    tcbq.tcbSchedAppend(ks.ksCurThread);
+    tcbq.tcbSchedDequeue(ks.NODE_STATE().ksCurThread);
+    tcbq.tcbSchedAppend(ks.NODE_STATE().ksCurThread);
     thread.rescheduleRequired();
 }
 
@@ -474,7 +474,7 @@ pub fn debug_dumpScheduler() void {
     io.printf("----------------------------------------------------------------------------------------{s}\n", .{
         if (1 < config.num_domains) "-------" else "",
     });
-    var curr = ks.ksDebugTCBs;
+    var curr = ks.NODE_STATE().ksDebugTCBs;
     while (curr) |c| : (curr = st.TCB_PTR_DEBUG_PTR(c).tcbDebugNext) {
         debug_printTCB(c);
     }

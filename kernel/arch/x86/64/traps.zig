@@ -22,6 +22,10 @@ const std = @import("std");
 const config = @import("config");
 const sd = @import("../model/statedata.zig");
 const stack = @import("../../../machine/stack.zig");
+const ks = @import("../../../model/statedata.zig");
+
+/// ksCurThread's offset in ksSMP (NODE_STATE(ksCurThread) on node 0).
+const cur_thread_offset = @offsetOf(ks.smpStatedata_t, "system") + @offsetOf(ks.nodeState_t, "ksCurThread");
 
 comptime {
     if (config.enable_smp_support) @compileError("SMP trap entry is not ported");
@@ -41,7 +45,7 @@ fn userContextOffset(comptime x: usize) usize {
 }
 
 fn LOAD_USER_CONTEXT_OFFSET(comptime x: usize) []const u8 {
-    return std.fmt.comptimePrint("movq (ksCurThread), %rsp; addq ${d}, %rsp\n", .{userContextOffset(x)});
+    return std.fmt.comptimePrint("movq (ksSMP + {d}), %rsp; addq ${d}, %rsp\n", .{ cur_thread_offset, userContextOffset(x) });
 }
 
 const LOAD_KERNEL_STACK = std.fmt.comptimePrint("leaq kernel_stack_alloc + {d}, %rsp\n", .{stack.size});

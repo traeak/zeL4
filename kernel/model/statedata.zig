@@ -12,6 +12,7 @@ const t = @import("../types.zig");
 const sel4 = @import("../api/sel4.zig");
 const st = @import("../object/structures.zig");
 const hw = @import("../plat/pc99/hardware.zig");
+const asd = @import("../arch/x86/model/statedata.zig");
 
 const tcb_t = st.tcb_t;
 
@@ -30,30 +31,76 @@ comptime {
     std.debug.assert(L2_BITMAP_SIZE - 1 <= t.seL4_WordBits);
 }
 
-pub var ksReadyQueues: [NUM_READY_QUEUES]st.tcb_queue_t = @splat(.{ .head = null, .end = null });
-pub var ksReadyQueuesL1Bitmap: [config.num_domains]t.word_t = @splat(0);
-pub var ksReadyQueuesL2Bitmap: [config.num_domains][L2_BITMAP_SIZE]t.word_t = @splat(@splat(0));
+// ---- per-node state (NODE_STATE) ----
+//
+// Upstream declares the node state as plain globals on one core and, with
+// SMP, as fields of ksSMP[core].system (and the architecture's as
+// ksSMP[core].cpu), reached through the NODE_STATE() macros. zeL4 keeps
+// ksSMP in both configurations: NODE_STATE() is this core's entry, and on
+// one core the index is the constant 0, so the accesses are to fixed
+// addresses as before.
+
+pub const nodeState_t = extern struct {
+    ksReadyQueues: [NUM_READY_QUEUES]st.tcb_queue_t,
+    ksReadyQueuesL1Bitmap: [config.num_domains]t.word_t,
+    ksReadyQueuesL2Bitmap: [config.num_domains][L2_BITMAP_SIZE]t.word_t,
+    /// The thread whose context the trap stubs save into. The entry
+    /// assembly reads it through ksSMP (traps.zig).
+    ksCurThread: *tcb_t,
+    ksIdleThread: *tcb_t,
+    /// What the scheduler does at the end of this kernel entry: resume the
+    /// current thread, choose a new one, or switch to the given TCB.
+    ksSchedulerAction: t.word_t,
+    /// The thread whose state is in the FPU, if any.
+    ksCurFPUOwner: ?*tcb_t,
+    /// All TCBs, for debugging (CONFIG_DEBUG_BUILD).
+    ksDebugTCBs: ?*tcb_t,
+};
+
+pub const SchedulerAction_ResumeCurrentThread: t.word_t = 0;
+pub const SchedulerAction_ChooseNewThread: t.word_t = 1;
+
+const nodeState_init: nodeState_t = .{
+    .ksReadyQueues = @splat(.{ .head = null, .end = null }),
+    .ksReadyQueuesL1Bitmap = @splat(0),
+    .ksReadyQueuesL2Bitmap = @splat(@splat(0)),
+    .ksCurThread = undefined,
+    .ksIdleThread = undefined,
+    .ksSchedulerAction = SchedulerAction_ResumeCurrentThread,
+    .ksCurFPUOwner = null,
+    .ksDebugTCBs = null,
+};
+
+/// include/arch/x86/arch/model/smp.h's smpStatedata_t (the architecture's
+/// node state, then the generic one), one per node, each on its own cache
+/// lines.
+pub const smpStatedata_t = extern struct {
+    cpu: asd.archNodeState_t,
+    system: nodeState_t,
+};
+
+pub export var ksSMP: [config.max_num_nodes]smpStatedata_t align(config.cache_ln_sz) = @splat(.{
+    .cpu = asd.archNodeState_init,
+    .system = nodeState_init,
+});
+
+/// This node's index (CURRENT_CPU_INDEX()): 0 on one core.
+pub inline fn CURRENT_CPU_INDEX() usize {
+    if (!config.enable_smp_support) return 0;
+    @compileError("SMP: getCurrentCPUIndex is not ported yet (M8 step 4)");
+}
+
+pub inline fn NODE_STATE_ON_CORE(core: usize) *nodeState_t {
+    return &ksSMP[core].system;
+}
+
+pub inline fn NODE_STATE() *nodeState_t {
+    return NODE_STATE_ON_CORE(CURRENT_CPU_INDEX());
+}
 
 // ---- threads ----
 
 pub var ksNumCPUs: t.word_t = 0;
-
-/// The thread whose context the trap stubs save into. The entry assembly
-/// reads it by name.
-pub export var ksCurThread: *tcb_t = undefined;
-pub var ksIdleThread: *tcb_t = undefined;
-
-/// What the scheduler does at the end of this kernel entry: resume the
-/// current thread, choose a new one, or switch to the given TCB.
-pub const SchedulerAction_ResumeCurrentThread: t.word_t = 0;
-pub const SchedulerAction_ChooseNewThread: t.word_t = 1;
-pub var ksSchedulerAction: t.word_t = SchedulerAction_ResumeCurrentThread;
-
-/// The thread whose state is in the FPU, if any.
-pub var ksCurFPUOwner: ?*tcb_t = null;
-
-/// All TCBs, for debugging (CONFIG_DEBUG_BUILD).
-pub var ksDebugTCBs: ?*tcb_t = null;
 
 pub var ksWorkUnitsCompleted: t.word_t = 0;
 

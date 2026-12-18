@@ -398,7 +398,7 @@ pub fn createObject(t_: t.word_t, regionBase: *anyopaque, userSize: t.word_t, de
             if (config.debug_build) {
                 const name: [*]u8 = st.tcbName(tcb);
                 _ = strlcpy(name, "child of: '", st.TCB_NAME_LENGTH);
-                _ = strlcat(name, st.tcbName(ks.ksCurThread), st.TCB_NAME_LENGTH);
+                _ = strlcat(name, st.tcbName(ks.NODE_STATE().ksCurThread), st.TCB_NAME_LENGTH);
                 _ = strlcat(name, "'", st.TCB_NAME_LENGTH);
                 tcbo.tcbDebugAppend(tcb);
             }
@@ -485,7 +485,7 @@ pub fn decodeInvocation(
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performInvocation_Endpoint(
                 @ptrFromInt(cap.endpoint_cap_get_capEPPtr()),
                 cap.endpoint_cap_get_capEPBadge(),
@@ -503,7 +503,7 @@ pub fn decodeInvocation(
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performInvocation_Notification(
                 @ptrFromInt(cap.notification_cap_get_capNtfnPtr()),
                 cap.notification_cap_get_capNtfnBadge(),
@@ -517,7 +517,7 @@ pub fn decodeInvocation(
                 return .EXCEPTION_SYSCALL_ERROR;
             }
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performInvocation_Reply(
                 st.TCB_PTR(cap.reply_cap_get_capTCBPtr()),
                 slot,
@@ -538,7 +538,7 @@ pub fn decodeInvocation(
 }
 
 pub fn performInvocation_Endpoint(ep: *endpoint_t, badge: t.word_t, canGrant: bool, canGrantReply: bool, block: bool, call: bool) f.exception_t {
-    endpoint.sendIPC(block, call, badge, canGrant, canGrantReply, ks.ksCurThread, ep);
+    endpoint.sendIPC(block, call, badge, canGrant, canGrantReply, ks.NODE_STATE().ksCurThread, ep);
 
     return .EXCEPTION_NONE;
 }
@@ -550,7 +550,7 @@ pub fn performInvocation_Notification(ntfn: *notification_t, badge: t.word_t) f.
 }
 
 pub fn performInvocation_Reply(thread_: *tcb_t, slot: *cte_t, canGrant: bool) f.exception_t {
-    thread.doReplyTransfer(ks.ksCurThread, thread_, slot, canGrant);
+    thread.doReplyTransfer(ks.NODE_STATE().ksCurThread, thread_, slot, canGrant);
     return .EXCEPTION_NONE;
 }
 

@@ -387,9 +387,9 @@ pub fn create_idle_thread() void {
     // (upstream: zero-filled BSS).
     @memset(&ks.ksIdleThreadTCB[0], 0);
     const pptr: t.pptr_t = @intFromPtr(&ks.ksIdleThreadTCB[0]);
-    ks.ksIdleThread = st.TCB_PTR(pptr + st.TCB_OFFSET);
-    thread.configureIdleThread(ks.ksIdleThread);
-    if (config.debug_build) tcbq.setThreadName(ks.ksIdleThread, "idle_thread");
+    ks.NODE_STATE().ksIdleThread = st.TCB_PTR(pptr + st.TCB_OFFSET);
+    thread.configureIdleThread(ks.NODE_STATE().ksIdleThread);
+    if (config.debug_build) tcbq.setThreadName(ks.NODE_STATE().ksIdleThread, "idle_thread");
 }
 
 pub fn create_initial_thread(root_cnode_cap: cap_t, it_pd_cap: cap_t, ui_v_entry: t.vptr_t, bi_frame_vptr: t.vptr_t, ipcbuf_vptr: t.vptr_t, ipcbuf_cap: cap_t) ?*tcb_t {
@@ -437,15 +437,15 @@ fn athread_setRegister(tcb: *tcb_t, v: t.word_t) void {
 }
 
 pub fn init_core_state(scheduler_action: *tcb_t) void {
-    if (config.have_fpu) ks.ksCurFPUOwner = null;
+    if (config.have_fpu) ks.NODE_STATE().ksCurFPUOwner = null;
     if (config.debug_build) {
         // add initial threads to the debug queue
-        ks.ksDebugTCBs = null;
+        ks.NODE_STATE().ksDebugTCBs = null;
         tcbq.tcbDebugAppend(scheduler_action);
-        tcbq.tcbDebugAppend(ks.ksIdleThread);
+        tcbq.tcbDebugAppend(ks.NODE_STATE().ksIdleThread);
     }
-    ks.ksSchedulerAction = st.TCB_REF(scheduler_action);
-    ks.ksCurThread = ks.ksIdleThread;
+    ks.NODE_STATE().ksSchedulerAction = st.TCB_REF(scheduler_action);
+    ks.NODE_STATE().ksCurThread = ks.NODE_STATE().ksIdleThread;
     // No SMP support for domains.
     ks.ksCurDomain = 0;
     ks.ksDomainTime = ks.DSCHED_MAX_DURATION;

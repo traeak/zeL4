@@ -37,7 +37,7 @@ const KERNEL_IS_GLOBAL: u64 = if (config.kernel_skim_window) 0 else 1;
 
 pub fn setCurrentCR3(cr3: s.cr3_t, preserve_translation: t.word_t) void {
     _ = preserve_translation; // only meaningful with PCID
-    sd.x64KSCurrentCR3 = cr3;
+    sd.MODE_NODE_STATE().x64KSCurrentCR3 = cr3;
     std.debug.assert(cr3.get_pcid() == 0);
     m.write_cr3(cr3.words[0]);
 }
@@ -648,7 +648,7 @@ pub fn findVSpaceForASID(asid: st.asid_t) findVSpaceForASID_ret_t {
 }
 
 pub fn getCurrentUserCR3() s.cr3_t {
-    return sd.x64KSCurrentCR3;
+    return sd.MODE_NODE_STATE().x64KSCurrentCR3;
 }
 
 pub fn setCurrentUserCR3(cr3: s.cr3_t) void {
@@ -727,7 +727,7 @@ pub const INVPCID_TYPE_ALL_GLOBAL: t.word_t = 2; // also invalidate global
 pub const INVPCID_TYPE_ALL: t.word_t = 3;
 
 pub fn getCurrentCR3() s.cr3_t {
-    return sd.x64KSCurrentCR3;
+    return sd.MODE_NODE_STATE().x64KSCurrentCR3;
 }
 
 pub fn getCurrentUserVSpaceRoot() t.paddr_t {
@@ -838,14 +838,14 @@ pub fn x86_make_empty_root_mapping() s.pml4e_t {
 fn performPageGetAddress(vbase_ptr: t.pptr_t, call: bool) exception_t {
     // Get the physical address of this frame.
     const capFBasePtr = hw.pptr_to_paddr(vbase_ptr);
-    const thr = ks.ksCurThread;
+    const thr = ks.NODE_STATE().ksCurThread;
     if (call) {
         const ipcBuffer = lookupIPCBuffer(true, thr);
         sd.setRegister(thr, sd.badgeRegister, 0);
         const length: t.word_t = tcbo.setMR(thr, ipcBuffer, 0, capFBasePtr);
         sd.setRegister(thr, sd.msgInfoRegister, shared.seL4_MessageInfo_t.new(0, 0, 0, length).words[0]);
     }
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Running);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Running);
     return .EXCEPTION_NONE;
 }
 
@@ -863,7 +863,7 @@ pub fn deleteASIDPool(asid_base: asid_t, pool: *st.asid_pool_t) void {
             }
         }
         sd.x86KSASIDTable[st.ASID_HIGH(asid_base)] = null;
-        setVMRoot(ks.ksCurThread);
+        setVMRoot(ks.NODE_STATE().ksCurThread);
     }
 }
 
@@ -896,7 +896,7 @@ pub fn deleteASID(asid: asid_t, vspace: *vspace_root_t) void {
     {
         hwASIDInvalidate(asid, vspace);
         poolPtr.array[st.ASID_LOW(asid)] = s.asid_map_t.asid_map_none_new();
-        setVMRoot(ks.ksCurThread);
+        setVMRoot(ks.NODE_STATE().ksCurThread);
     }
 }
 
@@ -1015,7 +1015,7 @@ pub fn flushTable(vspace: *vspace_root_t, vptr: t.word_t, pt: *[512]s.pte_t, asi
     std.debug.assert(t.IS_ALIGNED(vptr, t.PT_INDEX_BITS + t.PAGE_BITS));
 
     // check if page table belongs to current address space
-    const threadRoot = st.TCB_PTR_CTE_PTR(ks.ksCurThread, st.tcbVTable).cap;
+    const threadRoot = st.TCB_PTR_CTE_PTR(ks.NODE_STATE().ksCurThread, st.tcbVTable).cap;
     // find valid mappings
     var i: t.word_t = 0;
     while (i < t.BIT(t.PT_INDEX_BITS)) : (i += 1) {
@@ -1269,7 +1269,7 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
                     const map_ret = createSafeMappingEntries_PTE(paddr, vaddr, vmRights, vmAttr, vspace);
                     if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
 
-                    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+                    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
                     return performX86PageInvocationMapPTE(cap, cte, map_ret.ptSlot.?, map_ret.pte, vspace);
                 },
                 // PDE mappings
@@ -1277,7 +1277,7 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
                     const map_ret = createSafeMappingEntries_PDE(paddr, vaddr, vmRights, vmAttr, vspace);
                     if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
 
-                    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+                    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
                     return performX86PageInvocationMapPDE(cap, cte, map_ret.pdSlot.?, map_ret.pde, vspace);
                 },
                 else => return decodeX86ModeMapPage(invLabel, frameSize, cte, cap, vspace, vaddr, paddr, vmRights, vmAttr),
@@ -1285,7 +1285,7 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
         },
 
         .X86PageUnmap => { // Unmap
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performX86FrameInvocationUnmap(cap, cte);
         },
 
@@ -1293,7 +1293,7 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
 
         .X86PageGetAddress => {
             // Return it in the first message register.
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performPageGetAddress(cap.frame_cap_get_capFBasePtr(), call);
         },
 
@@ -1335,7 +1335,7 @@ fn decodeX86PageTableInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
             io.userError(@src(), "X86PageTable: Cannot unmap if more than one cap exists.", .{});
             return .EXCEPTION_SYSCALL_ERROR;
         }
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return performX86PageTableInvocationUnmap(cap, cte);
     }
 
@@ -1415,7 +1415,7 @@ fn decodeX86PageTableInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
     cap = cap.page_table_cap_set_capPTMappedASID(asid);
     cap = cap.page_table_cap_set_capPTMappedAddress(vaddr);
 
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return performX86PageTableInvocationMap(cap, cte, pde, pde_slot, vspace);
 }
 
@@ -1477,7 +1477,7 @@ pub fn decodeX86MMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word
             status = cnode.ensureEmptySlot(destSlot);
             if (status != .EXCEPTION_NONE) return status;
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performASIDControlInvocation(frame, destSlot, parentSlot, asid_base);
         },
 
@@ -1529,7 +1529,7 @@ pub fn decodeX86MMUInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word
 
             asid += i;
 
-            thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+            thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
             return performASIDPoolInvocation(asid, pool, vspaceCapSlot);
         },
 
@@ -1765,7 +1765,7 @@ fn decodeX64PageDirectoryInvocation(invLabel: t.word_t, length: t.word_t, cte: *
             io.userError(@src(), "X86PageDirectory: Cannot unmap if more than one cap exist.", .{});
             return .EXCEPTION_SYSCALL_ERROR;
         }
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return performX64PageDirectoryInvocationUnmap(cap, cte);
     }
 
@@ -1843,7 +1843,7 @@ fn decodeX64PageDirectoryInvocation(invLabel: t.word_t, length: t.word_t, cte: *
     cap = cap.page_directory_cap_set_capPDMappedASID(asid);
     cap = cap.page_directory_cap_set_capPDMappedAddress(vaddr);
 
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return performX64PageDirectoryInvocationMap(cap, cte, pdpte, slot, vspace);
 }
 
@@ -1891,7 +1891,7 @@ fn decodeX64PDPTInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, ca
             io.userError(@src(), "X86PDPT: Cannot unmap if more than one cap exist.", .{});
             return .EXCEPTION_SYSCALL_ERROR;
         }
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
         return performX64PDPTInvocationUnmap(cap, cte);
     }
 
@@ -1961,7 +1961,7 @@ fn decodeX64PDPTInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, ca
     cap = cap.pdpt_cap_set_capPDPTMappedASID(asid);
     cap = cap.pdpt_cap_set_capPDPTMappedAddress(vaddr);
 
-    thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+    thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
     return performX64PDPTInvocationMap(cap, cte, pml4e, pml4Slot, vspace);
 }
 
@@ -2040,7 +2040,7 @@ pub fn decodeX86ModeMapPage(invLabel: t.word_t, page_size: t.word_t, cte: *cte_t
         const map_ret = createSafeMappingEntries_PDPTE(paddr, vaddr, vm_rights, vm_attr, vroot);
         if (map_ret.status != .EXCEPTION_NONE) return map_ret.status;
 
-        thread.setThreadState(ks.ksCurThread, st.ThreadState_Restart);
+        thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
 
         switch (@as(invocation_label_t, @fromBackingInt(@intCast(invLabel)))) {
             .X86PageMap => return performX64ModeMap(cap, cte, map_ret.pdpte, map_ret.pdptSlot.?, vroot),

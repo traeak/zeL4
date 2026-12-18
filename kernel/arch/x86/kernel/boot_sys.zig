@@ -534,8 +534,8 @@ export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
     if (result) result = try_boot_sys();
     if (!result) @panic("boot_sys failed for some reason :(\n");
 
-    statedata.x86KScurInterrupt = hw.int_invalid;
-    statedata.x86KSPendingInterrupt = hw.int_invalid;
+    statedata.ARCH_NODE_STATE().x86KScurInterrupt = hw.int_invalid;
+    statedata.ARCH_NODE_STATE().x86KSPendingInterrupt = hw.int_invalid;
 
     thread.schedule();
     thread.activateThread();

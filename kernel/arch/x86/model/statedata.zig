@@ -147,22 +147,54 @@ pub var x64KSKernelPT: [t.BIT(t.PT_INDEX_BITS)]s.pte_t align(4096) = std.mem.zer
 pub const IRQ_STACK_SIZE = 6;
 pub export var x64KSIRQStack: [config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t align(64) = undefined;
 
-pub var x64KSCurrentCR3: s.cr3_t = .{ .words = .{0} };
+// ---- per-node state (ARCH_NODE_STATE, MODE_NODE_STATE) ----
+//
+// In ksSMP[core].cpu (model/statedata.zig), as upstream's archNodeState_t
+// and modeNodeState_t. ipiReschedulePending (SMP) comes with the IPIs.
+
+pub const modeNodeState_t = extern struct {
+    x64KSCurrentCR3: s.cr3_t,
+};
+
+pub const archNodeState_t = extern struct {
+    /// interrupt_t, i64-sized.
+    x86KScurInterrupt: i64,
+    x86KSPendingInterrupt: i64,
+    x86KSCurrentFSBase: t.word_t,
+    x86KSCurrentGSBase: t.word_t,
+    /// Where a GP fault in x86_rdmsr_safe returns to (0: not in one).
+    x86KSGPExceptReturnTo: t.word_t,
+    mode: modeNodeState_t,
+};
+
+pub const archNodeState_init: archNodeState_t = .{
+    .x86KScurInterrupt = hw.int_invalid,
+    .x86KSPendingInterrupt = hw.int_invalid,
+    .x86KSCurrentFSBase = 0,
+    .x86KSCurrentGSBase = 0,
+    .x86KSGPExceptReturnTo = 0,
+    .mode = .{ .x64KSCurrentCR3 = .{ .words = .{0} } },
+};
+
+pub inline fn ARCH_NODE_STATE_ON_CORE(core: usize) *archNodeState_t {
+    return &ms.ksSMP[core].cpu;
+}
+
+pub inline fn ARCH_NODE_STATE() *archNodeState_t {
+    return ARCH_NODE_STATE_ON_CORE(ms.CURRENT_CPU_INDEX());
+}
+
+pub inline fn MODE_NODE_STATE() *modeNodeState_t {
+    return &ARCH_NODE_STATE().mode;
+}
 
 // ---- interrupt state ----
 
-pub var x86KScurInterrupt: i64 = hw.int_invalid;
-/// Written by the nested-interrupt path in assembly; i64-sized like interrupt_t.
-pub export var x86KSPendingInterrupt: i64 = hw.int_invalid;
 pub var x86KScacheLineSizeBits: u32 = 0;
 
 // ---- other x86 state ----
 
 pub var x86KSASIDTable: [st.nASIDPools]?*st.asid_pool_t = @splat(null);
-pub var x86KSCurrentFSBase: t.word_t = 0;
-pub var x86KSCurrentGSBase: t.word_t = 0;
-/// Where a GP fault in x86_rdmsr_safe returns to (0: not in one).
-pub export var x86KSGPExceptReturnTo: t.word_t = 0;
 pub var x86KSnullFpuState: user_fpu_state_t align(MIN_FPU_ALIGNMENT) = undefined;
 pub var x86KSIRQState: [hw.maxIRQ + 1]s.x86_irq_state_t = std.mem.zeroes([hw.maxIRQ + 1]s.x86_irq_state_t);
 pub var x86KSAllocatedIOPorts: [65536 / 64]t.word_t = @splat(0);

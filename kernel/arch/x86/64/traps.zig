@@ -4,11 +4,11 @@
 // seL4 src/arch/x86/64/traps.S:
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// Configuration (checked at comptime): single core (no swapgs/per-CPU stacks),
-// no SKIM window (no CR3 switch on entry), syscall (not sysenter), no hardware
-// debug API.
+// Configuration (checked at comptime): one core or SMP (swapgs and the
+// per-node stacks of node_info, model/smp.zig), no SKIM window (no CR3 switch
+// on entry), syscall (not sysenter), no hardware debug API.
 //
-// On entry the CPU has pushed (from IST1, x64KSIRQStack[0][6] downwards)
+// On entry the CPU has pushed (from IST1, x64KSIRQStack[node][6] downwards)
 // SS, RSP, RFLAGS, CS, RIP and, for some vectors, an error code. Each stub
 // pushes a 0 error code where the CPU does not, then:
 //   - from user mode (CPL 3): saves registers into ksCurThread's context and
@@ -23,12 +23,12 @@ const config = @import("config");
 const sd = @import("../model/statedata.zig");
 const stack = @import("../../../machine/stack.zig");
 const ks = @import("../../../model/statedata.zig");
+const smp = @import("model/smp.zig");
 
 /// ksCurThread's offset in ksSMP (NODE_STATE(ksCurThread) on node 0).
 const cur_thread_offset = @offsetOf(ks.smpStatedata_t, "system") + @offsetOf(ks.nodeState_t, "ksCurThread");
 
 comptime {
-    if (config.enable_smp_support) @compileError("SMP trap entry is not ported");
     if (config.kernel_skim_window) @compileError("SKIM window trap entry is not ported");
     if (config.hardware_debug_api) @compileError("hardware debug API trap handling is not ported");
     if (!config.syscall) @compileError("only syscall entry is ported (not sysenter)");
@@ -44,13 +44,40 @@ fn userContextOffset(comptime x: usize) usize {
     return from_layout;
 }
 
+// If using multicore our gs base is set to point to a nodeInfo_t structure.
+// Inside that is the 'currentThreadUserContext' that points to the first
+// register we want to push in the case of the fastsyscall trap. See the
+// comment in the nodeInfo struct for more details.
+//
+// Without SMP, the location in the user context we want is in ksCurThread
+// after the fpu state (CONFIG_XSAVE_SIZE) and then the end of the user
+// context is after 22 words (22 == n_immContextRegisters). By default (in
+// the case of a fast syscall trap) we skip 6 registers (SS, CS, RCX, R11,
+// FaultIP, and RSP) and are ready to push Error.
+
+const MAYBE_SWAPGS = if (config.enable_smp_support) "    swapgs\n" else "";
+
+fn gsOffset(comptime field: []const u8) usize {
+    return @offsetOf(smp.nodeInfo_t, field);
+}
+
 fn LOAD_USER_CONTEXT_OFFSET(comptime x: usize) []const u8 {
+    // The user context under SMP is always set to Error + 1 for the current
+    // thread.
+    comptime std.debug.assert(sd.Error + 1 == sd.n_immContextRegisters - 6);
+    if (config.enable_smp_support)
+        return std.fmt.comptimePrint("movq %gs:{d}, %rsp; addq ${d}, %rsp\n", .{ gsOffset("currentThreadUserContext"), x * 8 });
     return std.fmt.comptimePrint("movq (ksSMP + {d}), %rsp; addq ${d}, %rsp\n", .{ cur_thread_offset, userContextOffset(x) });
 }
 
-const LOAD_KERNEL_STACK = std.fmt.comptimePrint("leaq kernel_stack_alloc + {d}, %rsp\n", .{stack.size});
+const LOAD_KERNEL_STACK = if (config.enable_smp_support)
+    std.fmt.comptimePrint("movq %gs:{d}, %rsp\n", .{gsOffset("stackTop")})
+else
+    std.fmt.comptimePrint("leaq kernel_stack_alloc + {d}, %rsp\n", .{stack.size});
 
 fn LOAD_IRQ_STACK(comptime reg: []const u8) []const u8 {
+    if (config.enable_smp_support)
+        return std.fmt.comptimePrint("movq %gs:{d}, %", .{gsOffset("irqStack")}) ++ reg ++ "\n";
     return "leaq x64KSIRQStack, %" ++ reg ++ "\n";
 }
 
@@ -108,6 +135,8 @@ fn stub(comptime v: usize) []const u8 {
         "    testq $3, 16(%rsp)\n" ++
         "    jz 1f\n" ++
         "2:\n" ++
+        // we need to not skip RSP, FaultIP, R11 and RCX for now
+        MAYBE_SWAPGS ++
         "    " ++ LOAD_USER_CONTEXT_OFFSET(4) ++
         "    push %rcx\n" ++
         "    movq $0x" ++ hex ++ ", %rcx\n" ++
@@ -210,7 +239,7 @@ comptime {
             \\.global handle_fastsyscall
             \\handle_fastsyscall:
             \\
-        ++ LOAD_USER_CONTEXT_OFFSET(0) ++
+        ++ MAYBE_SWAPGS ++ LOAD_USER_CONTEXT_OFFSET(0) ++
             \\    pushq $-1             # Error -1 means entry via syscall
             \\    push %rcx             # NextIP
             \\    push %r11             # RFLAGS

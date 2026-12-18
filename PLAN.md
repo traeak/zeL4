@@ -1333,7 +1333,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 3 done.* Upstream's x86_64
+*Status: in progress (started 2026-12-17); steps 0 to 4 done.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1417,6 +1417,82 @@ Steps:
 4. **Per-core entry and data.** `node_info` and the `%gs`-based trap entry
    (`swapgs`), per-core kernel and IRQ stacks, `getCurrentCPUIndex`, and
    the layout constants that change under SMP (read from `hardware.h`).
+   *Done (2026-12-17).*
+   - `kernel/arch/x86/64/model/smp.zig` (upstream `64/mode/model/smp.h`
+     and `64/model/smp.c`): `nodeInfo_t` (`stackTop`, `irqStack`,
+     `currentThreadUserContext`, `index`; offsets 0, 8, 16, 24 asserted,
+     as in the reference's `ptype /o`), `node_info`,
+     `getCurrentCPUIndex` (`%gs:24`) and `mode_init_tls`, called in
+     `try_boot_sys` where upstream calls it (`copy_boot_code_aps`
+     before it is step 6). `CURRENT_CPU_INDEX()` reads it under SMP.
+   - Trap entry (`traps.zig`): `MAYBE_SWAPGS` on the user path of every
+     stub (label `2:`, which the idle thread's interrupts also take) and in
+     `handle_fastsyscall`; `LOAD_USER_CONTEXT`, `LOAD_KERNEL_STACK` and
+     `LOAD_IRQ_STACK` through `%gs` with the offsets from `@offsetOf`.
+     Kernel exceptions and nested interrupts take no `swapgs` (the
+     kernel's GS is live). Exit (`c_traps.zig`): `swapgs` before the
+     return, and on the `iretq` path `swapgs`, `%gs:8`, `swapgs`, as
+     upstream. `Arch_switchToThread` and `Arch_switchToIdleThread` set
+     `currentThreadUserContext`. The user GS base is read and written
+     through `IA32_KERNEL_GS_BASE` under SMP (`machine.zig`).
+   - `kernel_stack_alloc` is `[max_num_nodes][size]`; the stack paint,
+     canary and high-water functions take the node (`paint(0)` runs before
+     `mode_init_tls`, when `CURRENT_CPU_INDEX()` cannot be read yet;
+     a kernel exception that early would fault again reading it). The TSS,
+     GDT, IDT and IRQ-stack users index by `CURRENT_CPU_INDEX()`.
+     `create_idle_thread` makes one idle thread per node.
+   - The layout constants that change under SMP are the TLB bitmap's
+     (`TLBBITMAP_PPTR`, below `PPTR_BASE`): step 6 with the bitmap.
+   - On one core the 256 interrupt stubs, `handle_interrupt`,
+     `nested_interrupt`, `interrupt_return`, `kernel_exception`,
+     `handle_fastsyscall`, `c_x64_handle_interrupt` and
+     `c_nested_interrupt` disassemble to the same instructions as at
+     `918101c` (addresses masked); `restore_user_context` differs (the
+     canary check takes the node).
+   - The file-scope "SMP is not ported" compile errors are gone; what is
+     reachable and not ported panics at run time
+     (`SysDebugSendIPI`/`SysDebugGetThreadAffinity`, `TCBSetAffinity`),
+     so `zig build kernel-smp` builds the SMP kernel.
+   - Brought forward from step 7, so that the comparison below can pass:
+     `tcb_t.tcbAffinity` (SMP only; offsets as the reference's
+     `ptype /o`), set for new TCBs, the idle threads and the initial
+     thread; the per-node debug TCB lists; the scheduler dump's `Core`
+     column.
+   - New step `test-bootlog-smp1`: the SMP zeL4 kernel against the SMP
+     reference, `-smp 1`, every SMP root task, boot to halt, with no new
+     mask. All match (53, 167, 61 and 749 lines). `zig build` also builds
+     the SMP kernel, so both configurations are type-checked.
+   - Plants that fail that step: reading the user GS base with `rdgsbase`;
+     the idle thread's interrupts skipping `swapgs`; `LOAD_IRQ_STACK`
+     with the wrong `%gs` offset; the `iretq` path without its
+     `swapgs` pair.
+   - New check in `user/tests` (`threads`): two workers set their GS
+     base (`wrgsbase`), the root task reads worker0's registers (GS base
+     saved on entry) and both report it again after switches. A
+     one-core exit hook that does not restore the GS base fails
+     `test-bootlog` (worker0 reports worker1's).
+   - Differences from upstream: zeL4's `interrupt_t` is i64 (upstream's
+     is 4 bytes), so `archNodeState_t` differs; upstream's
+     `PAD_TO_NEXT_CACHE_LN` adds a whole line when the struct is already
+     a multiple of one, zeL4 pads by alignment; zeL4's kernel stacks are
+     16 KiB (`kernel_stack_bits` 14), the reference's 4 KiB.
+   - The full matrix passes, `test-ref-smp` and `test-bootlog-smp1`
+     included (7.6, 7.1, 17.7, 11.3 min).
+   - Left for step 6: `map_kernel_window` (`tlb_bitmap_init`),
+     `acpi_madt_scan`, `init_irqs` and `try_boot_sys`; each new node
+     calls `stack.paint(node)` before its first `restore_user_context`,
+     or the canary check panics.
+   - Left for step 7, and marked by no compile error. Per-node uses that
+     step 3 wrote as `NODE_STATE()` (the current node): `addToBitmap`,
+     `removeFromBitmap`, `tcbSchedEnqueue`/`Append`/`Dequeue` (the
+     thread's node's queues), `nativeThreadUsingFPU`, `switchFpuOwner`
+     and `fpuRelease`, `possibleSwitchTo` and `schedule`, `restart`,
+     `doReplyTransfer`, `sendIPC`/`receiveIPC`, `sendSignal`,
+     `setIRQState`, `invokeIRQHandler_AckIRQ`, `remoteQueueUpdate`,
+     `remoteTCBStall` and `decodeSetAffinity`. The TLB bitmap and
+     shootdown sites in both `vspace.c` files: `setVMRoot`,
+     `flushTable`, `flushPD`, `flushPDPT`, `hwASIDInvalidate`, the
+     unmap functions and the `perform...Map` invocations.
 5. **Lock and IPIs.** The CLH lock (its acquire loop serves IPIs while it
    spins), `NODE_LOCK` on every kernel entry, remote calls and the IPI
    vectors. Shared state that upstream marks `volatile` or reaches with

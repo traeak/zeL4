@@ -18,7 +18,6 @@ comptime {
     if (!config.huge_page) @compileError("head.zig assumes CONFIG_HUGE_PAGE");
     if (!config.fsgsbase_inst) @compileError("head.zig assumes CONFIG_FSGSBASE_INST");
     if (!config.syscall) @compileError("head.zig assumes CONFIG_SYSCALL");
-    if (config.max_num_nodes != 1) @compileError("SMP entry (boot_cpu_start) is not ported yet");
 }
 
 const std = @import("std");

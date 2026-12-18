@@ -119,6 +119,15 @@ pub fn run() void {
     // Registers of a worker blocked in seL4_Recv.
     showRanRegs("worker0 registers", w.readRegisters(w.tcbSlot(0), false, 20));
 
+    // The GS base belongs to each thread across kernel entries and switches
+    // (under SMP the kernel keeps its own GS base and swaps: swapgs), and
+    // ReadRegisters sees the value the thread set.
+    showReport("worker0 gs set", w.run(0, .gs, &.{0x5a5a5000}));
+    showReport("worker1 gs set", w.run(1, .gs, &.{0x6b6b6000}));
+    showRanRegs("worker0 registers after gs", w.readRegisters(w.tcbSlot(0), false, 20));
+    showReport("worker0 gs get", w.run(0, .gs, &.{0}));
+    showReport("worker1 gs get", w.run(1, .gs, &.{0}));
+
     // FPU state belongs to each thread across switches.
     setYmm7(0xaaaa);
     showReport("worker0 fpu set", w.run(0, .fpu_set, &.{0x1111}));

@@ -395,6 +395,8 @@ pub fn createObject(t_: t.word_t, regionBase: *anyopaque, userSize: t.word_t, de
             athread.Arch_initContext(&tcb.tcbArch.tcbContext);
             tcb.tcbTimeSlice = config.time_slice;
             tcb.tcbDomain = ks.ksCurDomain;
+            // Initialize the new TCB to the current core
+            if (config.enable_smp_support) tcb.tcbAffinity = ks.CURRENT_CPU_INDEX();
             if (config.debug_build) {
                 const name: [*]u8 = st.tcbName(tcb);
                 _ = strlcpy(name, "child of: '", st.TCB_NAME_LENGTH);

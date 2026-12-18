@@ -383,13 +383,16 @@ pub fn create_it_asid_pool(root_cnode_cap: cap_t) cap_t {
 // ---- threads ----
 
 pub fn create_idle_thread() void {
-    // The idle TCB object must start zeroed, like any object from untyped
-    // (upstream: zero-filled BSS).
-    @memset(&ks.ksIdleThreadTCB[0], 0);
-    const pptr: t.pptr_t = @intFromPtr(&ks.ksIdleThreadTCB[0]);
-    ks.NODE_STATE().ksIdleThread = st.TCB_PTR(pptr + st.TCB_OFFSET);
-    thread.configureIdleThread(ks.NODE_STATE().ksIdleThread);
-    if (config.debug_build) tcbq.setThreadName(ks.NODE_STATE().ksIdleThread, "idle_thread");
+    for (0..config.max_num_nodes) |i| {
+        // The idle TCB object must start zeroed, like any object from
+        // untyped (upstream: zero-filled BSS).
+        @memset(&ks.ksIdleThreadTCB[i], 0);
+        const pptr: t.pptr_t = @intFromPtr(&ks.ksIdleThreadTCB[i]);
+        ks.NODE_STATE_ON_CORE(i).ksIdleThread = st.TCB_PTR(pptr + st.TCB_OFFSET);
+        thread.configureIdleThread(ks.NODE_STATE_ON_CORE(i).ksIdleThread);
+        if (config.debug_build) tcbq.setThreadName(ks.NODE_STATE_ON_CORE(i).ksIdleThread, "idle_thread");
+        if (config.enable_smp_support) ks.NODE_STATE_ON_CORE(i).ksIdleThread.tcbAffinity = i;
+    }
 }
 
 pub fn create_initial_thread(root_cnode_cap: cap_t, it_pd_cap: cap_t, ui_v_entry: t.vptr_t, bi_frame_vptr: t.vptr_t, ipcbuf_vptr: t.vptr_t, ipcbuf_cap: cap_t) ?*tcb_t {
@@ -420,6 +423,8 @@ pub fn create_initial_thread(root_cnode_cap: cap_t, it_pd_cap: cap_t, ui_v_entry
     tcb.tcbDomain = 0;
     cnode.setupReplyMaster(tcb);
     thread.setThreadState(tcb, st.ThreadState_Running);
+
+    if (config.enable_smp_support) tcb.tcbAffinity = 0;
 
     // create initial thread's TCB cap
     const cap = cap_t.thread_cap_new(st.TCB_REF(tcb));

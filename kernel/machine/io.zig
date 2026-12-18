@@ -102,7 +102,7 @@ pub fn userError(comptime src: std.builtin.SourceLocation, comptime fmt: []const
     const cur = ks.NODE_STATE().ksCurThread;
     // ANSI_DARK "<<" ANSI_GREEN "seL4(CPU %u)" ANSI_DARK " [...]: " M ">>" ANSI_RESET
     printf("\x1b[0m\x1b[1m<<\x1b[0m\x1b[32mseL4(CPU {d})\x1b[0m\x1b[1m [{s}/{d} T0x{x} \"{s}\" @{x}]: " ++ fmt ++ ">>\x1b[0m\n", .{
-        0, src.fn_name, src.line, @intFromPtr(cur), tcb.threadName(cur), athread.getRestartPC(cur),
+        ks.CURRENT_CPU_INDEX(), src.fn_name, src.line, @intFromPtr(cur), tcb.threadName(cur), athread.getRestartPC(cur),
     } ++ args);
 }
 

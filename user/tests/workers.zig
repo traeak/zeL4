@@ -111,6 +111,8 @@ pub const Cmd = enum(Word) {
     int3,
     int80,
     div0,
+    /// Report the GS base, then set it to mr0 (wrgsbase).
+    gs,
     _,
 };
 
@@ -164,6 +166,16 @@ fn handle(id: Word, m: Msg) Msg {
                 :
                 : [v] "x" (m.mr[0]),
                 : .{ .xmm7 = true });
+        },
+        .gs => {
+            r.mr[0] = asm volatile ("rdgsbase %[b]"
+                : [b] "=r" (-> Word),
+            );
+            asm volatile ("wrgsbase %[b]"
+                :
+                : [b] "r" (m.mr[0]),
+            );
+            r.info.length = 1;
         },
         .fpu_get => {
             var lanes: [4]Word align(32) = undefined;

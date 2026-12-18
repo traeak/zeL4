@@ -110,6 +110,9 @@ pub const tcb_t = extern struct {
     tcbTimeSlice: t.word_t,
     tcbFaultHandler: t.word_t,
     tcbIPCBuffer: t.word_t,
+    /// cpu ID this thread is running on, 1 word (SMP only; no space on one
+    /// core). Read it with tcbNode().
+    tcbAffinity: if (config.enable_smp_support) t.word_t else [0]t.word_t,
     tcbSchedNext: ?*tcb_t,
     tcbSchedPrev: ?*tcb_t,
     tcbEPNext: ?*tcb_t,
@@ -120,6 +123,11 @@ pub const tcb_queue_t = extern struct {
     head: ?*tcb_t,
     end: ?*tcb_t,
 };
+
+/// The thread's node: SMP_TERNARY(tcb->tcbAffinity, 0).
+pub inline fn tcbNode(p: *const tcb_t) t.word_t {
+    return if (config.enable_smp_support) p.tcbAffinity else 0;
+}
 
 pub inline fn TCB_PTR(r: t.word_t) *tcb_t {
     return @ptrFromInt(r);
@@ -160,9 +168,12 @@ comptime {
     std.debug.assert(@offsetOf(tcb_t, "tcbDomain") == 1096);
     std.debug.assert(@offsetOf(tcb_t, "tcbTimeSlice") == 1120);
     std.debug.assert(@offsetOf(tcb_t, "tcbIPCBuffer") == 1136);
-    std.debug.assert(@offsetOf(tcb_t, "tcbSchedNext") == 1144);
-    std.debug.assert(@offsetOf(tcb_t, "tcbEPPrev") == 1168);
-    std.debug.assert(@sizeOf(tcb_t) == 1176);
+    // SMP has tcbAffinity (one word) before tcbSchedNext.
+    const smp_word = if (config.enable_smp_support) 8 else 0;
+    std.debug.assert(@offsetOf(tcb_t, "tcbAffinity") == 1144);
+    std.debug.assert(@offsetOf(tcb_t, "tcbSchedNext") == 1144 + smp_word);
+    std.debug.assert(@offsetOf(tcb_t, "tcbEPPrev") == 1168 + smp_word);
+    std.debug.assert(@sizeOf(tcb_t) == 1176 + smp_word);
     std.debug.assert(@sizeOf(debug_tcb_t) == 16);
     std.debug.assert(@sizeOf(tcb_queue_t) == 16);
     // compile_asserts from structures.h

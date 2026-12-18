@@ -49,6 +49,7 @@ const statedata = @import("../model/statedata.zig");
 const stack = @import("../../../machine/stack.zig");
 const sel4 = @import("../../../api/sel4.zig");
 const ks = @import("../../../model/statedata.zig");
+const smp = @import("../64/model/smp.zig");
 const thread = @import("../../../kernel/thread.zig");
 
 extern const _start: u8;
@@ -285,6 +286,13 @@ fn try_boot_sys() bool {
             "to Meltdown (https://www.meltdownattack.com), consider enabling\n", .{});
     }
 
+    if (config.enable_smp_support) {
+        // copy boot code for APs to lower memory to run in real mode
+        // (copy_boot_code_aps: M8 step 6)
+        // Initialize any kernel TLS
+        smp.mode_init_tls(0);
+    }
+
     io.printf("Kernel loaded to: start=0x{x} end=0x{x} size=0x{x} entry=0x{x}\n", .{
         boot_state.ki_p_reg.start,                           boot_state.ki_p_reg.end,
         boot_state.ki_p_reg.end - boot_state.ki_p_reg.start, @intFromPtr(&_start),
@@ -518,7 +526,7 @@ fn tagAt(addr: t.word_t) *const mb2.multiboot2_tag_t {
 }
 
 export fn boot_sys(multiboot_magic: u64, mbi: u64) callconv(.c) void {
-    stack.paint();
+    stack.paint(0);
     var result = false;
     if (multiboot_magic == MULTIBOOT_MAGIC) {
         result = try_boot_sys_mbi1(.{ .addr = mbi });

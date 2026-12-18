@@ -157,7 +157,8 @@ pub const modeNodeState_t = extern struct {
 };
 
 pub const archNodeState_t = extern struct {
-    /// interrupt_t, i64-sized.
+    /// interrupt_t. zeL4's is i64 (hw.int_invalid); upstream's is 4 bytes,
+    /// so this struct's layout differs from upstream's.
     x86KScurInterrupt: i64,
     x86KSPendingInterrupt: i64,
     x86KSCurrentFSBase: t.word_t,

@@ -8,6 +8,8 @@
 //
 // Single-instruction helpers: port I/O, MSRs, CPUID, control registers.
 
+const config = @import("config");
+
 pub const word_t = u64;
 
 // MSRs
@@ -130,7 +132,13 @@ pub inline fn x86_read_fs_base() u64 {
     );
 }
 
+// Under x86_64 with SMP support, the GS.Base register and the
+// IA32_KERNEL_GS_BASE MSR are swapped so the actual user-level copy of
+// GS is stored in IA32_KERNEL_GS_BASE between the call to swapgs in the
+// kernel entry and the call to swapgs in the user restore.
+
 pub inline fn x86_write_gs_base(base: u64) void {
+    if (config.enable_smp_support) return x86_wrmsr(IA32_KERNEL_GS_BASE_MSR, base);
     asm volatile ("wrgsbase %[b]"
         :
         : [b] "r" (base),
@@ -138,6 +146,7 @@ pub inline fn x86_write_gs_base(base: u64) void {
 }
 
 pub inline fn x86_read_gs_base() u64 {
+    if (config.enable_smp_support) return x86_rdmsr(IA32_KERNEL_GS_BASE_MSR);
     return asm volatile ("rdgsbase %[b]"
         : [b] "=r" (-> u64),
     );

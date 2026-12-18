@@ -29,7 +29,6 @@ comptime {
     if (!config.huge_page) @compileError("only the 1 GiB kernel window (CONFIG_HUGE_PAGE) is ported");
     if (config.kernel_skim_window) @compileError("the SKIM window is not ported");
     if (config.support_pcid) @compileError("PCID is not ported");
-    if (config.enable_smp_support) @compileError("SMP TLB shootdown is not ported");
 }
 
 /// Kernel mappings are global unless the SKIM window hides them.
@@ -201,7 +200,7 @@ fn map_kernel_window_devices(pt: []s.pte_t, num_ioapic: u32, ioapic_paddrs: []co
 // ---- descriptor tables ----
 
 pub fn init_tss(tss: *s.tss_t) void {
-    const base: u64 = @intFromPtr(&sd.x64KSIRQStack[0][sd.IRQ_STACK_SIZE]);
+    const base: u64 = @intFromPtr(&sd.x64KSIRQStack[ks.CURRENT_CPU_INDEX()][sd.IRQ_STACK_SIZE]);
     tss.* = s.tss_t.new(
         @sizeOf(s.tss_t), // io map base
         0,
@@ -227,7 +226,7 @@ pub fn init_tss(tss: *s.tss_t) void {
         0, // rsp 0
     );
     // Set the IO map to all 1 to block user IN/OUT instructions.
-    @memset(std.mem.asBytes(&sd.x86KSGlobalState[0].x86KStss.io_map), 0xff);
+    @memset(std.mem.asBytes(&sd.x86KSGlobalState[ks.CURRENT_CPU_INDEX()].x86KStss.io_map), 0xff);
 }
 
 pub fn init_syscall_msrs() void {
@@ -307,7 +306,7 @@ pub fn init_vm_state() bool {
         // Upstream fails here only on SMP.
         if (config.enable_smp_support) return false;
     }
-    const gs = &sd.x86KSGlobalState[0];
+    const gs = &sd.x86KSGlobalState[ks.CURRENT_CPU_INDEX()];
     init_tss(&gs.x86KStss.tss);
     init_gdt(&gs.x86KSgdt, &gs.x86KStss.tss);
     init_idt(&gs.x86KSidt);
@@ -391,7 +390,7 @@ fn x64_install_tss(sel: u16) void {
 }
 
 pub fn init_dtrs() void {
-    const gs = &sd.x86KSGlobalState[0];
+    const gs = &sd.x86KSGlobalState[ks.CURRENT_CPU_INDEX()];
     gdt_idt_ptr = gdt_idt_ptr_t.init(@sizeOf(s.gdt_entry_t) * sd.GDT_ENTRIES - 1, @intFromPtr(&gs.x86KSgdt));
     // Installing the GDT clobbers gs; stash it with swapgs (it may hold TLS).
     m.swapgs();

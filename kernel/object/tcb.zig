@@ -39,7 +39,6 @@ const seL4_MessageInfo_t = @import("shared_types").seL4_MessageInfo_t;
 
 comptime {
     if (config.kernel_mcs) @compileError("MCS is not ported");
-    if (config.enable_smp_support) @compileError("SMP is not ported");
 }
 
 const NULL_PRIO: st.prio_t = 0;
@@ -209,21 +208,21 @@ pub fn tcbSchedDequeue(tcb: *tcb_t) void {
     }
 }
 
-/// Prepend a TCB to the debug list of all TCBs.
+/// Prepend a TCB to the debug list of its node's TCBs.
 pub fn tcbDebugAppend(tcb: *tcb_t) void {
     const debug_tcb = st.TCB_PTR_DEBUG_PTR(tcb);
     debug_tcb.tcbDebugPrev = null;
-    debug_tcb.tcbDebugNext = ks.NODE_STATE().ksDebugTCBs;
-    if (ks.NODE_STATE().ksDebugTCBs) |head| st.TCB_PTR_DEBUG_PTR(head).tcbDebugPrev = tcb;
-    ks.NODE_STATE().ksDebugTCBs = tcb;
+    debug_tcb.tcbDebugNext = ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs;
+    if (ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs) |head| st.TCB_PTR_DEBUG_PTR(head).tcbDebugPrev = tcb;
+    ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs = tcb;
 }
 
 pub fn tcbDebugRemove(tcb: *tcb_t) void {
     const debug_tcb = st.TCB_PTR_DEBUG_PTR(tcb);
 
-    std.debug.assert(ks.NODE_STATE().ksDebugTCBs != null);
-    if (tcb == ks.NODE_STATE().ksDebugTCBs) {
-        ks.NODE_STATE().ksDebugTCBs = st.TCB_PTR_DEBUG_PTR(ks.NODE_STATE().ksDebugTCBs.?).tcbDebugNext;
+    std.debug.assert(ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs != null);
+    if (tcb == ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs) {
+        ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs = st.TCB_PTR_DEBUG_PTR(ks.NODE_STATE_ON_CORE(st.tcbNode(tcb)).ksDebugTCBs.?).tcbDebugNext;
     } else {
         std.debug.assert(debug_tcb.tcbDebugPrev != null);
         st.TCB_PTR_DEBUG_PTR(debug_tcb.tcbDebugPrev.?).tcbDebugNext = debug_tcb.tcbDebugNext;
@@ -467,7 +466,10 @@ pub fn decodeTCBInvocation(invLabel: word_t, length: word_t, cap: cap_t, slot: *
         // There is no notion of arch specific TCB invocations so this needs to go here
         .TCBSetTLSBase => return decodeSetTLSBase(cap, length, buffer),
         .TCBSetFlags => return decodeSetFlags(cap, length, call, buffer),
-        else => {
+        else => |label| {
+            if (config.enable_smp_support) {
+                if (label == .TCBSetAffinity) @panic("TCBSetAffinity is not ported yet (M8 step 7)");
+            }
             // Haskell: "throw IllegalOperation"
             io.userError(@src(), "TCB: Illegal operation.", .{});
             f.current_syscall_error.type = f.seL4_IllegalOperation;

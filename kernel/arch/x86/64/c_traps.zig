@@ -6,7 +6,7 @@
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
 // Configuration: no fastpath, syscall (not sysenter), no hardware debug API,
-// no VT-x, single core.
+// no VT-x; one core or SMP.
 
 const std = @import("std");
 const config = @import("config");
@@ -22,6 +22,7 @@ const cspace = @import("../../../kernel/cspace.zig");
 const api = @import("api");
 const shared = @import("shared_types");
 const m = @import("../machine.zig");
+const smp = @import("model/smp.zig");
 
 export fn c_nested_interrupt(i: i32) callconv(.c) void {
     // Not a real entry point: just record the IRQ and return.
@@ -89,7 +90,7 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
 }
 
 export fn c_x64_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
-    const irq_stack = &sd.x64KSIRQStack[0];
+    const irq_stack = &sd.x64KSIRQStack[ks.CURRENT_CPU_INDEX()];
     const cur = ks.NODE_STATE().ksCurThread;
     sd.setRegister(cur, sd.Error, irq_stack[0]);
     // For an interrupt NextIP and FaultIP are both the instruction the CPU was
@@ -177,8 +178,21 @@ export fn handleKernelException(
     m.halt();
 }
 
+/// Switch to the IRQ stack's interrupt frame for iretq. Under SMP the user's
+/// GS base is already active (swapgs above), so swap twice to read
+/// node_info: swapping gs twice here is worth it as it allows us to
+/// efficiently set the user gs base previously.
+const iret_stack = if (config.enable_smp_support)
+    "swapgs\n" ++
+        std.fmt.comptimePrint("movq %%gs:{d}, %%rsp\n", .{@offsetOf(smp.nodeInfo_t, "irqStack")}) ++
+        "addq $8, %%rsp\n" ++
+        // Switch to the user GS value
+        "swapgs\n"
+else
+    "leaq x64KSIRQStack + 8, %%rsp\n";
+
 export fn restore_user_context() callconv(.c) noreturn {
-    stack.checkCanary();
+    stack.checkCanary(ks.CURRENT_CPU_INDEX());
     c_exit_hook();
     // If an interrupt arrived while in the kernel, enter it again now.
     if (sd.ARCH_NODE_STATE().x86KSPendingInterrupt != hw.int_invalid) {
@@ -189,14 +203,16 @@ export fn restore_user_context() callconv(.c) noreturn {
             \\movq %[irq], %%rdi
             \\call c_handle_interrupt
             :
-            : [stack_top] "r" (@intFromPtr(&stack.kernel_stack_alloc) + stack.size),
+            : [stack_top] "r" (@intFromPtr(&stack.kernel_stack_alloc[ks.CURRENT_CPU_INDEX()]) + stack.size),
               [irq] "r" (@as(t.word_t, @bitCast(i))),
             : .{ .memory = true });
         unreachable;
     }
 
     const cur = ks.NODE_STATE().ksCurThread;
-    const irqstack = &sd.x64KSIRQStack[0];
+    const irqstack = &sd.x64KSIRQStack[ks.CURRENT_CPU_INDEX()];
+
+    if (config.enable_smp_support) m.swapgs();
 
     if (sd.getRegister(cur, sd.Error) == @as(t.word_t, @bitCast(@as(i64, -1)))) {
         // Return from a syscall entry via sysret.
@@ -252,7 +268,8 @@ export fn restore_user_context() callconv(.c) noreturn {
         \\addq $40, %%rsp
         \\popq %%r11
         \\popq %%rcx
-        \\leaq x64KSIRQStack + 8, %%rsp
+        \\
+    ++ iret_stack ++
         \\iretq
         :
         : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),

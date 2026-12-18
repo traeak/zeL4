@@ -13,12 +13,10 @@ const sel4 = @import("../api/sel4.zig");
 const st = @import("../object/structures.zig");
 const hw = @import("../plat/pc99/hardware.zig");
 const asd = @import("../arch/x86/model/statedata.zig");
+const smp64 = @import("../arch/x86/64/model/smp.zig");
 
 const tcb_t = st.tcb_t;
 
-comptime {
-    if (config.enable_smp_support) @compileError("SMP is not ported");
-}
 
 // ---- ready queues ----
 
@@ -75,7 +73,9 @@ const nodeState_init: nodeState_t = .{
 /// node state, then the generic one), one per node, each on its own cache
 /// lines.
 pub const smpStatedata_t = extern struct {
-    cpu: asd.archNodeState_t,
+    /// Aligning the first field pads the struct to whole cache lines
+    /// (upstream's PAD_TO_NEXT_CACHE_LN).
+    cpu: asd.archNodeState_t align(config.cache_ln_sz),
     system: nodeState_t,
 };
 
@@ -84,10 +84,11 @@ pub export var ksSMP: [config.max_num_nodes]smpStatedata_t align(config.cache_ln
     .system = nodeState_init,
 });
 
-/// This node's index (CURRENT_CPU_INDEX()): 0 on one core.
+/// This node's index (CURRENT_CPU_INDEX()): 0 on one core. Under SMP it is
+/// read through the GS base, so only after mode_init_tls.
 pub inline fn CURRENT_CPU_INDEX() usize {
     if (!config.enable_smp_support) return 0;
-    @compileError("SMP: getCurrentCPUIndex is not ported yet (M8 step 4)");
+    return smp64.getCurrentCPUIndex();
 }
 
 pub inline fn NODE_STATE_ON_CORE(core: usize) *nodeState_t {

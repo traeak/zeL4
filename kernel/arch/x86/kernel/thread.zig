@@ -8,7 +8,9 @@
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 
+const std = @import("std");
 const config = @import("config");
+const smp = @import("../64/model/smp.zig");
 const t = @import("../../../types.zig");
 const st = @import("../../../object/structures.zig");
 const ks = @import("../../../model/statedata.zig");
@@ -25,14 +27,27 @@ comptime {
 
 pub const Arch_configureIdleThread = sd.Arch_configureIdleThread;
 
+/// The trap entry stubs push a thread's registers from here
+/// (nodeInfo_t.currentThreadUserContext, SMP only).
+inline fn setCurrentThreadUserContext(tcb: *tcb_t) void {
+    asm volatile (std.fmt.comptimePrint("movq %[value], %%gs:{d}", .{@offsetOf(smp.nodeInfo_t, "currentThreadUserContext")})
+        :
+        : [value] "r" (&tcb.tcbArch.tcbContext.registers[sd.Error + 1]),
+        : .{ .memory = true });
+}
+
 pub fn Arch_switchToThread(tcb: *tcb_t) void {
+    // set PD
     vspace.setVMRoot(tcb);
+    if (config.enable_smp_support) setCurrentThreadUserContext(tcb);
     // IBPB and RSB flushing on context switch are not configured.
 }
 
 pub fn Arch_switchToIdleThread() void {
-    // Force the idle thread to run on the kernel page table.
-    vspace.setVMRoot(ks.NODE_STATE().ksIdleThread);
+    const tcb = ks.NODE_STATE().ksIdleThread;
+    // Force the idle thread to run on kernel page table
+    vspace.setVMRoot(tcb);
+    if (config.enable_smp_support) setCurrentThreadUserContext(tcb);
 }
 
 pub fn Arch_activateIdleThread(tcb: *tcb_t) void {

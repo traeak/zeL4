@@ -31,7 +31,6 @@ const f = @import("failures.zig");
 
 comptime {
     if (config.kernel_mcs) @compileError("MCS system calls are not ported");
-    if (config.enable_smp_support) @compileError("SMP debug syscalls are not ported");
     if (config.enable_benchmarks) @compileError("benchmark syscalls are not ported");
     if (config.dangerous_code_injection or config.kernel_x86_dangerous_msr or config.set_tls_base_self)
         @compileError("SysDebugRun, the dangerous MSR syscalls and SysSetTLSBase are not ported");
@@ -83,6 +82,10 @@ pub fn handleInterruptEntry() f.exception_t {
 /// Handles everything outside the standard syscall numbers, including the
 /// debug calls in debug builds.
 pub fn handleUnknownSyscall(w: word_t) f.exception_t {
+    if (config.enable_smp_support) {
+        if (w == sysWord(.SysDebugSendIPI) or w == sysWord(.SysDebugGetThreadAffinity))
+            @panic("SMP debug syscalls are not ported yet (M8 step 7)");
+    }
     if (config.printing) {
         if (w == sysWord(.SysDebugPutChar)) {
             io.kernel_putchar(@truncate(sd.getRegister(ks.NODE_STATE().ksCurThread, sd.capRegister)));
@@ -365,7 +368,7 @@ pub fn halt() noreturn {
             // zeL4 only, after everything upstream prints.
             const stack = @import("../machine/stack.zig");
             io.printf("\nzeL4: {d} timer ticks in user threads; kernel stack high water {d} of {d} bytes\n", .{
-                interrupt.zel4_user_timer_ticks, stack.highWater(), stack.size,
+                interrupt.zel4_user_timer_ticks, stack.highWater(ks.CURRENT_CPU_INDEX()), stack.size,
             });
             if (0 < interrupt.zel4_user_timer_ticks) io.printf("ZEL4-USER-TICKS-OK\n", .{});
         }
@@ -440,10 +443,12 @@ pub fn debug_printTCB(tcb: *tcb_t) void {
     // 16: max length of state
     // 18: length of `0x + max 64 bit number'
     // 4:  length of "Prio" header
+    // 4:  length of "Core" header
     // 4:  length of "Dom" header, but +1 for consistency with Prio/Core headers
     io.printf("{s:<40}   {s:<16}   {f}   {d:>4}", .{
         tcbq.threadName(tcb), state, PtrFmt18{ .v = athread.getRestartPC(tcb) }, tcb.tcbPriority,
     });
+    if (config.enable_smp_support) io.printf("   {d:>4}", .{tcb.tcbAffinity});
     if (1 < config.num_domains) io.printf("   {d:>4}", .{tcb.tcbDomain});
     io.printf("\n", .{});
 }
@@ -467,15 +472,19 @@ pub fn debug_dumpScheduler() void {
     io.printf("Dumping all tcbs!\n", .{});
     // keep in sync with debug_printTCB
     io.printf("{s:<40}   {s:<16}   {s:<18}   {s:<4}", .{ "Name", "State", "IP", "Prio" });
+    if (config.enable_smp_support) io.printf("   {s:>4}", .{"Core"});
     if (1 < config.num_domains) io.printf("   {s:>4}", .{"Dom"});
     io.printf("\n", .{});
 
     // unfortunately the number of '-' here needs to be manually kept in sync with above
-    io.printf("----------------------------------------------------------------------------------------{s}\n", .{
+    io.printf("----------------------------------------------------------------------------------------{s}{s}\n", .{
+        if (config.enable_smp_support) "-------" else "",
         if (1 < config.num_domains) "-------" else "",
     });
-    var curr = ks.NODE_STATE().ksDebugTCBs;
-    while (curr) |c| : (curr = st.TCB_PTR_DEBUG_PTR(c).tcbDebugNext) {
-        debug_printTCB(c);
+    for (0..config.max_num_nodes) |core| {
+        var curr = ks.NODE_STATE_ON_CORE(core).ksDebugTCBs;
+        while (curr) |c| : (curr = st.TCB_PTR_DEBUG_PTR(c).tcbDebugNext) {
+            debug_printTCB(c);
+        }
     }
 }

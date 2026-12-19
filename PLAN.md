@@ -1,8 +1,8 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done; M8 (several cores) steps 0 to 8 done,
-step 9 waiting for runs on that machine (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done; M8 (several cores) done, also on that
+machine (see Milestones).
 
 ## What this is and is not
 
@@ -1334,7 +1334,7 @@ output (see open questions):
 **M8. SMP.** Needed for any modern CPU to be useful. *Check: sel4test SMP
 configuration in QEMU and on hardware.*
 
-*Status: in progress (started 2026-12-17); steps 0 to 8 done.* Upstream's x86_64
+*Status: done (2026-12-17 to 2026-12-18), steps 0 to 9.* Upstream's x86_64
 SMP support: about 1,200 lines in `src/smp`, `src/model/smp.c`,
 `src/arch/x86/smp`, `smp_sys.c` and their headers, plus about 380
 `ENABLE_SMP_SUPPORT`/`NODE_STATE` sites in code zeL4 has ported (most in
@@ -1727,8 +1727,8 @@ Steps:
      device interrupt to node 0 on x86); the framebuffer console and the USB
      stick with SMP, and hardware: step 9.
 9. **Hardware.** The Ryzen 5 3600 (6 cores, 12 threads; 4 nodes at first,
-   so its other APICs are "Not recording this APIC"). *In progress: the
-   stick is ready (2026-12-18), the runs on the machine are to come.*
+   so its other APICs are "Not recording this APIC"). *Done (2026-12-18):
+   every 4-core entry passes on the machine; results below.*
    - The stick (`zig build usb --release=safe`) keeps its ten entries and
      has a submenu "4 cores" with eleven more: `zeL4 4 cores: ` with stub,
      bidump, tests, hello, sel4test and races, and `reference 4 cores: `
@@ -1772,6 +1772,29 @@ Steps:
    - In the same session, after these: M7's open runs (`fb_console_remap`,
      then both firmware settings on; repeats for IRQ 7).
    - Not on the stick: the IPC benchmark.
+   - Results (2026-12-18, photos, not kept in the repo; Above 4G Decoding
+     and Resizable BAR were to be off):
+     - Four CPUs start on both kernels, APIC IDs 0, 2, 4 and 8: by their
+       numbering four separate cores. The one INIT and startup IPI and the
+       startup code at 0x1000 work on this firmware.
+     - zeL4: stub `ZEL4-STUB-OK`; bidump `ZEL4-PREEMPT-OK`; tests pass
+       (the photo cuts the `ZEL4-TESTS-OK` line: only the bottom of its end
+       shows, where that line's end belongs, and with failures the line
+       there would be `ZEL4-TESTS-END failures=N`); hello `ZEL4-HELLO-OK`;
+       sel4test "Test suite passed. 130 tests passed. 53 tests disabled.";
+       races `ZEL4-RACES-END failures=0`, `ZEL4-RACES-OK`. Kernel stack
+       high water 1008 to 1248 bytes.
+     - Reference: bidump, tests (`failures=0`), hello and sel4test (130
+       passed) pass. The photo of its stub is of the one-core entry ("only
+       support 1"), which passes; its 4-core start shows in hello's.
+     - The visible lines agree between the kernels apart from what
+       `bootlog-diff` masks, the thread addresses in sel4test and zeL4's
+       extra lines.
+     - IRQ 7: "Received unhandled reserved IRQ: 7" is in neither kernel's
+       4-core hello, whose screens show the whole run from before the
+       kernel's start of user space. M7's question stays open.
+     - The races entry was run once. The reference's failures of it were
+       seen only in QEMU: it has no races entry.
 
 **M9. IOMMU.** AMD-Vi (new code) first, since both test machines are AMD;
 then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).

@@ -24,7 +24,6 @@
 //
 // Not ported yet, with a loud failure where reachable:
 //   - VBE information for the bootinfo frame (Multiboot 1 graphics modes)
-//   - IOMMU/DMAR (M9)
 
 const std = @import("std");
 const config = @import("config");
@@ -75,7 +74,11 @@ pub const boot_state_t = struct {
     ui_info: ui_info_t = .{},
     num_ioapic: u32 = 0,
     ioapic_paddr: [config.max_num_ioapic]t.paddr_t = @splat(0),
+    /// number of IOMMUs
     num_drhu: u32 = 0,
+    /// list of physical addresses of the IOMMUs
+    drhu_list: [hw.MAX_NUM_DRHU]t.paddr_t = @splat(0),
+    rmrr_list: acpi.acpi_rmrr_list_t = .{},
     acpi_rsdp: acpi.acpi_rsdp_t = .{ .bytes = @splat(0) },
     mods_end_paddr: t.paddr_t = 0,
     boot_module_start: t.paddr_t = 0,
@@ -244,7 +247,7 @@ fn get_p_reg_kernel_img() t.p_region_t {
 // ---- the boot sequence ----
 
 fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
-    if (!vspace.map_kernel_window(boot_state.num_ioapic, boot_state.ioapic_paddr[0..boot_state.num_ioapic])) return false;
+    if (!vspace.map_kernel_window(boot_state.num_ioapic, boot_state.ioapic_paddr[0..boot_state.num_ioapic], boot_state.drhu_list[0..boot_state.num_drhu])) return false;
     vspace.setCurrentVSpaceRoot(hw.kpptr_to_paddr(&statedata.x64KSKernelPML4), 0);
     // Make the compiler finish all stores before continuing on the new tables.
     asm volatile ("" ::: .{ .memory = true });
@@ -256,6 +259,8 @@ fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
         cpu_id,
         boot_state.mem_p_regs.list[0..boot_state.mem_p_regs.count],
         boot_state.ui_info,
+        boot_state.num_drhu,
+        &boot_state.rmrr_list,
         &boot_state.acpi_rsdp,
         boot_state.vbe_mode,
         &boot_state.mb_mmap_info,
@@ -306,7 +311,12 @@ fn try_boot_sys() bool {
 
     if (!acpi.acpi_validate_rsdp(&boot_state.acpi_rsdp)) return false;
     if (!acpi.acpi_fadt_scan(&boot_state.acpi_rsdp)) return false;
-    boot_state.num_drhu = 0; // CONFIG_IOMMU is not supported yet
+    if (!config.iommu or cmdline_opt.disable_iommu) {
+        boot_state.num_drhu = 0;
+    } else {
+        // query available IOMMUs from ACPI
+        acpi.acpi_dmar_scan(&boot_state.acpi_rsdp, &boot_state.drhu_list, &boot_state.num_drhu, &boot_state.rmrr_list);
+    }
 
     boot_state.num_cpus = acpi.acpi_madt_scan(&boot_state.acpi_rsdp, &boot_state.cpus, &boot_state.num_ioapic, &boot_state.ioapic_paddr);
     if (boot_state.num_cpus == 0) {

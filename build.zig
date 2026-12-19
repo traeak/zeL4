@@ -189,6 +189,22 @@ pub fn build(b: *std.Build) void {
     ksmp32.addArtifactArg(kernel_smp);
     const kernel_smp32 = ksmp32.addOutputFileArg("zel4-kernel-smp32.elf");
 
+    // M9: the IOMMU configuration's kernel (PLAN.md, M9).
+    const kernel_iommu_options = b.addOptions();
+    zconfig.iommu.addOptions(kernel_iommu_options);
+    const kernel_iommu = zel4Kernel(b, "zel4-kernel-iommu", optimize, .{
+        .target = kernel_target,
+        .options = kernel_iommu_options,
+        .api = iommu.api,
+        .bitfields = &iommu.bitfields,
+    });
+    const kernel_iommu_step = b.step("kernel-iommu", "Build the zeL4 kernel of the IOMMU configuration (M9, in progress)");
+    kernel_iommu_step.dependOn(&b.addInstallArtifact(kernel_iommu, .{}).step);
+    b.getInstallStep().dependOn(kernel_iommu_step);
+    const kiommu32 = b.addRunArtifact(elf32);
+    kiommu32.addArtifactArg(kernel_iommu);
+    const kernel_iommu32 = kiommu32.addOutputFileArg("zel4-kernel-iommu32.elf");
+
     // Multiboot 1 loaders take an ELF32 image.
     const k32 = b.addRunArtifact(elf32);
     k32.addArtifactArg(kernel);
@@ -441,6 +457,85 @@ pub fn build(b: *std.Build) void {
             diff.addFileArg(logs[1]);
             diff.has_side_effects = true;
             (if (std.mem.eql(u8, n, "1")) test_bootlog_smp1 else test_bootlog_smp).dependOn(&diff.step);
+        }
+    }
+
+    // M9: the IOMMU configuration, zeL4 against the IOMMU reference, boot to
+    // halt. Every root task without an IOMMU and with QEMU's intel-iommu;
+    // then bidump (which prints the bootinfo, untypeds included) with other
+    // CPU models, other intel-iommu settings, amd-iommu (which neither kernel
+    // knows), and a second DMAR table (tools/dmar) with reserved regions or
+    // with entries the kernels refuse. Two cases stop the boot: their logs
+    // are compared up to the reason.
+    const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
+    {
+        const dmar = b.addExecutable(.{
+            .name = "dmar",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/dmar/main.zig"),
+                .target = host,
+                .optimize = .Debug,
+            }),
+        });
+        const halt = "Kernel entry via";
+        const vtd: []const []const u8 = &.{ "-device", "intel-iommu,intremap=off" };
+        const Case = struct {
+            name: []const u8,
+            task: *std.Build.Step.Compile,
+            args: []const []const u8 = &.{},
+            cpu: ?[]const u8 = null,
+            table: ?[]const u8 = null,
+            end: []const u8 = halt,
+        };
+        var cases: std.ArrayList(Case) = .empty;
+        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello }) |task| {
+            cases.append(b.allocator, .{ .name = "none", .task = task }) catch @panic("OOM");
+            cases.append(b.allocator, .{ .name = "vtd", .task = task, .args = vtd }) catch @panic("OOM");
+        }
+        for (cpus[1..], [_][]const u8{ "vtd-rome", "vtd-skylake-client", "vtd-skylake-server" }) |cpu, name|
+            cases.append(b.allocator, .{ .name = name, .task = iommu.bidump, .args = vtd, .cpu = cpu }) catch @panic("OOM");
+        cases.appendSlice(b.allocator, &.{
+            .{ .name = "disabled", .task = iommu.bidump, .args = vtd ++ .{ "-append", "disable_iommu" } },
+            .{ .name = "amd-iommu", .task = iommu.bidump, .args = &.{ "-device", "amd-iommu" } },
+            .{ .name = "vtd-aw39", .task = iommu.bidump, .args = &.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } },
+            .{ .name = "vtd-caching", .task = iommu.bidump, .args = &.{ "-device", "intel-iommu,intremap=off,caching-mode=on" }, .end = "A Caching Mode of 1 is unsupported" },
+            .{ .name = "rmrr-large", .task = iommu.bidump, .args = vtd, .table = "large", .end = "free memory management initialization failed" },
+        }) catch @panic("OOM");
+        for ([_][]const u8{ "one", "shared", "many", "bridge", "behind", "above", "drhd-above", "unknown", "atsr" }) |table|
+            cases.append(b.allocator, .{ .name = b.fmt("dmar-{s}", .{table}), .task = iommu.bidump, .args = vtd, .table = table }) catch @panic("OOM");
+
+        for (cases.items) |c| {
+            const table_file: ?std.Build.LazyPath = if (c.table) |table| file: {
+                const run = b.addRunArtifact(dmar);
+                run.addArg(table);
+                break :file run.addOutputFileArg(b.fmt("{s}.dmar", .{table}));
+            } else null;
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ ref_iommu_kernel32, kernel_iommu32 }, 0..) |k, i| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("{s} {s} log {s}", .{ c.task.name, c.name, if (i == 0) "reference" else "zeL4" }));
+                run.addArgs(&.{ "--expect", c.end, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-{s}-{s}.log", .{ c.task.name, c.name, if (i == 0) "ref" else "zel4" }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(c.cpu orelse qemu_cpu, kvm));
+                run.addArgs(c.args);
+                if (table_file) |f| {
+                    run.addArg("-acpitable");
+                    run.addPrefixedFileArg("sig=DMAR,data=", f);
+                }
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff iommu {s} {s}", .{ c.name, c.task.name }));
+            diff.addArg(c.end);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_bootlog_iommu.dependOn(&diff.step);
         }
     }
 

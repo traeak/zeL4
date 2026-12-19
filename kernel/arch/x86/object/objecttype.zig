@@ -2,7 +2,9 @@
 //
 // x86 cap and object operations. Ported from seL4
 // src/arch/x86/object/objecttype.c and the inlines of
-// include/arch/x86/arch/object/objecttype.h (no IOMMU or VT-x caps):
+// include/arch/x86/arch/object/objecttype.h (no VT-x caps). The cap
+// tags of CONFIG_IOMMU exist only with it, so its cases come before each
+// switch instead of in it:
 //   Copyright 2014, General Dynamics C4 Systems
 
 const std = @import("std");
@@ -17,6 +19,9 @@ const fpu = @import("../../../machine/fpu.zig");
 const objecttype = @import("../../../object/objecttype.zig");
 const vspace = @import("../kernel/vspace.zig");
 const ioport = @import("ioport.zig");
+const iospace = @import("iospace.zig");
+const pci = @import("../../../plat/pc99/pci.zig");
+const sd = @import("../model/statedata.zig");
 const mode = @import("../64/object/objecttype.zig");
 
 const cap_t = st.cap_t;
@@ -27,7 +32,7 @@ const deriveCap_ret_t = objecttype.deriveCap_ret_t;
 const finaliseCap_ret_t = objecttype.finaliseCap_ret_t;
 
 comptime {
-    if (config.vtx or config.iommu) @compileError("VT-x and IOMMU caps are not ported");
+    if (config.vtx) @compileError("VT-x caps are not ported");
 }
 
 /// Defined in include/arch/x86/arch/object/structures.h.
@@ -36,6 +41,20 @@ pub const Arch_isCapRevocable = st.Arch_isCapRevocable;
 pub const Arch_isFrameType = mode.Arch_isFrameType;
 
 pub fn Arch_deriveCap(slot: *cte_t, cap: cap_t) deriveCap_ret_t {
+    if (config.iommu) {
+        switch (cap.get_capType()) {
+            .io_space_cap => return .{ .status = .EXCEPTION_NONE, .cap = cap },
+            .io_page_table_cap => {
+                if (cap.io_page_table_cap_get_capIOPTIsMapped() != 0) {
+                    return .{ .status = .EXCEPTION_NONE, .cap = cap };
+                } else {
+                    f.current_syscall_error.type = f.seL4_IllegalOperation;
+                    return .{ .status = .EXCEPTION_SYSCALL_ERROR, .cap = cap_t.null_cap_new() };
+                }
+            },
+            else => {},
+        }
+    }
     switch (cap.get_capType()) {
         .page_table_cap => {
             if (cap.page_table_cap_get_capPTIsMapped() != 0) {
@@ -66,9 +85,22 @@ pub fn Arch_deriveCap(slot: *cte_t, cap: cap_t) deriveCap_ret_t {
 }
 
 pub fn Arch_updateCapData(preserve: bool, data: t.word_t, cap: cap_t) cap_t {
-    // Only IOSpace caps (CONFIG_IOMMU) carry data.
-    _ = preserve;
-    _ = data;
+    if (config.iommu) {
+        if (cap.get_capType() == .io_space_cap) {
+            const w: @import("sel4_arch_types").seL4_X86_IOSpace_CapData_t = .{ .words = .{data} };
+            const PCIDevice = pci.get_dev_id(@intCast(w.get_pciBus()), @intCast(w.get_pciDev()), @intCast(w.get_pciFun()));
+            const domainID = w.get_domainID();
+            if (!preserve and cap.io_space_cap_get_capPCIDevice() == 0 and
+                sd.x86KSFirstValidIODomain <= domainID and
+                domainID != 0 and
+                domainID <= t.MASK(sd.x86KSnumIODomainIDBits))
+            {
+                return cap_t.io_space_cap_new(domainID, PCIDevice);
+            } else {
+                return cap_t.null_cap_new();
+            }
+        }
+    }
     return cap;
 }
 
@@ -83,6 +115,20 @@ pub fn Arch_maskCapRights(cap_rights_mask: shared.seL4_CapRights_t, cap: cap_t) 
 }
 
 pub fn Arch_finaliseCap(cap: cap_t, final: bool) finaliseCap_ret_t {
+    if (config.iommu) {
+        const none: finaliseCap_ret_t = .{ .remainder = cap_t.null_cap_new(), .cleanupInfo = cap_t.null_cap_new() };
+        switch (cap.get_capType()) {
+            .io_space_cap => {
+                if (final) iospace.unmapVTDContextEntry(cap);
+                return none;
+            },
+            .io_page_table_cap => {
+                if (final and cap.io_page_table_cap_get_capIOPTIsMapped() != 0) iospace.deleteIOPageTable(cap);
+                return none;
+            },
+            else => {},
+        }
+    }
     switch (cap.get_capType()) {
         .page_directory_cap => {
             if (final and cap.page_directory_cap_get_capPDIsMapped() != 0) {
@@ -128,6 +174,21 @@ pub fn Arch_finaliseCap(cap: cap_t, final: bool) finaliseCap_ret_t {
 }
 
 pub fn Arch_sameRegionAs(cap_a: cap_t, cap_b: cap_t) bool {
+    if (config.iommu) {
+        switch (cap_a.get_capType()) {
+            .io_space_cap => {
+                if (cap_b.get_capType() == .io_space_cap) {
+                    return cap_a.io_space_cap_get_capPCIDevice() == cap_b.io_space_cap_get_capPCIDevice();
+                }
+            },
+            .io_page_table_cap => {
+                if (cap_b.get_capType() == .io_page_table_cap) {
+                    return cap_a.io_page_table_cap_get_capIOPTBasePtr() == cap_b.io_page_table_cap_get_capIOPTBasePtr();
+                }
+            },
+            else => {},
+        }
+    }
     switch (cap_a.get_capType()) {
         .frame_cap => {
             if (cap_b.get_capType() == .frame_cap) {
@@ -217,6 +278,13 @@ pub fn Arch_createObject(t_: t.word_t, regionBase: t.pptr_t, userSize: t.word_t,
 }
 
 pub fn Arch_decodeInvocation(invLabel: t.word_t, length: t.word_t, cptr: t.word_t, slot: *cte_t, cap: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
+    if (config.iommu) {
+        switch (cap.get_capType()) {
+            .io_space_cap => return iospace.decodeX86IOSpaceInvocation(invLabel, cap),
+            .io_page_table_cap => return iospace.decodeX86IOPTInvocation(invLabel, length, slot, cap, buffer),
+            else => {},
+        }
+    }
     return switch (cap.get_capType()) {
         .asid_control_cap, .asid_pool_cap => vspace.decodeX86MMUInvocation(invLabel, length, cptr, slot, cap, call, buffer),
         .io_port_control_cap => ioport.decodeX86PortControlInvocation(invLabel, length, cptr, slot, cap, buffer),

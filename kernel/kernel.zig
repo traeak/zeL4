@@ -72,6 +72,7 @@ const all_files = .{
     @import("plat/pc99/hardware.zig"),
     @import("plat/pc99/interrupt.zig"),
     @import("plat/pc99/ioapic.zig"),
+    @import("plat/pc99/pci.zig"),
     @import("plat/pc99/pic.zig"),
     @import("plat/pc99/pit.zig"),
     @import("plat/pc99/plat.zig"),
@@ -92,9 +93,15 @@ const smp_files = if (config.enable_smp_support) .{
     @import("smp/lock.zig"),
 } else .{};
 
+/// Files that only the IOMMU configuration uses.
+const iommu_files = if (config.iommu) .{
+    @import("arch/x86/object/iospace.zig"),
+    @import("plat/pc99/intel-vtd.zig"),
+} else .{};
+
 comptime {
     @setEvalBranchQuota(100000);
-    for (all_files ++ smp_files) |file| {
+    for (all_files ++ smp_files ++ iommu_files) |file| {
         for (std.meta.declarations(file)) |name| {
             const T = @TypeOf(@field(file, name));
             switch (@typeInfo(T)) {

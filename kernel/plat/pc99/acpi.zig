@@ -8,13 +8,14 @@
 // offsets of upstream's PACKED structs (their sizes are asserted below, as
 // upstream's compile_asserts do). Tables are read through the boot page
 // tables' 1:1 map of the low 4 GiB (map_temp_boot_page is the identity on
-// x86_64). DMAR (VT-d) scanning is not ported: CONFIG_IOMMU is off.
+// x86_64).
 
 const std = @import("std");
 const config = @import("config");
 const t = @import("../../types.zig");
 const io = @import("../../machine/io.zig");
 const hw = @import("hardware.zig");
+const pci = @import("pci.zig");
 
 pub const ACPI_V1_SIZE = 20;
 pub const ACPI_V2_SIZE = 36;
@@ -38,6 +39,31 @@ const MADT_APIC = 0;
 const MADT_IOAPIC = 1;
 const MADT_ISO = 2;
 const MADT_x2APIC = 9;
+// acpi_dmar_t: header, host_addr_width, flags, 10 reserved bytes; entries follow
+const DMAR_HOST_ADDR_WIDTH = HDR_SIZE;
+const DMAR_SIZE = HDR_SIZE + 12;
+// acpi_dmar_header_t
+const DMAR_ENTRY_TYPE = 0;
+const DMAR_ENTRY_LENGTH = 2;
+const dmar_header_size = 4;
+// DMA Remapping Structure Types
+const DMAR_DRHD = 0;
+const DMAR_RMRR = 1;
+const DMAR_ATSR = 2;
+// acpi_dmar_drhd_t: DMA Remapping Hardware unit Definition
+const DRHD_REG_BASE = dmar_header_size + 4;
+// acpi_dmar_rmrr_t: Reserved Memory Region Reporting structure Definition
+const RMRR_REG_BASE = dmar_header_size + 4;
+const RMRR_REG_LIMIT = dmar_header_size + 12;
+const RMRR_DEVSCOPE_0 = dmar_header_size + 20;
+const dmar_rmrr_size = RMRR_DEVSCOPE_0 + dmar_devscope_size;
+// acpi_dmar_devscope_t
+const DEVSCOPE_TYPE = 0;
+const DEVSCOPE_LENGTH = 1;
+const DEVSCOPE_START_BUS = 5;
+const DEVSCOPE_PATH_0_DEV = 6;
+const DEVSCOPE_PATH_0_FUN = 7;
+const dmar_devscope_size = 8;
 // Entry sizes (sizeof the PACKED structs upstream).
 const madt_apic_size = 2 + 6;
 const madt_x2apic_size = 2 + 14;
@@ -59,6 +85,17 @@ pub const acpi_rsdp_t = extern struct {
     pub fn rsdt_address(r: *const acpi_rsdp_t) u32 {
         return std.mem.readInt(u32, r.bytes[RSDP_RSDT_ADDRESS..][0..4], .little);
     }
+};
+
+pub const acpi_rmrr_entry_t = struct {
+    device: pci.dev_id_t = 0,
+    base: u32 = 0,
+    limit: u32 = 0,
+};
+
+pub const acpi_rmrr_list_t = struct {
+    entries: [config.max_rmrr_entries]acpi_rmrr_entry_t = @splat(.{}),
+    num: usize = 0,
 };
 
 fn read32(addr: t.word_t) u32 {
@@ -155,6 +192,115 @@ pub fn acpi_fadt_scan(rsdp: *const acpi_rsdp_t) bool {
         }
     }
     return true;
+}
+
+pub fn acpi_dmar_scan(
+    rsdp: *const acpi_rsdp_t,
+    drhu_list: []t.paddr_t,
+    num_drhu: *u32,
+    rmrr_list: *acpi_rmrr_list_t,
+) void {
+    const e = rsdtEntries(rsdp);
+
+    num_drhu.* = 0;
+    var rmrr_count: usize = 0;
+
+    for (0..e.count) |count| {
+        const acpi_dmar: t.word_t = read32(e.base + count * 4);
+        const acpi_dmar_mapped = acpi_table_init(acpi_dmar);
+
+        if (std.mem.eql(u8, bytesAt(acpi_dmar_mapped + HDR_SIGNATURE, 4), "DMAR")) {
+            io.printf("ACPI: DMAR paddr=0x{x}\n", .{acpi_dmar});
+            io.printf("ACPI: DMAR vaddr=0x{x}\n", .{acpi_dmar_mapped});
+            io.printf("ACPI: IOMMU host address width: {d}\n", .{@as(u32, read8(acpi_dmar_mapped + DMAR_HOST_ADDR_WIDTH)) + 1});
+            var acpi_dmar_header = acpi_dmar_mapped + DMAR_SIZE;
+
+            while (acpi_dmar_header < acpi_dmar_mapped + read32(acpi_dmar_mapped + HDR_LENGTH)) {
+                const length = read16(acpi_dmar_header + DMAR_ENTRY_LENGTH);
+                switch (read16(acpi_dmar_header + DMAR_ENTRY_TYPE)) {
+                    DMAR_DRHD => {
+                        if (num_drhu.* == drhu_list.len) {
+                            io.printf("ACPI: too many IOMMUs, disabling IOMMU support\n", .{});
+                            // try to increase MAX_NUM_DRHU in config.h
+                            num_drhu.* = 0; // report zero IOMMUs
+                            return;
+                        }
+                        const reg_basel = read32(acpi_dmar_header + DRHD_REG_BASE);
+                        const reg_baseh = read32(acpi_dmar_header + DRHD_REG_BASE + 4);
+                        // check if value fits into uint32_t
+                        if (reg_baseh != 0) {
+                            io.printf("ACPI: DMAR_DRHD reg_base exceeds 32 bit, disabling IOMMU support\n", .{});
+                            // try to make BIOS map it below 4G
+                            num_drhu.* = 0; // report zero IOMMUs
+                            return;
+                        }
+                        drhu_list[num_drhu.*] = reg_basel;
+                        num_drhu.* += 1;
+                    },
+
+                    DMAR_RMRR => {
+                        // loop through all device scopes of this RMRR
+                        if (read32(acpi_dmar_header + RMRR_REG_BASE + 4) != 0 or
+                            read32(acpi_dmar_header + RMRR_REG_LIMIT + 4) != 0)
+                        {
+                            io.printf("ACPI: RMRR device above 4GiB, disabling IOMMU support\n", .{});
+                            num_drhu.* = 0;
+                            return;
+                        }
+
+                        // As in C, the count wraps for an entry too short to
+                        // hold a device scope; every turn then either returns
+                        // or uses up an RMRR entry.
+                        var i: t.word_t = 0;
+                        while (i <= (@as(t.word_t, length) -% dmar_rmrr_size) / dmar_devscope_size) : (i += 1) {
+                            const acpi_dmar_devscope = acpi_dmar_header + RMRR_DEVSCOPE_0 + i * dmar_devscope_size;
+
+                            if (read8(acpi_dmar_devscope + DEVSCOPE_TYPE) != 1) {
+                                // FIXME - bugzilla bug 170
+                                io.printf("ACPI: RMRR device scope: non-PCI-Endpoint-Devices not supported yet, disabling IOMMU support\n", .{});
+                                num_drhu.* = 0; // report zero IOMMUs
+                                return;
+                            }
+
+                            if (dmar_devscope_size < read8(acpi_dmar_devscope + DEVSCOPE_LENGTH)) {
+                                // FIXME - bugzilla bug 170
+                                io.printf("ACPI: RMRR device scope: devices behind bridges not supported yet, disabling IOMMU support\n", .{});
+                                num_drhu.* = 0; // report zero IOMMUs
+                                return;
+                            }
+
+                            const bus = read8(acpi_dmar_devscope + DEVSCOPE_START_BUS);
+                            const dev = read8(acpi_dmar_devscope + DEVSCOPE_PATH_0_DEV);
+                            const fun = read8(acpi_dmar_devscope + DEVSCOPE_PATH_0_FUN);
+                            const dev_id = pci.get_dev_id(bus, dev, fun);
+
+                            if (rmrr_count == config.max_rmrr_entries) {
+                                io.printf("ACPI: Too many RMRR entries, disabling IOMMU support\n", .{});
+                                num_drhu.* = 0;
+                                return;
+                            }
+                            io.printf("\tACPI: registering RMRR entry for region for device: bus=0x{x} dev=0x{x} fun=0x{x}\n", .{ bus, dev, fun });
+
+                            rmrr_list.entries[rmrr_count].device = dev_id;
+                            rmrr_list.entries[rmrr_count].base = read32(acpi_dmar_header + RMRR_REG_BASE);
+                            rmrr_list.entries[rmrr_count].limit = read32(acpi_dmar_header + RMRR_REG_LIMIT);
+                            rmrr_count += 1;
+                        }
+                    },
+
+                    DMAR_ATSR => {
+                        // not implemented yet
+                    },
+
+                    else => |type_| io.printf("ACPI: Unknown DMA remapping structure type: {x}\n", .{type_}),
+                }
+                if (length == 0) break; // malformed table; upstream would loop forever
+                acpi_dmar_header += length;
+            }
+        }
+    }
+    rmrr_list.num = rmrr_count;
+    io.printf("ACPI: {d} IOMMUs detected\n", .{num_drhu.*});
 }
 
 fn acpi_madt_valid(entry: t.word_t, name: []const u8, expected: u8) bool {

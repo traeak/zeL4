@@ -32,6 +32,9 @@ const apic = @import("apic.zig");
 const fbcon = @import("../../../plat/pc99/fbcon.zig");
 const traps = @import("../64/traps.zig");
 const tlb_bitmap = @import("tlb_bitmap.zig");
+const boot_sys = @import("boot_sys.zig");
+const vtd = @import("../../../plat/pc99/intel-vtd.zig");
+const iospace = @import("../object/iospace.zig");
 const ipi = @import("../smp/ipi.zig");
 const mode_ipi = @import("../64/smp/ipi.zig");
 
@@ -79,7 +82,7 @@ fn x86_make_empty_pte() s.pte_t {
     return s.pte_t.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
-pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool {
+pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t, drhu_list: []const t.paddr_t) bool {
     std.debug.assert(t.GET_PML4_INDEX(hw.PPTR_BASE) == t.BIT(t.PML4_INDEX_BITS) - 1);
     std.debug.assert(t.GET_PML4_INDEX(hw.KERNEL_ELF_BASE) == t.BIT(t.PML4_INDEX_BITS) - 1);
     std.debug.assert(t.GET_PDPT_INDEX(hw.KERNEL_ELF_BASE) == t.BIT(t.PML4_INDEX_BITS) - 2);
@@ -142,7 +145,7 @@ pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool
         1, // present
     );
 
-    if (!map_kernel_window_devices(&sd.x64KSKernelPT, num_ioapic, ioapic_paddrs)) return false;
+    if (!map_kernel_window_devices(&sd.x64KSKernelPT, num_ioapic, ioapic_paddrs, drhu_list)) return false;
 
     // zeL4: the framebuffer console's own mapping, when it cannot draw
     // through the boot page tables (fbcon.zig; PLAN.md, M7): 2 MiB pages in
@@ -177,7 +180,7 @@ pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool
     return true;
 }
 
-fn map_kernel_window_devices(pt: []s.pte_t, num_ioapic: u32, ioapic_paddrs: []const t.paddr_t) bool {
+fn map_kernel_window_devices(pt: []s.pte_t, num_ioapic: u32, ioapic_paddrs: []const t.paddr_t, drhu_list: []const t.paddr_t) bool {
     var idx: usize = (hw.KDEV_BASE & t.MASK(t.LARGE_PAGE_BITS)) >> t.PAGE_BITS;
 
     // APIC
@@ -203,7 +206,14 @@ fn map_kernel_window_devices(pt: []s.pte_t, num_ioapic: u32, ioapic_paddrs: []co
         pt[idx] = x86_make_empty_pte();
         idx += 1;
     }
-    // IOMMUs: none (CONFIG_IOMMU is off).
+    // map kernel devices: IOMMUs
+    for (drhu_list, 0..) |phys, d| {
+        if (!kboot.reserve_region(.{ .start = phys, .end = phys + 0x1000 })) return false;
+        std.debug.assert(idx == ((hw.PPTR_DRHU_START + d * t.BIT(t.PAGE_BITS)) & t.MASK(t.LARGE_PAGE_BITS)) >> t.PAGE_BITS);
+        pt[idx] = x86_make_device_pte(phys);
+        idx += 1;
+        if (idx == t.BIT(t.PT_INDEX_BITS)) return false;
+    }
 
     // Mark unused kernel-device pages as not present.
     while (idx < t.BIT(t.PT_INDEX_BITS)) : (idx += 1) pt[idx] = x86_make_empty_pte();
@@ -560,6 +570,7 @@ pub fn arch_get_n_paging(it_v_reg: t.v_region_t) t.word_t {
     var n = kboot.get_n_paging(it_v_reg, t.PD_INDEX_OFFSET);
     n += kboot.get_n_paging(it_v_reg, t.PDPT_INDEX_OFFSET);
     n += kboot.get_n_paging(it_v_reg, t.PML4_INDEX_OFFSET);
+    if (config.iommu) n += vtd.vtd_get_n_paging(&boot_sys.boot_state.rmrr_list);
     return n;
 }
 
@@ -1152,7 +1163,8 @@ fn performX86FrameInvocationUnmap(cap: cap_t, cte: *cte_t) exception_t {
     if (cap.frame_cap_get_capFMappedASID() != st.asidInvalid) {
         switch (cap.frame_cap_get_capFMapType()) {
             st.X86_MappingVSpace => return performX86PageInvocationUnmap(cap, cte),
-            // X86_MappingIOSpace needs CONFIG_IOMMU, X86_MappingEPT CONFIG_VTX.
+            st.X86_MappingIOSpace => if (config.iommu) return iospace.performX86IOUnMapInvocation(cap, cte),
+            // X86_MappingEPT needs CONFIG_VTX.
             st.X86_MappingNone => @panic("Mapped frame cap was not mapped"),
             else => {},
         }
@@ -1213,6 +1225,10 @@ fn createSafeMappingEntries_PDE(base: t.paddr_t, vaddr: t.word_t, vmRights: vm_r
 pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_t, cap_in: cap_t, call: bool, buffer: ?[*]t.word_t) exception_t {
     var cap = cap_in;
     const label: invocation_label_t = @fromBackingInt(@intCast(invLabel));
+    if (config.iommu) {
+        // MapIO
+        if (label == .X86PageMapIO) return iospace.decodeX86IOMapInvocation(length, cte, cap, buffer);
+    }
     switch (label) {
         .X86PageMap => { // Map
             if (length < 3 or tcbo.current_extra_caps.excaprefs[0] == null) {
@@ -1323,7 +1339,8 @@ pub fn decodeX86FrameInvocation(invLabel: t.word_t, length: t.word_t, cte: *cte_
             return performX86FrameInvocationUnmap(cap, cte);
         },
 
-        // X86PageMapIO needs CONFIG_IOMMU, X86PageMapEPT CONFIG_VTX.
+        // X86PageMapIO is above the switch, as its label exists only with
+        // CONFIG_IOMMU; X86PageMapEPT needs CONFIG_VTX.
 
         .X86PageGetAddress => {
             // Return it in the first message register.

@@ -290,7 +290,7 @@ pub fn pageBitsForSize(pagesize: t.word_t) t.word_t {
 
 // ---- x86 cap helpers (include/arch/x86/arch/object/structures.h,
 // include/arch/x86/arch/64/mode/object/structures.h and the vm_rights
-// helpers of include/object/structures.h; no IOMMU or VT-x caps) ----
+// helpers of include/object/structures.h; no VT-x caps) ----
 
 pub const vm_rights_t = t.word_t;
 
@@ -344,6 +344,13 @@ pub fn cap_get_modeCapPtr(cap: cap_t) ?*anyopaque {
 }
 
 pub fn cap_get_archCapSizeBits(cap: cap_t) t.word_t {
+    if (config.iommu) {
+        switch (cap.get_capType()) {
+            .io_space_cap => return 0,
+            .io_page_table_cap => return sel4.seL4_IOPageTableBits,
+            else => {},
+        }
+    }
     return switch (cap.get_capType()) {
         .frame_cap => pageBitsForSize(cap.frame_cap_get_capFSize()),
         .page_table_cap => sel4.seL4_PageTableBits,
@@ -356,6 +363,13 @@ pub fn cap_get_archCapSizeBits(cap: cap_t) t.word_t {
 }
 
 pub fn cap_get_archCapIsPhysical(cap: cap_t) bool {
+    if (config.iommu) {
+        switch (cap.get_capType()) {
+            .io_space_cap => return false,
+            .io_page_table_cap => return true,
+            else => {},
+        }
+    }
     return switch (cap.get_capType()) {
         .frame_cap => true,
         .page_table_cap => true,
@@ -368,6 +382,13 @@ pub fn cap_get_archCapIsPhysical(cap: cap_t) bool {
 }
 
 pub fn cap_get_archCapPtr(cap: cap_t) ?*anyopaque {
+    if (config.iommu) {
+        switch (cap.get_capType()) {
+            .io_space_cap => return null,
+            .io_page_table_cap => return @ptrFromInt(cap.io_page_table_cap_get_capIOPTBasePtr()),
+            else => {},
+        }
+    }
     return switch (cap.get_capType()) {
         .frame_cap => @ptrFromInt(cap.frame_cap_get_capFBasePtr()),
         .page_table_cap => @ptrFromInt(cap.page_table_cap_get_capPTBasePtr()),

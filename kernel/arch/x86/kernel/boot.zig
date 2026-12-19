@@ -4,7 +4,7 @@
 // src/arch/x86/machine/hardware.c (init_ibrs):
 //   Copyright 2014, General Dynamics C4 Systems
 //
-// Not ported, failing at compile time: IOMMU (M9), MCS.
+// Not ported, failing at compile time: MCS.
 
 const std = @import("std");
 const config = @import("config");
@@ -24,6 +24,8 @@ const io = @import("../../../machine/io.zig");
 const m = @import("../machine.zig");
 const vspace = @import("vspace.zig");
 const apic = @import("apic.zig");
+const vtd = @import("../../../plat/pc99/intel-vtd.zig");
+const iospace = @import("../object/iospace.zig");
 const fpu = @import("../machine/fpu.zig");
 
 comptime {
@@ -132,12 +134,13 @@ pub fn init_sys_state(
     cpu_id: t.cpu_id_t,
     mem_p_regs: []const t.p_region_t,
     ui_info: ui_info_t,
+    num_drhu: u32,
+    rmrr_list: *const acpi.acpi_rmrr_list_t,
     acpi_rsdp: ?*const acpi.acpi_rsdp_t,
     vbe_mode: i32,
     mb_mmap: *sel4.seL4_X86_BootInfo_mmap_t,
     fb_info: ?*const sel4.seL4_X86_BootInfo_fb_t,
 ) bool {
-    _ = cpu_id;
     var extra_bi_size: t.word_t = 0;
     var extra_bi_offset: t.word_t = 0;
 
@@ -168,6 +171,11 @@ pub fn init_sys_state(
         .start = ui_v_reg.start,
         .end = t.ROUND_UP(extra_bi_frame_vptr + (if (0 < extra_bi_size_bits) t.BIT(extra_bi_size_bits) else 0), t.PAGE_BITS),
     };
+
+    if (config.iommu) {
+        // calculate the number of io pts before initialising memory
+        if (!vtd.vtd_init_num_iopts(num_drhu)) return false;
+    }
 
     if (!arch_init_freemem(ui_info.p_reg, it_v_reg, mem_p_regs, extra_bi_size_bits)) {
         io.printf("ERROR: free memory management initialization failed\n", .{});
@@ -285,8 +293,18 @@ pub fn init_sys_state(
     const initial = kboot.create_initial_thread(root_cnode_cap, it_vspace_cap, ui_info.v_entry, bi_frame_vptr, ipcbuf_vptr, ipcbuf_cap) orelse return false;
     kboot.init_core_state(st.TCB_REF(initial));
 
-    // No IOMMU: the bootinfo says so.
-    kboot.ndks_boot.bi_frame.numIOPTLevels = @bitCast(@as(t.sword_t, -1));
+    if (config.iommu) {
+        // initialise VTD-related data structures and the IOMMUs
+        if (!vtd.vtd_init(cpu_id, rmrr_list)) return false;
+
+        // write number of IOMMU PT levels into bootinfo
+        kboot.ndks_boot.bi_frame.numIOPTLevels = sd.x86KSnumIOPTLevels;
+
+        // write IOSpace master cap
+        kboot.write_slot(st.SLOT_PTR(st.pptr_of_cap(root_cnode_cap), sel4.seL4_CapIOSpace), iospace.master_iospace_cap());
+    } else {
+        kboot.ndks_boot.bi_frame.numIOPTLevels = @bitCast(@as(t.sword_t, -1));
+    }
 
     // create all of the untypeds. Both devices and kernel window memory
     if (!kboot.create_untypeds(root_cnode_cap)) return false;

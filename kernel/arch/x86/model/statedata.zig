@@ -196,6 +196,18 @@ pub inline fn MODE_NODE_STATE() *modeNodeState_t {
 
 pub var x86KScacheLineSizeBits: u32 = 0;
 
+// ---- IOMMUs ----
+
+/// Number of IOMMUs (DMA Remapping Hardware Units)
+pub var x86KSnumDrhu: u32 = 0;
+
+// CONFIG_IOMMU only:
+/// Intel VT-d Root Entry Table
+pub var x86KSvtdRootTable: if (config.iommu) [*]@import("hardware").vtd_rte_t else void = undefined;
+pub var x86KSnumIOPTLevels: u32 = 0;
+pub var x86KSnumIODomainIDBits: u32 = 0;
+pub var x86KSFirstValidIODomain: u32 = 0;
+
 // ---- other x86 state ----
 
 pub var x86KSASIDTable: [st.nASIDPools]?*st.asid_pool_t = @splat(null);

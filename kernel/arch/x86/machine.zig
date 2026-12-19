@@ -8,7 +8,9 @@
 //
 // Single-instruction helpers: port I/O, MSRs, CPUID, control registers.
 
+const std = @import("std");
 const config = @import("config");
+const statedata = @import("model/statedata.zig");
 
 pub const word_t = u64;
 
@@ -313,6 +315,27 @@ pub inline fn arch_pause() void {
 
 pub inline fn swapgs() void {
     asm volatile ("swapgs" ::: .{ .memory = true });
+}
+
+/// include/arch/x86/arch/machine/hardware.h
+pub inline fn flushCacheLine(vaddr: u64) void {
+    asm volatile ("clflush (%[vaddr])"
+        :
+        : [vaddr] "r" (vaddr),
+        : .{ .memory = true });
+}
+
+/// src/arch/x86/machine/hardware.c
+pub fn flushCacheRange(vaddr: u64, size_bits: u6) void {
+    const size = @as(u64, 1) << size_bits;
+    const line = @as(u64, 1) << @intCast(statedata.x86KScacheLineSizeBits);
+    std.debug.assert(vaddr & (size - 1) == 0);
+
+    x86_mfence();
+
+    var v = vaddr & ~(line - 1);
+    while (v < vaddr + size) : (v += line) flushCacheLine(v);
+    x86_mfence();
 }
 
 pub inline fn halt_instr() void {

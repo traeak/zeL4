@@ -37,6 +37,11 @@ pub const KERNEL_ELF_BASE_OFFSET: t.word_t = KERNEL_ELF_BASE - KERNEL_ELF_PADDR_
 pub const PPTR_APIC: t.pptr_t = KDEV_BASE;
 pub const PPTR_IOAPIC_START: t.pptr_t = PPTR_APIC + t.BIT(t.PAGE_BITS);
 pub const PPTR_DRHU_START: t.pptr_t = PPTR_IOAPIC_START + t.BIT(t.PAGE_BITS) * config.max_num_ioapic;
+/// Upstream's MAX_NUM_DRHU is the number of pages from PPTR_DRHU_START to the
+/// top of the address space (262142), which makes boot_state and the list of
+/// reserved regions 6 MiB. map_kernel_window_devices has one page table for
+/// the devices and fails when it is full, so this is as many as can work.
+pub const MAX_NUM_DRHU = if (config.iommu) t.BIT(t.PT_INDEX_BITS) - 1 - config.max_num_ioapic - 1 else 0;
 
 pub const PIC_IRQ_LINES = 16;
 pub const IOAPIC_IRQ_LINES = 240;

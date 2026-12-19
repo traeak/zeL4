@@ -36,6 +36,7 @@ tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 s
 tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's
 tools/fbcon-check             decodes a screenshot of zeL4's framebuffer console against the serial log
+tools/dmar                    writes ACPI DMAR tables for QEMU (test-bootlog-iommu)
 tools/sel4test-diff           compares sel4test results test by test
 tools/ipcbench-report         tabulates the IPC benchmark's output
 tools/ref                     reference kernel and sel4test fetch and build scripts;
@@ -61,6 +62,7 @@ user/                         root tasks: stub, bidump, tests (and races), rt, h
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-ref-smp` | M8: each root task of the SMP configuration on the SMP reference kernel (`.ref/build-smp`, `zig build ref-smp`), four CPU models, `-smp` 2, 4 and 8 |
 | `zig build test-ref-iommu` | M9: each root task of the IOMMU configuration on the IOMMU reference kernel (`.ref/build-iommu`, `zig build ref-iommu`), four CPU models, with and without QEMU's `intel-iommu` |
+| `zig build test-bootlog-iommu` | M9: the IOMMU kernel's output equals the IOMMU reference's, boot to halt, without an IOMMU, with `intel-iommu`, and with extra DMAR tables (`tools/dmar`) |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-races-smp` | M8: races between cores that zeL4 fixes and the reference has (`user/tests/races.zig`), on zeL4 only, at `-smp` 2, 4 and 8 |
@@ -116,9 +118,11 @@ demand.
   `smp_files` are compiled for it alone. Where zeL4 fixes an upstream race, a
   comment starting `zeL4:` says so, and `PLAN.md` has the evidence.
 - **IOMMU** is a third configuration (`-iommu` names; one core,
-  `CONFIG_IOMMU`), in progress (M9): so far the generated code, libsel4 and
-  root tasks, not the kernel.
-- **Not ported** (fail loudly where reachable): MCS, VT-x, IOMMU,
+  `CONFIG_IOMMU`), in progress (M9). Code only it uses sits behind
+  `config.iommu`; the files in `kernel.zig`'s `iommu_files` are compiled for
+  it alone. So far the kernel finds and enables Intel VT-d; operations on
+  IOSpace and I/O page table caps panic (`iospace.zig`).
+- **Not ported** (fail loudly where reachable): MCS, VT-x, AMD-Vi,
   capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
 
 ## Tests that compare with the reference

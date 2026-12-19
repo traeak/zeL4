@@ -40,6 +40,8 @@ pub const seL4_NumASIDPoolsBits = 3;
 pub const seL4_ASIDPoolBits = 12;
 pub const seL4_ASIDPoolIndexBits = 9;
 pub const seL4_IOPageTableBits = 12;
+pub const seL4_IOPageTableIndexBits = 9;
+pub const seL4_IOPageTableEntryBits = 3;
 pub const seL4_MinUntypedBits = 4;
 pub const seL4_MaxUntypedBits = 47;
 pub const seL4_IPCBufferSizeBits = 10;
@@ -214,7 +216,7 @@ pub const seL4_UserException_Code = 4;
 pub const seL4_UserException_Length = 5;
 
 // ---- object types (libsel4 sel4/objecttype.h, x86_64 sel4_arch and x86
-// arch objecttype.h; non-MCS, huge pages, no IOMMU or VT-x) ----
+// arch objecttype.h; non-MCS, huge pages, no VT-x) ----
 
 pub const seL4_UntypedObject = 0;
 pub const seL4_TCBObject = 1;
@@ -230,8 +232,8 @@ pub const seL4_X86_4K = seL4_ModeObjectTypeCount;
 pub const seL4_X86_LargePageObject = 9;
 pub const seL4_X86_PageTableObject = 10;
 pub const seL4_X86_PageDirectoryObject = 11;
-pub const seL4_ObjectTypeCount = 12;
-pub const seL4_X86_IOPageTableObject = 0xffffff;
+pub const seL4_ObjectTypeCount = if (config.iommu) 13 else 12;
+pub const seL4_X86_IOPageTableObject = if (config.iommu) 12 else 0xffffff;
 pub const seL4_X86_VCPUObject = 0xfffffe;
 pub const seL4_X86_EPTPML4Object = 0xfffffd;
 pub const seL4_X86_EPTPDPTObject = 0xfffffc;
@@ -239,8 +241,8 @@ pub const seL4_X86_EPTPDObject = 0xfffffb;
 pub const seL4_X86_EPTPTObject = 0xfffffa;
 
 comptime {
-    if (!config.huge_page or config.iommu or config.vtx or config.kernel_mcs)
-        @compileError("object type numbering assumes huge pages, no IOMMU/VT-x/MCS");
+    if (!config.huge_page or config.vtx or config.kernel_mcs)
+        @compileError("object type numbering assumes huge pages, no VT-x/MCS");
 }
 
 // ---- message limits (sel4/constants.h) ----

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // x86_64 cap and object operations. Ported from seL4
-// src/arch/x86/64/object/objecttype.c (no IOMMU or VT-x caps):
+// src/arch/x86/64/object/objecttype.c (no VT-x caps):
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 
 const std = @import("std");
@@ -13,6 +13,7 @@ const sel4 = @import("../../../../api/sel4.zig");
 const f = @import("../../../../api/failures.zig");
 const objecttype = @import("../../../../object/objecttype.zig");
 const vspace = @import("../../kernel/vspace.zig");
+const iospace = @import("../../object/iospace.zig");
 
 const cap_t = st.cap_t;
 const cte_t = st.cte_t;
@@ -21,7 +22,7 @@ const deriveCap_ret_t = objecttype.deriveCap_ret_t;
 const finaliseCap_ret_t = objecttype.finaliseCap_ret_t;
 
 comptime {
-    if (config.vtx or config.iommu) @compileError("VT-x and IOMMU caps are not ported");
+    if (config.vtx) @compileError("VT-x caps are not ported");
 }
 
 pub fn Arch_isFrameType(type_: t.word_t) bool {
@@ -90,7 +91,8 @@ pub fn Mode_finaliseCap(cap: cap_t, final: bool) finaliseCap_ret_t {
         .frame_cap => {
             if (cap.frame_cap_get_capFMappedASID() != 0) {
                 switch (cap.frame_cap_get_capFMapType()) {
-                    // X86_MappingEPT needs CONFIG_VTX, X86_MappingIOSpace CONFIG_IOMMU.
+                    // X86_MappingEPT needs CONFIG_VTX.
+                    st.X86_MappingIOSpace => if (config.iommu) iospace.unmapIOPage(cap) else @panic("Invalid map type"),
                     st.X86_MappingVSpace => vspace.unmapPage(
                         cap.frame_cap_get_capFSize(),
                         cap.frame_cap_get_capFMappedASID(),
@@ -136,6 +138,15 @@ pub fn Mode_getObjectSize(t_: t.word_t) t.word_t {
 
 pub fn Mode_createObject(t_: t.word_t, regionBase: t.pptr_t, userSize: t.word_t, deviceMemory: bool) cap_t {
     _ = userSize;
+    if (config.iommu) {
+        if (t_ == sel4.seL4_X86_IOPageTableObject) return cap_t.io_page_table_cap_new(
+            0, // capIOPTIsMapped
+            0, // capIOPTLevel
+            0, // capIOPTMappedAddress
+            st.asidInvalid, // capIOPTIOASID
+            regionBase, // capIOPTBasePtr
+        );
+    }
     switch (t_) {
         sel4.seL4_X86_4K => return cap_t.frame_cap_new(
             st.asidInvalid, // capFMappedASID

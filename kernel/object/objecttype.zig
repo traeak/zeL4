@@ -38,7 +38,7 @@ const notification_t = s.notification_t;
 
 comptime {
     if (config.kernel_mcs) @compileError("MCS is not ported");
-    if (config.vtx or config.iommu) @compileError("VT-x and IOMMU caps are not ported");
+    if (config.vtx) @compileError("VT-x caps are not ported");
 }
 
 // ---- include/object/cap.h ----

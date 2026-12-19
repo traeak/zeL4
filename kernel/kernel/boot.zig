@@ -28,9 +28,8 @@ comptime {
 }
 
 pub const MAX_NUM_FREEMEM_REG = 16;
-/// Upstream: MAX_NUM_FREEMEM_REG + CONFIG_MAX_NUM_IOAPIC + MAX_NUM_DRHU + 2.
-/// MAX_NUM_DRHU is 0 here (no IOMMU support yet).
-pub const MAX_NUM_RESV_REG = MAX_NUM_FREEMEM_REG + config.max_num_ioapic + 0 + 2;
+/// hw.MAX_NUM_DRHU is 0 without CONFIG_IOMMU.
+pub const MAX_NUM_RESV_REG = MAX_NUM_FREEMEM_REG + config.max_num_ioapic + hw.MAX_NUM_DRHU + 2;
 
 const REG_EMPTY: t.region_t = .{ .start = 0, .end = 0 };
 

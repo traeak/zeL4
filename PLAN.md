@@ -1803,7 +1803,7 @@ then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
 on each IOMMU.*
 
-*Status: in progress (started 2026-12-18); steps 0 and 1 done.* Upstream
+*Status: in progress (started 2026-12-18); steps 0 to 2 done.* Upstream
 supports VT-d only: `src/plat/pc99/machine/intel-vtd.c` (552 lines: root
 and context tables, reserved regions, enabling, fault reports),
 `src/arch/x86/object/iospace.c` (519: the IOSpace and I/O page table caps,
@@ -1815,7 +1815,7 @@ Order (agreed 2026-12-19): VT-d before AMD-Vi, the reverse of the
 paragraph above. Nothing exists to compare AMD-Vi with, while VT-d has the
 reference kernel and sel4test's IOPT tests, and its caps and invocations
 are the interface AMD-Vi goes behind. Porting it first means that AMD-Vi
-starts with that interface already checked. 
+starts with that interface already checked.
 
 Steps:
 0. **IOMMU reference configuration.** *Done (2026-12-18).*
@@ -1877,14 +1877,60 @@ Steps:
      sel4test steps with them. Not rerun, as they use neither file:
      `test-sel4test`, `test-sel4test-smp` and `test-races-smp`, which
      passed in the full matrix.
-2. **VT-d boot.** The DMAR scan, the register windows in the kernel's
-   device mapping (beside the framebuffer console's), `intel-vtd.c`, and
-   the zeL4 kernel of this configuration. *Check: boot log equal to the
-   reference's without an IOMMU, with `intel-iommu`, and with
-   `disable_iommu`.* QEMU reports no reserved regions (RMRR), so that path
-   will be untested.
-3. **IOSpace and I/O page table caps.** `iospace.c` and the branches in
-   `objecttype.c`, `vspace.c` and `capdl.c`; new cases in
+2. **VT-d boot.** *Done (2026-12-19).*
+   - The DMAR scan (`acpi.zig`), the IOMMUs' register windows in the
+     kernel's device page table, `plat/pc99/intel-vtd.zig`, `pci.zig`,
+     the IOSpace cap in the bootinfo, and the zeL4 kernel of this
+     configuration (`zig build kernel-iommu`, `zel4-kernel-iommu`).
+   - The short `CONFIG_IOMMU` branches for the new caps and object type
+     (`structures.zig`, both `objecttype.zig`, `vspace.zig`) were planned
+     for step 3 and are ported here, since this kernel already hands out an
+     IOSpace cap and accepts type 12. What they call is in
+     `arch/x86/object/iospace.zig`, where everything but the boot part and
+     `decodeX86IOSpaceInvocation` panics with a message naming step 3: a
+     root task that maps an I/O page table or a page for I/O, or deletes the
+     last copy of such a cap, stops this kernel.
+   - `zig build test-bootlog-iommu` compares zeL4 with the reference, boot
+     to halt: each root task without an IOMMU and with `intel-iommu`, and
+     `bidump` on the three other CPU models, with `disable_iommu`,
+     `amd-iommu`, 39-bit addresses, and extra DMAR tables. With
+     `caching-mode=on`, which the kernel refuses, the logs are compared up
+     to the reason.
+   - Reserved regions (RMRRs) are tested after all. QEMU's table has none,
+     but `-acpitable` adds a second DMAR table, which both kernels read:
+     `tools/dmar` writes ones with a region, a region shared by three
+     devices, too many regions, and each kind of entry the kernel refuses
+     or ignores.
+   - Tables and registers, compared once by hand: both kernels put the VT-d
+     tables at the same addresses, and in QEMU the memory from the root
+     table on (300 pages) and the IOMMU's first 128 bytes of registers are
+     identical, with no region, one, and the shared one. The logs alone do
+     not show what is in the tables.
+   - Planted, each caught by the cases meant for it: the right page table
+     count instead of upstream's (below), the register window not reserved,
+     a wrong `numIOPTLevels`, a null IOSpace cap (`tests`),
+     `disable_iommu` ignored, one region too few, caching mode accepted, a
+     device behind a bridge accepted, and a region's last device skipped.
+   - Upstream bug, kept: `vtd_get_n_paging` passes `get_n_paging` the
+     number of address bits a table level leaves over, not the number it
+     covers. With three levels it reserves about 1 KiB of page tables per
+     byte of reserved region: 4102 unused tables (16 MiB) for a 16 KiB
+     region, which the kernel reports as "internal book keeping error", and
+     a 4 MiB region stops the boot with 512 MiB of memory. zeL4 does the
+     same, so that the logs can be compared. It would matter on an Intel
+     machine whose firmware reserves memory for its graphics.
+   - Differences from upstream: `MAX_NUM_DRHU` is the number of register
+     windows that fit the device page table, not 262142 (6 MiB of kernel
+     image); a region that reaches the last page below 4 GiB ends, where
+     upstream's 32-bit address wraps and loops; a DMAR entry of length 0
+     ends the scan, where upstream loops.
+   - The full matrix, with `test-bootlog-iommu` added, passes (13, 15, 26,
+     46 min; 919 steps each).
+   - Not tested: a fault report (nothing does DMA until step 4), more than
+     one IOMMU, two page table levels or more than three, and booting this
+     configuration through GRUB.
+3. **IOSpace and I/O page table caps.** `iospace.c`, whose
+   callers are in place since step 2; new cases in
    `user/tests`; sel4test's IOPT tests (an `iommu` mode in
    `sel4test-build.sh`).
 4. **DMA test.** A root task that drives QEMU's `edu` device (written

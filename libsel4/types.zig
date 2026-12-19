@@ -29,10 +29,10 @@ const config = @import("sel4_config");
 
 /// Non-MCS, x86_64 pc99, CONFIG_SYSCALL (the `syscall` instruction),
 /// CONFIG_HUGE_PAGE, CONFIG_HAVE_FPU, CONFIG_DEBUG_BUILD and CONFIG_PRINTING
-/// on; no IOMMU, VT-x, benchmarks, hardware debug API or
+/// on; no VT-x, benchmarks, hardware debug API or
 /// CONFIG_KERNEL_INVOCATION_REPORT_ERROR_IPC; one core or, in the SMP
-/// configuration (M8), several. These are the values the headers below
-/// depend on.
+/// configuration (M8), several; CONFIG_IOMMU in the IOMMU configuration
+/// (M9). These are the values the headers below depend on.
 pub const CONFIG_NUM_PRIORITIES = config.num_priorities;
 pub const CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS = config.max_num_bootinfo_untyped_caps;
 pub const CONFIG_RETYPE_FAN_OUT_LIMIT = config.retype_fan_out_limit;
@@ -42,6 +42,7 @@ pub const CONFIG_MAX_NUM_NODES = config.max_num_nodes;
 pub const CONFIG_NUM_DOMAINS = config.num_domains;
 pub const CONFIG_NUM_DOMAIN_SCHEDULES = config.num_domain_schedules;
 pub const CONFIG_ENABLE_SMP_SUPPORT = config.enable_smp_support;
+pub const CONFIG_IOMMU = config.iommu;
 
 // ---- simple_types.h ------------------------------------------------------
 
@@ -213,17 +214,18 @@ pub const seL4_X64_HugePageObject: seL4_seL4ArchObjectType = seL4_NonArchObjectT
 pub const seL4_ModeObjectTypeCount: seL4_seL4ArchObjectType = seL4_NonArchObjectTypeCount + 3;
 pub const seL4_IA32_PDPTObject = seL4_X86_PDPTObject;
 
-/// enum _object (no CONFIG_IOMMU, no CONFIG_VTX).
+/// enum _object (no CONFIG_VTX).
 pub const seL4_ArchObjectType = c_uint;
 pub const seL4_X86_4K: seL4_ArchObjectType = seL4_ModeObjectTypeCount;
 pub const seL4_X86_LargePageObject: seL4_ArchObjectType = seL4_ModeObjectTypeCount + 1;
 pub const seL4_X86_PageTableObject: seL4_ArchObjectType = seL4_ModeObjectTypeCount + 2;
 pub const seL4_X86_PageDirectoryObject: seL4_ArchObjectType = seL4_ModeObjectTypeCount + 3;
-pub const seL4_ObjectTypeCount: seL4_ArchObjectType = seL4_ModeObjectTypeCount + 4;
+/// Only with CONFIG_IOMMU; without it C has a macro out of the enum's range.
+pub const seL4_X86_IOPageTableObject = if (CONFIG_IOMMU) @as(seL4_ArchObjectType, seL4_ModeObjectTypeCount + 4) else 0xffffff;
+pub const seL4_ObjectTypeCount: seL4_ArchObjectType = seL4_ModeObjectTypeCount + if (CONFIG_IOMMU) 5 else 4;
 pub const object_t = seL4_Word;
 
-/// Object types absent from this configuration.
-pub const seL4_X86_IOPageTableObject = 0xffffff;
+/// Object types absent from every configuration.
 pub const seL4_X86_VCPUObject = 0xfffffe;
 pub const seL4_X86_EPTPML4Object = 0xfffffd;
 pub const seL4_X86_EPTPDPTObject = 0xfffffc;
@@ -427,6 +429,9 @@ pub const SEL4_MAPPING_LOOKUP_NO_EPTPT = 21;
 pub const seL4_MessageInfo_t = shared.seL4_MessageInfo_t;
 pub const seL4_CapRights_t = shared.seL4_CapRights_t;
 pub const seL4_CNode_CapData_t = shared.seL4_CNode_CapData_t;
+/// The badge that makes an IOSpace cap for one PCI device from the master
+/// cap (seL4_CapIOSpace). Only with CONFIG_IOMMU.
+pub const seL4_X86_IOSpace_CapData_t = if (CONFIG_IOMMU) arch.seL4_X86_IOSpace_CapData_t else void;
 pub const seL4_Fault_t = arch.seL4_Fault_t;
 pub const seL4_Fault_tag_t = arch.seL4_Fault_tag_t;
 

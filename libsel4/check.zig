@@ -30,6 +30,11 @@ const zig_only = [_][]const u8{
     // The build's SMP flag as a bool (sys.zig selects on it); C's autoconf
     // defines it only when set.
     "CONFIG_ENABLE_SMP_SUPPORT",
+    // The same, for the object numbering.
+    "CONFIG_IOMMU",
+    // In C only with CONFIG_IOMMU; void in types.zig without it, which the
+    // type comparison rejects if C has it.
+    "seL4_X86_IOSpace_CapData_t",
 };
 
 /// seL4_*/SEL4_* declarations of the C headers types.zig leaves out.
@@ -43,6 +48,7 @@ const c_only = [_][]const u8{
     "seL4_Fault",
     "seL4_Fault_tag",
     "seL4_CNode_CapData",
+    "seL4_X86_IOSpace_CapData",
     "seL4_CapRights",
     "seL4_MessageInfo",
     "seL4_IPCBuffer_",
@@ -91,6 +97,7 @@ const bitfield_fn_prefixes = [_][]const u8{
     "seL4_MessageInfo_",
     "seL4_CapRights_",
     "seL4_CNode_CapData_",
+    "seL4_X86_IOSpace_CapData_",
 };
 
 /// C declarations without the seL4_/SEL4_ prefix that types.zig covers.

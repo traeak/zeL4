@@ -123,12 +123,14 @@ pub fn build(b: *std.Build) void {
 
     // ---- configurations ---------------------------------------------------
     // up: one core, the default; every step without "smp" in its name uses
-    // it. smp: M8's four-core configuration (build/config.zig). Each has its
+    // it. smp: M8's four-core configuration; iommu: M9's, one core with
+    // CONFIG_IOMMU (build/config.zig). Each has its
     // own generated code (bitfields, syscall numbers and invocation labels:
     // the SMP configuration adds TCBSetAffinity, which shifts every later
     // label), libsel4 and root tasks; see configure().
     const up = configure(b, bfgen, idlgen, kconfig, user_target, optimize, "");
     const smp = configure(b, bfgen, idlgen, zconfig.smp, user_target, optimize, "-smp");
+    const iommu = configure(b, bfgen, idlgen, zconfig.iommu, user_target, optimize, "-iommu");
     // Installed for reading: kernel code is written against these names.
     for (zconfig.bitfields, 0..) |bf, i| b.getInstallStep().dependOn(&b.addInstallFile(up.bitfield_zig[i], b.fmt("gen/{s}.zig", .{bf.name})).step);
     b.getInstallStep().dependOn(&b.addInstallFile(up.api_zig, "gen/api.zig").step);
@@ -141,7 +143,7 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests }) |task| b.getInstallStep().dependOn(&task.step);
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -215,11 +217,22 @@ pub fn build(b: *std.Build) void {
     ref_smp_k32.addFileArg(b.path(".ref/build-smp/kernel.elf"));
     const ref_smp_kernel32 = ref_smp_k32.addOutputFileArg("ref-smp-kernel32.elf");
 
+    // The IOMMU configuration's reference (M9): .ref/build-iommu, with its
+    // generator oracles in .ref/oracle-iommu.
+    const ref_iommu_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "iommu" });
+    ref_iommu_build.has_side_effects = true;
+    b.step("ref-iommu", "Build the upstream C seL4 kernel in the IOMMU configuration (M9)").dependOn(&ref_iommu_build.step);
+    const ref_iommu_k32 = b.addRunArtifact(elf32);
+    ref_iommu_k32.step.dependOn(&ref_iommu_build.step);
+    ref_iommu_k32.addFileArg(b.path(".ref/build-iommu/kernel.elf"));
+    const ref_iommu_kernel32 = ref_iommu_k32.addOutputFileArg("ref-iommu-kernel32.elf");
+
     // What the generator checks compare each configuration with.
-    const GenCheck = struct { tag: []const u8, c: *const Configured, ref: []const u8, oracle: []const u8, ref_step: *std.Build.Step };
+    const GenCheck = struct { tag: []const u8, suffix: []const u8, c: *const Configured, ref: []const u8, oracle: []const u8, ref_step: *std.Build.Step };
     const gen_checks = [_]GenCheck{
-        .{ .tag = "", .c = &up, .ref = ".ref/build", .oracle = ".ref/oracle", .ref_step = &ref_build.step },
-        .{ .tag = " smp", .c = &smp, .ref = ".ref/build-smp", .oracle = ".ref/oracle-smp", .ref_step = &ref_smp_build.step },
+        .{ .tag = "", .suffix = "", .c = &up, .ref = ".ref/build", .oracle = ".ref/oracle", .ref_step = &ref_build.step },
+        .{ .tag = " smp", .suffix = "-smp", .c = &smp, .ref = ".ref/build-smp", .oracle = ".ref/oracle-smp", .ref_step = &ref_smp_build.step },
+        .{ .tag = " iommu", .suffix = "-iommu", .c = &iommu, .ref = ".ref/build-iommu", .oracle = ".ref/oracle-iommu", .ref_step = &ref_iommu_build.step },
     };
 
     // ---- QEMU -------------------------------------------------------------
@@ -278,6 +291,18 @@ pub fn build(b: *std.Build) void {
         };
     }
 
+    // M9: the IOMMU configuration's root tasks on its reference, without an
+    // IOMMU and with QEMU's VT-d (no interrupt remapping, which the kernel
+    // does not use).
+    const test_ref_iommu = b.step("test-ref-iommu", "Boot the IOMMU reference kernel with each IOMMU-configuration root task on each baseline CPU model, with and without QEMU's intel-iommu (M9)");
+    {
+        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello };
+        for (cpus) |cpu| for (checks, iommu_tasks) |c, task| {
+            test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
+            test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
+        };
+    }
+
     // ---- reference comparisons (need `zig build ref`, run as a dependency) ---
     const test_bfgen = b.step("test-bfgen", "Check bfgen against upstream bitfield_gen.py on random inputs");
     for (gen_checks) |gk| for (zconfig.bitfields) |bf| {
@@ -301,7 +326,7 @@ pub fn build(b: *std.Build) void {
             tc.addIncludePath(b.path("tools/bfgen/shim"));
 
             const t = b.addTest(.{
-                .name = b.fmt("bfgen-{s}{s}", .{ oracle, if (gk.tag.len == 0) "" else "-smp" }),
+                .name = b.fmt("bfgen-{s}{s}", .{ oracle, gk.suffix }),
                 .root_module = b.createModule(.{
                     .root_source_file = test_zig,
                     .target = host,
@@ -330,7 +355,7 @@ pub fn build(b: *std.Build) void {
         tc.addIncludePath(b.path(b.fmt("{s}/gen_config", .{gk.ref})));
         tc.addIncludePath(b.path(b.fmt("{s}/gen_headers", .{gk.ref})));
         const t = b.addTest(.{
-            .name = b.fmt("idlgen{s}", .{if (gk.tag.len == 0) "" else "-smp"}),
+            .name = b.fmt("idlgen{s}", .{gk.suffix}),
             .root_module = b.createModule(.{
                 .root_source_file = test_zig,
                 .target = host,
@@ -1064,7 +1089,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "include", "arch_include/x86", "sel4_arch_include/x86_64", "sel4_plat_include/pc99", "mode_include/64" }) |dir|
             tc.addIncludePath(.{ .cwd_relative = b.fmt("{s}/libsel4/{s}", .{ sel4_src, dir }) });
         const t = b.addTest(.{
-            .name = b.fmt("libsel4{s}", .{if (gk.tag.len == 0) "" else "-smp"}),
+            .name = b.fmt("libsel4{s}", .{gk.suffix}),
             .root_module = b.createModule(.{
                 .root_source_file = b.path("libsel4/check.zig"),
                 .target = host,
@@ -1125,7 +1150,7 @@ pub fn build(b: *std.Build) void {
             \\
         );
         const obj = b.addObject(.{
-            .name = b.fmt("libsel4-codegen{s}", .{if (gk.tag.len == 0) "" else "-smp"}),
+            .name = b.fmt("libsel4-codegen{s}", .{gk.suffix}),
             .root_module = b.createModule(.{
                 .root_source_file = codegen_src,
                 .target = user_target,
@@ -1137,7 +1162,7 @@ pub fn build(b: *std.Build) void {
             .use_llvm = true,
         });
         // Depending on the emitted object makes the step generate code.
-        const codegen = b.addInstallFile(obj.getEmittedBin(), b.fmt("libsel4-codegen{s}.o", .{if (gk.tag.len == 0) "" else "-smp"}));
+        const codegen = b.addInstallFile(obj.getEmittedBin(), b.fmt("libsel4-codegen{s}.o", .{gk.suffix}));
         b.getInstallStep().dependOn(&codegen.step);
         test_libsel4.dependOn(&codegen.step);
     }
@@ -1182,7 +1207,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{
-            .name = b.fmt("stubs{s}", .{if (gk.tag.len == 0) "" else "-smp"}),
+            .name = b.fmt("stubs{s}", .{gk.suffix}),
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/idlgen/stubs_test.zig"),
                 .target = host,
@@ -1267,7 +1292,7 @@ pub fn build(b: *std.Build) void {
     // The source directories are not tracked as inputs, so always run.
     cmpcheck_run.has_side_effects = true;
     for ([_][]const u8{ "build.zig", "build", "kernel", "libsel4", "user", "tools" }) |p| cmpcheck_run.addArg(p);
-    for ([_]*const Configured{ &up, &smp }) |c| {
+    for ([_]*const Configured{ &up, &smp, &iommu }) |c| {
         for (c.bitfield_zig) |p| cmpcheck_run.addFileArg(p);
         cmpcheck_run.addFileArg(c.api_zig);
         cmpcheck_run.addFileArg(c.client_zig);

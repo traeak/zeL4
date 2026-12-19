@@ -37,6 +37,7 @@ pub const Config = struct {
 
     // x86 features.
     iommu: bool = false,
+    max_rmrr_entries: u32 = 1,
     vtx: bool = false,
     x86_64_vtx_64bit_guests: bool = false,
     kernel_x86_dangerous_msr: bool = false,
@@ -142,6 +143,14 @@ pub const smp: Config = .{
     .max_num_nodes = 4,
     .num_domains = 1,
     .num_domain_schedules = 2,
+};
+
+/// M9's IOMMU configuration: one core with CONFIG_IOMMU, which adds the
+/// IOSpace and I/O page table caps, an object type and three invocations.
+/// Checked against .ref/build-iommu (tools/ref/build.sh iommu).
+pub const iommu: Config = .{
+    .iommu = true,
+    .max_rmrr_entries = 32,
 };
 
 fn upper(comptime s: []const u8) []const u8 {

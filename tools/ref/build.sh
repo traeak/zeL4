@@ -17,7 +17,10 @@
 # scheduling domain, so CONFIG_NUM_DOMAINS=1) in <out-dir>/build-smp, with
 # its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8). With
 # "patched-smp", "patched" and "smp" together, in <out-dir>/build-patched-smp,
-# and with "patched-fb-smp", "patched-fb" and "smp", in build-patched-fb-smp;
+# and with "patched-fb-smp", "patched-fb" and "smp", in build-patched-fb-smp.
+# With "iommu", the unpatched source with VT-d (CONFIG_IOMMU) in
+# <out-dir>/build-iommu, its generator oracles in <out-dir>/oracle-iommu
+# (PLAN.md, M9);
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -30,6 +33,7 @@ debug=ON
 fastpath=OFF
 nodes=1
 domains=16
+iommu=OFF
 oracle="$out/oracle"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -69,6 +73,10 @@ elif [ "$variant" = smp ]; then
     domains=1
     build="$out/build-smp"
     oracle="$out/oracle-smp"
+elif [ "$variant" = iommu ]; then
+    iommu=ON
+    build="$out/build-iommu"
+    oracle="$out/oracle-iommu"
 elif [ -n "$variant" ]; then
     echo "build.sh: unknown variant '$variant'" >&2
     exit 2
@@ -94,7 +102,7 @@ cmake -S "$src" -B "$build" -G Ninja \
         -DKernelFSGSBase=inst \
         -DKernelSupportPCID=OFF \
         -DKernelSkimWindow=OFF \
-        -DKernelIOMMU=OFF \
+        -DKernelIOMMU=$iommu \
         -DKernelMaxNumNodes=$nodes \
         -DKernelNumDomains=$domains \
         -DKernelRootCNodeSizeBits=13 \
@@ -116,7 +124,7 @@ ninja -C "$build" kernel.elf \
     libsel4/include/interfaces/sel4_client.h >/dev/null
 
 # The generator oracles come from the unpatched build only.
-[ -n "$variant" ] && [ "$variant" != smp ] && exit 0
+[ -n "$variant" ] && [ "$variant" != smp ] && [ "$variant" != iommu ] && exit 0
 
 # Oracles for zeL4's generators, in <out-dir>/oracle: unpruned bitfield headers
 # (the kernel build prunes unused accessors), the preprocessed .bf inputs, and

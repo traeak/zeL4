@@ -1742,7 +1742,9 @@ Steps:
      draws only what core 0 prints fails exactly zeL4's 4-core tests entry.
    - `test-sel4test-smp-pit-grub` (in `test-grub`): sel4test on four cores
      with the PIT, which it uses on this machine (32-bit HPET): 130 tests
-     agree, all passing.
+     agree, all passing. Not on every run: see M9 step 1 for how often
+     sel4test fails on each kernel, and for a failure of `MULTICORE0005`
+     on zeL4 that is not explained.
    - The full matrix passes with these steps (12.7, 11.7, 40.6, 21.5 min).
    - Running it: copy the stick again as in M7 step 6. Firmware as in the
      runs that worked: Secure Boot off, Above 4G Decoding and Resizable BAR
@@ -1800,6 +1802,117 @@ Steps:
 then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
 on each IOMMU.*
+
+*Status: in progress (started 2026-12-18); steps 0 and 1 done.* Upstream
+supports VT-d only: `src/plat/pc99/machine/intel-vtd.c` (552 lines: root
+and context tables, reserved regions, enabling, fault reports),
+`src/arch/x86/object/iospace.c` (519: the IOSpace and I/O page table caps,
+`X86PageMapIO`), the DMAR scan in `acpi.c`, and small `CONFIG_IOMMU`
+branches in `boot.c`, `boot_sys.c`, `vspace.c`, `objecttype.c`,
+`interrupt.c`, `statedata.c` and `capdl.c`.
+
+Order (agreed 2026-12-19): VT-d before AMD-Vi, the reverse of the
+paragraph above. Nothing exists to compare AMD-Vi with, while VT-d has the
+reference kernel and sel4test's IOPT tests, and its caps and invocations
+are the interface AMD-Vi goes behind. Porting it first means that AMD-Vi
+starts with that interface already checked. 
+
+Steps:
+0. **IOMMU reference configuration.** *Done (2026-12-18).*
+   `tools/ref/build.sh iommu` builds the unpatched source with
+   `KernelIOMMU=ON` into `.ref/build-iommu`, generator oracles in
+   `.ref/oracle-iommu`. Its config differs from the default one only in
+   `IOMMU` and `MAX_RMRR_ENTRIES` (32, from 1).
+   - With QEMU's `intel-iommu` it finds one IOMMU, uses 3 page table
+     levels (4 supported), makes 256 context tables (one per PCI bus, each
+     with a line of output) and enables translation. With `amd-iommu` or
+     none it reports 0 IOMMUs and boots on.
+   - `bidump`, `tests` and `hello` on EPYC and Skylake-Server, KVM
+     and TCG, with and without `intel-iommu`, three runs each: the
+     repeats are identical up to the last line, which is cut where
+     `qemu-check` stops QEMU. `numIOPTLevels` is 3 with it, 0 without.
+1. **The configuration in the build.** *Done (2026-12-18).*
+   - `zconfig.iommu` (one core, `CONFIG_IOMMU`) goes through
+     `configure()` like `smp`: generated code, libsel4 and root tasks
+     named `*-roottask-iommu`. The generator checks and `check-style`
+     cover it. No zeL4 kernel is built for it yet.
+   - The option adds object type 12 (the I/O page table, so
+     `seL4_ObjectTypeCount` is 13), three invocations, which shift later
+     labels, two cap types and `seL4_X86_IOSpace_CapData`. libsel4
+     takes these from the configuration, and so does `user/tests`, whose
+     "retype bad type" used 12.
+   - `zig build test-ref-iommu`: each root task on the IOMMU reference, on
+     the four CPU models, with and without `intel-iommu`.
+   - Planted, each failing only the IOMMU configuration's checks:
+     `max_rmrr_entries = 16` (`config-check`), an object count of 12
+     (`libsel4`), `X86IOPageTableUnmap` under another condition
+     (`idlgen`, `stubs`), `io_space_cap`'s tag (`bfgen`), and
+     12 as the tests' bad type (`tests` on the reference).
+   - Found by running the matrix, both older than this step:
+     - `user/tests` let the timer decide an order in three places. One
+       showed: two workers left runnable at once (ipc.zig) swapped their
+       reports, with zeL4's 1920x1080 console in Debug on the emulator,
+       failing `test-fbcon-grub` and `test-fbcon-ref-grub` (which share
+       that log). To find the others, worker 0 and then worker 1 was made
+       slow before and after every command, on the reference, and the logs
+       compared with a normal run: two queued senders could swap (ipc.zig),
+       and "after yield" needed worker 0 to finish within one timeslice
+       (threads.zig). With all three fixed no order changes, and a yield
+       that does nothing is still seen. Only workers 0 and 1 were slowed,
+       so `smp.zig`'s threads and the other workers are not covered.
+     - `test-sel4test-smp-pit-grub` fails now and then, because sel4test
+       does on either kernel: one run had zeL4 failing `MULTICORE0005`.
+       Its QEMU command repeated 80 times per kernel under KVM (half of
+       them two at a time, half six at a time, ReleaseSafe zeL4): the
+       reference passes 74 (`MULTICORE0003` fails 3 times, `SCHED0000`
+       once, and 2 runs hang in `IPC1002` and `IPC1003`), zeL4 78
+       (`MULTICORE0003` twice). `MULTICORE0003` gives another core
+       0.2 ms to fault. `MULTICORE0005`, which gives a moved thread 10 ms
+       to run on core 1, did not fail again on either kernel, so that
+       failure is not explained.
+   - The full matrix, with `test-ref-iommu` added, passes but for those two
+     failures (13, 13, 27, 48 min). After the fixes to `ipc.zig` and
+     `threads.zig`, every step that boots the `tests` root task passes in
+     all four configurations (13, 11, 24, 36 min), and `test-grub`'s
+     sel4test steps with them. Not rerun, as they use neither file:
+     `test-sel4test`, `test-sel4test-smp` and `test-races-smp`, which
+     passed in the full matrix.
+2. **VT-d boot.** The DMAR scan, the register windows in the kernel's
+   device mapping (beside the framebuffer console's), `intel-vtd.c`, and
+   the zeL4 kernel of this configuration. *Check: boot log equal to the
+   reference's without an IOMMU, with `intel-iommu`, and with
+   `disable_iommu`.* QEMU reports no reserved regions (RMRR), so that path
+   will be untested.
+3. **IOSpace and I/O page table caps.** `iospace.c` and the branches in
+   `objecttype.c`, `vspace.c` and `capdl.c`; new cases in
+   `user/tests`; sel4test's IOPT tests (an `iommu` mode in
+   `sel4test-build.sh`).
+4. **DMA test.** A root task that drives QEMU's `edu` device (written
+   from QEMU's `specs/edu` document): DMA to a mapped page arrives; DMA to
+   an unmapped address, against the page's rights, and after unmap, page
+   table delete and revoke does not, and the kernel reports the fault.
+   sel4test's IOPT tests never do DMA. The report comes by interrupt, so
+   where it lands in the log must be shown to be stable on the reference.
+   To check first, on the reference: what `edu` does when its DMA is
+   refused. QEMU's `iommu-testdev` (`specs/iommu-testdev`) is the
+   alternative: it reports each DMA's result in a register.
+5. **AMD-Vi.** IVRS scan, device table, command and event buffers, and I/O
+   page tables behind the same caps; which IOMMU to use is decided at boot
+   by the ACPI table found. *Check: step 4's root task prints the same on
+   zeL4 with `amd-iommu` as with `intel-iommu`, kernel lines aside.*
+   To settle first: where the contiguous device table comes from at boot;
+   how events are noticed (the interrupt is set up through PCI
+   configuration space, which the kernel does not touch today); IVRS unity
+   ranges, the counterpart of RMRRs; and whether QEMU's
+   `dma-remap` option (off by default, added for passed-through host
+   devices) matters for an emulated one.
+6. **Hardware.** The Ryzen 5 3600: enabling AMD-Vi, and mapping and
+   unmapping. It has no `edu`, so blocking a real device's DMA there
+   needs a driver for one. VT-d stays checked in QEMU only, without an
+   Intel machine.
+
+Not planned: the IOMMU together with SMP, which would be a fourth
+configuration; interrupt remapping, which upstream does not have either.
 
 **Later, as wanted:** MCS, fastpath, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests }) |task| b.getInstallStep().dependOn(&task.step);
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.? }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -319,6 +319,7 @@ pub fn build(b: *std.Build) void {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
         };
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
     }
 
     // ---- reference comparisons (need `zig build ref`, run as a dependency) ---
@@ -468,8 +469,8 @@ pub fn build(b: *std.Build) void {
     // CPU models, other intel-iommu settings, amd-iommu (which neither kernel
     // knows), and a second DMAR table (tools/dmar) with reserved regions or
     // with entries the kernels refuse; and tests with 39-bit I/O addresses and
-    // with reserved regions. Two cases stop the boot: their logs
-    // are compared up to the reason.
+    // with reserved regions; and dma, which has two of QEMU's edu devices do
+    // DMA. Two cases stop the boot: their logs are compared up to the reason.
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
     {
         const dmar = b.addExecutable(.{
@@ -511,6 +512,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vtd-aw39", .task = iommu.tests, .args = &.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } },
             .{ .name = "dmar-one", .task = iommu.tests, .args = vtd, .table = "one" },
             .{ .name = "dmar-shared", .task = iommu.tests, .args = vtd, .table = "shared" },
+            .{ .name = "vtd", .task = iommu.dma.?, .args = vtd ++ edu_devices },
+            .{ .name = "vtd-aw39", .task = iommu.dma.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ edu_devices) },
         }) catch @panic("OOM");
 
         for (cases.items) |c| {
@@ -1505,6 +1508,8 @@ const Configured = struct {
     tests: *std.Build.Step.Compile,
     /// SMP configuration only.
     races: ?*std.Build.Step.Compile,
+    /// IOMMU configuration only.
+    dma: ?*std.Build.Step.Compile,
 };
 
 /// Generate the code for a configuration and build its libsel4 and root
@@ -1611,6 +1616,8 @@ fn configure(
     const tests = userImage(b, b.fmt("tests-roottask{s}", .{suffix}), "user/tests/main.zig", user_target, optimize);
     // races: with the same modules, the checks only zeL4 passes (M8).
     const races = if (kconfig.max_num_nodes == 1) null else userImage(b, b.fmt("races-roottask{s}", .{suffix}), "user/tests/races.zig", user_target, optimize);
+    // dma: likewise, the checks with a device (M9).
+    const dma = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-roottask{s}", .{suffix}), "user/tests/dma.zig", user_target, optimize);
     const rec_sys = b.createModule(.{
         .root_source_file = b.path("user/tests/rec_sys.zig"),
         .imports = &.{
@@ -1628,7 +1635,7 @@ fn configure(
             .{ .name = "sel4_sys", .module = rec_sys },
         },
     });
-    for ([_]?*std.Build.Step.Compile{ tests, races }) |task| if (task) |tk| {
+    for ([_]?*std.Build.Step.Compile{ tests, races, dma }) |task| if (task) |tk| {
         tk.root_module.addImport("api", api_module);
         tk.root_module.addImport("sel4", libsel4.sel4);
         tk.root_module.addImport("rt", rt_module);
@@ -1651,6 +1658,7 @@ fn configure(
         .hello = hello,
         .tests = tests,
         .races = races,
+        .dma = dma,
     };
 }
 
@@ -1686,6 +1694,13 @@ fn zel4Kernel(b: *std.Build, name: []const u8, optimize: std.builtin.OptimizeMod
     kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
     return kernel;
 }
+
+/// The devices user/tests/dma.zig drives. Their DMA addresses are 28 bits
+/// wide without dma_mask.
+const edu_devices = [_][]const u8{
+    "-device", "edu,addr=5.0,dma_mask=0xffffffffffff",
+    "-device", "edu,addr=6.0,dma_mask=0xffffffffffff",
+};
 
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {
     return .{

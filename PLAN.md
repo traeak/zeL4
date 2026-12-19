@@ -1803,7 +1803,7 @@ then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
 on each IOMMU.*
 
-*Status: in progress (started 2026-12-18); steps 0 to 3 done.* Upstream
+*Status: in progress (started 2026-12-18); steps 0 to 4 done.* Upstream
 supports VT-d only: `src/plat/pc99/machine/intel-vtd.c` (552 lines: root
 and context tables, reserved regions, enabling, fault reports),
 `src/arch/x86/object/iospace.c` (519: the IOSpace and I/O page table caps,
@@ -1980,15 +1980,62 @@ Steps:
      50 min; 935 steps each).
    - Not tested: anything a device sees (step 4), and four levels, which
      the kernels use only if the IOMMU does not support three.
-4. **DMA test.** A root task that drives QEMU's `edu` device (written
-   from QEMU's `specs/edu` document): DMA to a mapped page arrives; DMA to
-   an unmapped address, against the page's rights, and after unmap, page
-   table delete and revoke does not, and the kernel reports the fault.
-   sel4test's IOPT tests never do DMA. The report comes by interrupt, so
-   where it lands in the log must be shown to be stable on the reference.
-   To check first, on the reference: what `edu` does when its DMA is
-   refused. QEMU's `iommu-testdev` (`specs/iommu-testdev`) is the
-   alternative: it reports each DMA's result in a register.
+4. **DMA test.** *Done (2026-12-19).*
+   - `user/tests/dma.zig`, a root task of its own (`dma-roottask-iommu`,
+     marker `ZEL4-DMA-OK`): finds two of QEMU's `edu` devices through PCI
+     configuration space, maps their registers, and has them read and write
+     memory. DMA to a mapped page arrives. Blocked: DMA before the device
+     has tables, to an unmapped address, to a page's physical address,
+     against the page's rights, past a page's end, after the page is
+     unmapped or its cap deleted, after its untyped is revoked, after its
+     table is unmapped or deleted, after the IOSpace cap is deleted, and to
+     the other device's page. `test-bootlog-iommu` compares it with
+     `intel-iommu`, with 48-bit and 39-bit addresses; `test-ref-iommu` runs
+     it on the reference on the four CPU models.
+   - What `edu` does when refused, on the reference: the transfer ends as
+     usual, a write changes nothing, and a read gives the device zeros.
+     `iommu-testdev` would not do: only its writes go through the IOMMU.
+   - The kernel's report comes out before the root task sees the transfer
+     end. On the reference, the task's output is the same in 44 runs (four
+     CPU models; 8 each under KVM, 3 each on the emulator), up to six at a
+     time.
+   - One refusal is not reported: the write-only page's read, just after a
+     write there. QEMU raises no fault for it (its trace has 33 fault
+     records in a run, and the reference prints 33 reports). With the read
+     first it is reported, so QEMU's cached translation is the likely
+     reason. The kernel drops none.
+   - Upstream behaviour, kept, now shown to matter (step 3 has the code's
+     side): the device reaches memory through entries that no cap accounts
+     for. In `dma` that memory is still the root task's own.
+     - A page unmapped, and its cap deleted, while its table is out is
+       reached by the device again once the table is mapped again.
+     - An I/O page table mapped as a page is written by the device, and its
+       entries count once it is mapped as a table. The test reaches a page
+       never mapped for the device this way; the address is the device's to
+       choose, so the code allows any physical address.
+     Checked once by hand, on both kernels: with the table out, the page's
+     untyped is revoked and made into a new page; with the table back, the
+     device reads and writes the new page. By the code it could as well be
+     a kernel object, or belong to another task; that was not tried.
+     To decide: whether zeL4 should differ. Clearing a table when it is
+     unmapped would end both, but sel4test's IOPT0011 asks for the entries
+     to be kept.
+   - Planted, against the boot log comparison. Caught: no IOTLB
+     invalidation after unmapping a page, or a table; no invalidation after
+     deleting the IOSpace cap, or of the context cache only; the report's
+     direction, address or reason wrong; the report left out; and from step
+     3, read and write swapped, the table cleared on unmap, and the table
+     width, which the logs missed before. Not caught: step 3's wrong domain
+     number, since the kernel always invalidates everything. The
+     fault record not cleared makes the kernel repeat one report without
+     end (22071 times in 12 s), and that hangs the check instead of failing
+     it: `qemu-check` looks at its deadline only when no output is waiting.
+     Not fixed.
+   - The full matrix, with `dma` in `test-bootlog-iommu` and
+     `test-ref-iommu`, passes (17, 16, 27, 42 min; 946 steps each).
+   - Not tested: several faults in one report, the fault overflow bit, a
+     device behind a bridge, and the devices without an IOMMU (the task
+     stops, as they would reach all of memory).
 5. **AMD-Vi.** IVRS scan, device table, command and event buffers, and I/O
    page tables behind the same caps; which IOMMU to use is decided at boot
    by the ACPI table found. *Check: step 4's root task prints the same on

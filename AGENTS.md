@@ -46,7 +46,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests (and races), rt, hello, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, dma), rt, hello, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -121,7 +121,8 @@ demand.
 - **IOMMU** is a third configuration (`-iommu` names; one core,
   `CONFIG_IOMMU`), in progress (M9). Code only it uses sits behind
   `config.iommu`; the files in `kernel.zig`'s `iommu_files` are compiled for
-  it alone. The kernel supports Intel VT-d; no test does DMA yet.
+  it alone. The kernel supports Intel VT-d; `user/tests/dma.zig` has QEMU's
+  `edu` devices do DMA.
 - **Not ported** (fail loudly where reachable): MCS, VT-x, AMD-Vi,
   capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
 

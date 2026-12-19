@@ -1803,7 +1803,7 @@ then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
 on each IOMMU.*
 
-*Status: in progress (started 2026-12-18); steps 0 to 2 done.* Upstream
+*Status: in progress (started 2026-12-18); steps 0 to 3 done.* Upstream
 supports VT-d only: `src/plat/pc99/machine/intel-vtd.c` (552 lines: root
 and context tables, reserved regions, enabling, fault reports),
 `src/arch/x86/object/iospace.c` (519: the IOSpace and I/O page table caps,
@@ -1929,10 +1929,57 @@ Steps:
    - Not tested: a fault report (nothing does DMA until step 4), more than
      one IOMMU, two page table levels or more than three, and booting this
      configuration through GRUB.
-3. **IOSpace and I/O page table caps.** `iospace.c`, whose
-   callers are in place since step 2; new cases in
-   `user/tests`; sel4test's IOPT tests (an `iommu` mode in
-   `sel4test-build.sh`).
+3. **IOSpace and I/O page table caps.** *Done (2026-12-19).*
+   - `arch/x86/object/iospace.zig` is complete: mapping and unmapping I/O
+     page tables and pages, and what deleting those caps and IOSpace caps
+     does. Nothing in this configuration panics as "not ported" any more.
+   - `user/tests/iommu.zig`, a new section of `tests`: the errors, minting
+     IOSpace caps, rights, a frame mapped for a device or the CPU but not
+     both, and tables, pages and IOSpace caps unmapped and deleted out of
+     order. It also prints I/O page table entries: an unmapped table keeps
+     its entries, so a last-level table mapped one level up makes the page
+     it held count as a table, which the CPU can read.
+     `test-bootlog-iommu` runs it without an IOMMU, with
+     `intel-iommu`, with 39-bit addresses, and with two of the DMAR tables
+     that have reserved regions.
+   - `zig build test-sel4test-iommu`: sel4test built for this
+     configuration (`sel4test-build.sh`, `iommu`), its six IOPT tests
+     included, which `sel4test-diff --require` makes sure of. All 133
+     tests agree. Two fail on both kernels, and neither is the kernel's
+     doing: FRAMEEXPORTS0001, because `intel-iommu` needs the `q35` machine
+     (see M6), and IOPT0008, which unmaps the fourth of its page tables
+     where there are three.
+   - Tables, compared once by hand: `tests` ends with mappings left in
+     place, and in QEMU every entry reachable from the root table is the
+     same on both kernels, with and without reserved regions. The logs show
+     page table entries only, not the root and context tables.
+   - Planted, 17 bugs. The logs catch 15. The other two (the wrong table
+     width and the wrong domain number in the context table) only show in
+     the table comparison, which is not a build step.
+   - Upstream bug, fixed here: the debug reference kernel stops on a failed
+     assertion when an I/O address has bit 47 or above set and is not
+     sign-extended, so any holder of an IOSpace cap can halt it. zeL4
+     stores the low 48 bits, as upstream's release build does
+     (`capIOAddress`). Checked by hand on both kernels; `tests` stays below
+     2^47.
+   - Upstream behaviour, kept, since sel4test's IOPT0011 asks for it: an
+     unmapped I/O page table keeps its entries, unlike a CPU page table,
+     which is cleared. So a page unmapped, or its frame deleted, while its
+     table is out is still in the table when that is mapped again, and by
+     the code a device could then reach memory that has since become
+     something else, kernel objects included. `tests` shows the entry is
+     left ("the page's entry is left"); that a device gets through is for
+     step 4 to show.
+   - Upstream behaviour, kept: one I/O page table more than there are levels
+     is accepted and goes where a page would, readable and writable by the
+     device. With the point above, a device could by the code write that
+     table's entries before it is mapped as a table. Also for step 4.
+   - Upstream behaviour, kept: with three levels, address bits above 38 are
+     ignored, so 2^39 is the same place as 0.
+   - The full matrix, with `test-sel4test-iommu` added, passes (16, 14, 29,
+     50 min; 935 steps each).
+   - Not tested: anything a device sees (step 4), and four levels, which
+     the kernels use only if the IOMMU does not support three.
 4. **DMA test.** A root task that drives QEMU's `edu` device (written
    from QEMU's `specs/edu` document): DMA to a mapped page arrives; DMA to
    an unmapped address, against the page's rights, and after unmap, page

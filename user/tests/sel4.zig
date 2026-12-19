@@ -51,6 +51,8 @@ pub const X86_4K = 8;
 pub const X86_LargePageObject = 9;
 pub const X86_PageTableObject = 10;
 pub const X86_PageDirectoryObject = 11;
+/// Only in the IOMMU configuration.
+pub const X86_IOPageTableObject = t.seL4_X86_IOPageTableObject;
 /// 12, or 13 in the IOMMU configuration, whose type 12 is the I/O page table.
 pub const ObjectTypeCount = t.seL4_ObjectTypeCount;
 

@@ -14,7 +14,10 @@
 // reported but not counted. (The summary lines' pass counts are then not
 // compared either; the per-test results cover them.)
 //
-// Usage: sel4test-diff [--flaky NAME]... <reference.log> <zel4.log>
+// A test named with --require must be among those the reference ran, so that
+// a build that leaves a configuration's tests out does not pass.
+//
+// Usage: sel4test-diff [--flaky NAME]... [--require NAME]... <reference.log> <zel4.log>
 
 const std = @import("std");
 
@@ -70,6 +73,20 @@ fn isFlaky(flaky: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Prints each test of `required` that the run lacks; returns how many.
+pub fn missing(run: Run, required: []const []const u8, log: bool) usize {
+    var n: usize = 0;
+    for (required) |name| {
+        for (run.tests) |r| {
+            if (std.mem.eql(u8, r.name, name)) break;
+        } else {
+            note(log, "{s}: required, but the reference did not run it\n", .{name});
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// Prints each difference; returns how many there were, not counting
 /// result differences in the tests named in `flaky`.
 pub fn compare(ref: Run, zel: Run, flaky: []const []const u8, log: bool) usize {
@@ -110,22 +127,26 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var flaky: std.ArrayList([]const u8) = .empty;
+    var required: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--flaky") and i + 1 < args.len) {
             i += 1;
             try flaky.append(arena, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--require") and i + 1 < args.len) {
+            i += 1;
+            try required.append(arena, args[i]);
         } else try files.append(arena, args[i]);
     }
     if (files.items.len != 2) {
-        std.debug.print("usage: sel4test-diff [--flaky NAME]... <reference.log> <zel4.log>\n", .{});
+        std.debug.print("usage: sel4test-diff [--flaky NAME]... [--require NAME]... <reference.log> <zel4.log>\n", .{});
         return 2;
     }
     const cwd = std.Io.Dir.cwd();
     const ref = try parse(arena, try cwd.readFileAlloc(init.io, files.items[0], arena, .limited(64 << 20)));
     const zel = try parse(arena, try cwd.readFileAlloc(init.io, files.items[1], arena, .limited(64 << 20)));
-    const diffs = compare(ref, zel, flaky.items, true);
+    const diffs = compare(ref, zel, flaky.items, true) + missing(ref, required.items, true);
     if (diffs != 0) {
         std.debug.print("sel4test-diff: {d} difference(s)\n", .{diffs});
         return 1;
@@ -173,6 +194,8 @@ test "compare" {
     const worse = try parse(a.allocator(), std.mem.replaceOwned(u8, a.allocator(), sample, "Test IOPORTS1000 passed", "\tError: x") catch unreachable);
     try std.testing.expect(compare(ref, worse, &.{}, false) != 0);
     try std.testing.expectEqual(0, compare(ref, worse, &.{"IOPORTS1000"}, false));
+    try std.testing.expectEqual(0, missing(ref, &.{"IOPORTS1000"}, false));
+    try std.testing.expectEqual(1, missing(ref, &.{ "IOPORTS1000", "IOPT0001" }, false));
     const cut = try parse(a.allocator(), sample[0..std.mem.indexOf(u8, sample, "Starting test 3").?]);
     try std.testing.expect(compare(ref, cut, &.{"IOPORTS1000"}, false) != 0);
 }

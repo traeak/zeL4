@@ -63,6 +63,7 @@ user/                         root tasks: stub, bidump, tests (and races), rt, h
 | `zig build test-ref-smp` | M8: each root task of the SMP configuration on the SMP reference kernel (`.ref/build-smp`, `zig build ref-smp`), four CPU models, `-smp` 2, 4 and 8 |
 | `zig build test-ref-iommu` | M9: each root task of the IOMMU configuration on the IOMMU reference kernel (`.ref/build-iommu`, `zig build ref-iommu`), four CPU models, with and without QEMU's `intel-iommu` |
 | `zig build test-bootlog-iommu` | M9: the IOMMU kernel's output equals the IOMMU reference's, boot to halt, without an IOMMU, with `intel-iommu`, and with extra DMAR tables (`tools/dmar`) |
+| `zig build test-sel4test-iommu` | M9: `test-sel4test` for the IOMMU configuration, with QEMU's `intel-iommu` |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-races-smp` | M8: races between cores that zeL4 fixes and the reference has (`user/tests/races.zig`), on zeL4 only, at `-smp` 2, 4 and 8 |
@@ -120,8 +121,7 @@ demand.
 - **IOMMU** is a third configuration (`-iommu` names; one core,
   `CONFIG_IOMMU`), in progress (M9). Code only it uses sits behind
   `config.iommu`; the files in `kernel.zig`'s `iommu_files` are compiled for
-  it alone. So far the kernel finds and enables Intel VT-d; operations on
-  IOSpace and I/O page table caps panic (`iospace.zig`).
+  it alone. The kernel supports Intel VT-d; no test does DMA yet.
 - **Not ported** (fail loudly where reachable): MCS, VT-x, AMD-Vi,
   capDL snapshots, benchmarks, hardware breakpoints, the fastpath.
 

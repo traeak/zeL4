@@ -7,25 +7,32 @@
 # every Kernel* value is given here; the resulting gen_config.json must
 # equal the reference build's, or the build fails.
 #
-# Usage: sel4test-build.sh <sel4test-tree> <ref-out-dir> [smp | <build-dir> -DX=Y...]
+# Usage: sel4test-build.sh <sel4test-tree> <ref-out-dir> [smp | iommu | <build-dir> -DX=Y...]
 # <ref-out-dir> is build.sh's output (its venv and oracle/kernel_config.json).
 # Produces <build-dir>/images/{kernel,sel4test-driver-image}-x86_64-pc99
 # (<build-dir> defaults to <sel4test-tree>/build). With "smp", the config of
 # the SMP reference (build.sh smp: four cores, one domain) in
-# <sel4test-tree>/build-smp, checked against oracle-smp. Extra -D options, for
-# experiments, override the ones below and skip the config check.
+# <sel4test-tree>/build-smp, checked against oracle-smp; with "iommu", that of
+# the IOMMU reference (build.sh iommu) in <sel4test-tree>/build-iommu, checked
+# against oracle-iommu. Extra -D options, for experiments, override the ones
+# below and skip the config check.
 set -eu
 tree=$(cd "$1" && pwd)
 ref=$(cd "$2" && pwd)
 bdir=${3:-$tree/build}
 nodes=1
 domains=16
+iommu=OFF
 oracle="$ref/oracle"
 if [ "$bdir" = smp ]; then
     bdir="$tree/build-smp"
     nodes=4
     domains=1
     oracle="$ref/oracle-smp"
+elif [ "$bdir" = iommu ]; then
+    bdir="$tree/build-iommu"
+    iommu=ON
+    oracle="$ref/oracle-iommu"
 fi
 shift 2
 [ $# -eq 0 ] || shift
@@ -64,7 +71,7 @@ cd "$bdir"
         -DKernelFSGSBase=inst \
         -DKernelSupportPCID=OFF \
         -DKernelSkimWindow=OFF \
-        -DKernelIOMMU=OFF \
+        -DKernelIOMMU=$iommu \
         -DKernelFPU=XSAVE \
         -DKernelXSave=XSAVEOPT \
         -DKernelXSaveFeatureSet=7 \

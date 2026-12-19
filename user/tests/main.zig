@@ -38,6 +38,7 @@ pub fn main(bi: *const c.BootInfo) void {
     @import("io.zig").run();
     @import("hostile.zig").run();
     if (@import("sel4").types.CONFIG_ENABLE_SMP_SUPPORT) @import("smp.zig").run();
+    if (@import("sel4").types.CONFIG_IOMMU) @import("iommu.zig").run();
 
     print("ZEL4-TESTS-END failures={d}\n", .{c.failures});
     if (c.failures == 0) print("ZEL4-TESTS-OK\n", .{});

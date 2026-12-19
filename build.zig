@@ -16,6 +16,8 @@
 //   zig build test-bootlog    zeL4's output against the reference kernel's, boot to halt (needs ref)
 //   zig build test-gen        all three of the above
 //   zig build test-sel4test   sel4test on both kernels, compared test by test (fetches sel4test)
+//   zig build test-bootlog-iommu   test-bootlog for the IOMMU configuration (M9)
+//   zig build test-sel4test-iommu  test-sel4test for the IOMMU configuration (M9)
 //   zig build ref-patched     the reference with tools/ref/patches applied (.ref/build-patched)
 //   zig build ref-patched-fb  the patched reference with tools/ref/fb-patches too (.ref/build-patched-fb;
 //                             the framebuffer console, for the test machine)
@@ -198,7 +200,7 @@ pub fn build(b: *std.Build) void {
         .api = iommu.api,
         .bitfields = &iommu.bitfields,
     });
-    const kernel_iommu_step = b.step("kernel-iommu", "Build the zeL4 kernel of the IOMMU configuration (M9, in progress)");
+    const kernel_iommu_step = b.step("kernel-iommu", "Build the zeL4 kernel of the IOMMU configuration (M9)");
     kernel_iommu_step.dependOn(&b.addInstallArtifact(kernel_iommu, .{}).step);
     b.getInstallStep().dependOn(kernel_iommu_step);
     const kiommu32 = b.addRunArtifact(elf32);
@@ -465,7 +467,8 @@ pub fn build(b: *std.Build) void {
     // then bidump (which prints the bootinfo, untypeds included) with other
     // CPU models, other intel-iommu settings, amd-iommu (which neither kernel
     // knows), and a second DMAR table (tools/dmar) with reserved regions or
-    // with entries the kernels refuse. Two cases stop the boot: their logs
+    // with entries the kernels refuse; and tests with 39-bit I/O addresses and
+    // with reserved regions. Two cases stop the boot: their logs
     // are compared up to the reason.
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
     {
@@ -503,6 +506,12 @@ pub fn build(b: *std.Build) void {
         }) catch @panic("OOM");
         for ([_][]const u8{ "one", "shared", "many", "bridge", "behind", "above", "drhd-above", "unknown", "atsr" }) |table|
             cases.append(b.allocator, .{ .name = b.fmt("dmar-{s}", .{table}), .task = iommu.bidump, .args = vtd, .table = table }) catch @panic("OOM");
+
+        cases.appendSlice(b.allocator, &.{
+            .{ .name = "vtd-aw39", .task = iommu.tests, .args = &.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } },
+            .{ .name = "dmar-one", .task = iommu.tests, .args = vtd, .table = "one" },
+            .{ .name = "dmar-shared", .task = iommu.tests, .args = vtd, .table = "shared" },
+        }) catch @panic("OOM");
 
         for (cases.items) |c| {
             const table_file: ?std.Build.LazyPath = if (c.table) |table| file: {
@@ -697,6 +706,44 @@ pub fn build(b: *std.Build) void {
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
         test_sel4test_smp.dependOn(&diff.step);
+    }
+
+    // The same for the IOMMU configuration, with QEMU's intel-iommu (M9): the
+    // IOPT tests. intel-iommu needs the q35 machine, on which
+    // FRAMEEXPORTS0001 fails on both kernels (see above); so does IOPT0008,
+    // which takes four levels of I/O page tables for granted where the
+    // kernels use three (PLAN.md, M9 step 3).
+    const test_sel4test_iommu = b.step("test-sel4test-iommu", "Run sel4test on the IOMMU reference and zeL4's IOMMU kernel, with QEMU's intel-iommu, and compare the results (M9)");
+    const build_st_iommu = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test", ".ref", "iommu" });
+    build_st_iommu.has_side_effects = true;
+    build_st_iommu.step.dependOn(&ref_iommu_build.step);
+    // All the builds install into the same .ref/venv.
+    build_st_iommu.step.dependOn(&build_st_smp.step);
+    {
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_iommu_kernel32, kernel_iommu32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("sel4test iommu {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.step.dependOn(&build_st_iommu.step);
+            run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-iommu-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            var args = qemuArgs(qemu_cpu, kvm);
+            args[5] = "3G";
+            run.addArgs(&args);
+            run.addArgs(&.{ "-device", "intel-iommu,intremap=off", "-kernel" });
+            run.addFileArg(k);
+            run.addArgs(&.{ "-initrd", ".ref/sel4test/build-iommu/images/sel4test-driver-image-x86_64-pc99" });
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff iommu");
+        for ([_][]const u8{ "IOPT0001", "IOPT0002", "IOPT0004", "IOPT0008", "IOPT0009", "IOPT0011" }) |name|
+            diff.addArgs(&.{ "--require", name });
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_iommu.dependOn(&diff.step);
     }
 
     // ---- GRUB/UEFI boot (M7) ------------------------------------------------

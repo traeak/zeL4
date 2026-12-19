@@ -16,7 +16,8 @@
 # four cores (CONFIG_MAX_NUM_NODES=4; upstream allows SMP only with one
 # scheduling domain, so CONFIG_NUM_DOMAINS=1) in <out-dir>/build-smp, with
 # its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8). With
-# "patched-smp", "patched" and "smp" together, in <out-dir>/build-patched-smp;
+# "patched-smp", "patched" and "smp" together, in <out-dir>/build-patched-smp,
+# and with "patched-fb-smp", "patched-fb" and "smp", in build-patched-fb-smp;
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -34,14 +35,14 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 build="$out/build"
 
-if [ "$variant" = patched-smp ]; then
+if [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ]; then
     nodes=4
     domains=1
 fi
-if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = patched-smp ]; then
+if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ]; then
     here=$(cd "$(dirname "$0")" && pwd)
     patchfiles="$here/patches/*.patch"
-    [ "$variant" = patched-fb ] && patchfiles="$patchfiles $here/fb-patches/*.patch"
+    case $variant in patched-fb*) patchfiles="$patchfiles $here/fb-patches/*.patch" ;; esac
     psrc="$out/src-$variant"
     # Refresh the copy only when the source or a patch changes, so an
     # unchanged tree does not rebuild.

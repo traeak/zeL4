@@ -1,7 +1,8 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done; M8 (several cores) steps 0 to 8 done,
+step 9 waiting for runs on that machine (see Milestones).
 
 ## What this is and is not
 
@@ -1723,10 +1724,54 @@ Steps:
      cases in `races.zig` came after it; the steps without GRUB, sel4test and
      `test-gen` were rerun with them in the four configurations and pass.
    - Not tested: interrupts delivered to other cores (upstream sends every
-     device interrupt to node 0 on x86), the framebuffer console and the USB
-     stick with SMP; hardware (step 9).
+     device interrupt to node 0 on x86); the framebuffer console and the USB
+     stick with SMP, and hardware: step 9.
 9. **Hardware.** The Ryzen 5 3600 (6 cores, 12 threads; 4 nodes at first,
-   so its other APICs are "Not recording this APIC").
+   so its other APICs are "Not recording this APIC"). *In progress: the
+   stick is ready (2026-12-18), the runs on the machine are to come.*
+   - The stick (`zig build usb --release=safe`) keeps its ten entries and
+     has a submenu "4 cores" with eleven more: `zeL4 4 cores: ` with stub,
+     bidump, tests, hello, sel4test and races, and `reference 4 cores: `
+     with the same but races (which the reference fails). The files are
+     those of the SMP configuration, named `-smp`. The reference is
+     `build.sh patched-fb-smp` (`.ref/build-patched-fb-smp`): the console
+     patch with four nodes.
+   - `test-usb` boots the new entries too, with 12 CPUs and the machine's
+     APIC IDs (0 to 5 and 8 to 13: `-smp 12,sockets=2,cores=3,threads=2`),
+     and checks each screen against the serial log. Plant: a console that
+     draws only what core 0 prints fails exactly zeL4's 4-core tests entry.
+   - `test-sel4test-smp-pit-grub` (in `test-grub`): sel4test on four cores
+     with the PIT, which it uses on this machine (32-bit HPET): 130 tests
+     agree, all passing.
+   - The full matrix passes with these steps (12.7, 11.7, 40.6, 21.5 min).
+   - Running it: copy the stick again as in M7 step 6. Firmware as in the
+     runs that worked: Secure Boot off, Above 4G Decoding and Resizable BAR
+     off. In "4 cores", run each reference entry before zeL4's and
+     photograph the last screen; for the first stub runs also the
+     `MADT_APIC` and `Starting node` lines, which show which CPUs are used.
+   - Expected on both kernels (from the QEMU logs): "ACPI: 4 CPU(s)
+     detected"; "Starting node #0" to "#3"; "Booting all finished, dropped
+     to user space"; then stub `ZEL4-STUB-OK`, bidump `ZEL4-PREEMPT-OK`,
+     tests `ZEL4-TESTS-END failures=0` and `ZEL4-TESTS-OK`, hello
+     `ZEL4-HELLO-OK`, sel4test "Test suite passed. 130 tests passed. 53
+     tests disabled."; zeL4 alone: races `ZEL4-RACES-END failures=0` and
+     `ZEL4-RACES-OK`. zeL4 adds `ZEL4-USER-TICKS-OK` after a halt.
+   - What QEMU cannot show, to watch for:
+     - Output that stops at "Starting node #1": the core did not start. Both
+       kernels send INIT and then one startup IPI at once, without a delay
+       or a second one, and wait for ever. On both kernels it is this; on
+       zeL4 alone, a bug.
+     - 0x1000, where the startup code is copied, may be in use by the
+       firmware, or hold GRUB's module ("AP boot code at 0x1000 would
+       overwrite the boot module": zeL4 only). Upstream's check cannot see
+       the first: with Multiboot 2 it takes a size in bytes for KiB.
+     - Which CPUs the first four MADT entries are. M7's photo ends with the
+       odd APIC IDs, so probably the first threads of four cores.
+     - The console draws slowly with the kernel lock held, so sel4test's
+       timing-dependent tests may fail, on both kernels.
+   - In the same session, after these: M7's open runs (`fb_console_remap`,
+     then both firmware settings on; repeats for IRQ 7).
+   - Not on the stick: the IPC benchmark.
 
 **M9. IOMMU.** AMD-Vi (new code) first, since both test machines are AMD;
 then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).

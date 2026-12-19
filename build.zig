@@ -19,6 +19,7 @@
 //   zig build ref-patched     the reference with tools/ref/patches applied (.ref/build-patched)
 //   zig build ref-patched-fb  the patched reference with tools/ref/fb-patches too (.ref/build-patched-fb;
 //                             the framebuffer console, for the test machine)
+//   zig build ref-patched-fb-smp  the same in the SMP configuration (.ref/build-patched-fb-smp)
 //   zig build sel4test-patched  sel4test with tools/ref/sel4test-patches applied (.ref/sel4test-patched)
 //   zig build test-grub       test-kernel, test-ref-cpus, test-bootlog and test-sel4test through
 //                             GRUB/UEFI (-grub steps; the patched reference and sel4test;
@@ -690,26 +691,32 @@ pub fn build(b: *std.Build) void {
         }
     }
     const test_sel4test_smp_grub = b.step("test-sel4test-smp-grub", "Run the patched sel4test through GRUB/UEFI on the patched SMP reference and zeL4's SMP kernel, four cores, and compare the results (M8)");
-    {
-        const build_st_patched_smp = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test-patched", ".ref", "smp" });
-        build_st_patched_smp.has_side_effects = true;
-        build_st_patched_smp.step.dependOn(&ref_smp_build.step);
-        build_st_patched_smp.step.dependOn(&build_st_patched.step);
-        build_st_patched_smp.step.dependOn(&build_st_smp.step);
-        grub_smp.qemu_extra = &.{ "-smp", "4" };
+    // Also on the PIT (see test-sel4test-pit-grub), as on the test machine.
+    const test_sel4test_smp_pit_grub = b.step("test-sel4test-smp-pit-grub", "test-sel4test-smp-grub with QEMU's HPET off (the PIT) (M8)");
+    const sel4test_patched_smp_image = ".ref/sel4test-patched/build-smp/images/sel4test-driver-image-x86_64-pc99";
+    const build_st_patched_smp = b.addSystemCommand(&.{ "sh", "tools/ref/sel4test-build.sh", ".ref/sel4test-patched", ".ref", "smp" });
+    build_st_patched_smp.has_side_effects = true;
+    build_st_patched_smp.step.dependOn(&ref_smp_build.step);
+    build_st_patched_smp.step.dependOn(&build_st_patched.step);
+    build_st_patched_smp.step.dependOn(&build_st_smp.step);
+    var sel4test_smp_grub_ref_log: std.Build.LazyPath = undefined;
+    for ([_]bool{ false, true }) |pit| {
+        const name = if (pit) "smp-pit" else "smp";
+        grub_smp.qemu_extra = if (pit) &.{ "-machine", "hpet=off", "-smp", "4" } else &.{ "-smp", "4" };
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]bool{ true, false }, 0..) |is_ref, i| {
-            logs[i] = grubRun(b, qemu_check, grub_smp, is_ref, qemu_cpu, kvm, b.path(".ref/sel4test-patched/build-smp/images/sel4test-driver-image-x86_64-pc99"), &build_st_patched_smp.step, "sel4test", &.{"Test suite "}, .{
-                .name = b.fmt("grub-sel4test-smp-{s}.log", .{if (is_ref) "ref" else "zel4"}),
+            logs[i] = grubRun(b, qemu_check, grub_smp, is_ref, qemu_cpu, kvm, b.path(sel4test_patched_smp_image), &build_st_patched_smp.step, "sel4test", &.{"Test suite "}, .{
+                .name = b.fmt("grub-sel4test-{s}-{s}.log", .{ name, if (is_ref) "ref" else "zel4" }),
                 .linger_ms = "1000",
             }, null).log.?;
         }
+        if (!pit) sel4test_smp_grub_ref_log = logs[0];
         const diff = b.addRunArtifact(sel4test_diff);
-        diff.setName("sel4test-diff grub smp");
+        diff.setName(b.fmt("sel4test-diff grub {s}", .{name}));
         diff.addFileArg(logs[0]);
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
-        test_sel4test_smp_grub.dependOn(&diff.step);
+        (if (pit) test_sel4test_smp_pit_grub else test_sel4test_smp_grub).dependOn(&diff.step);
     }
 
     // sel4test with its timer on the PIT, as on the test machine, whose
@@ -915,59 +922,87 @@ pub fn build(b: *std.Build) void {
     // The same entries follow for the reference kernel with the
     // framebuffer console (.ref/build-patched-fb), whose screens can then
     // be compared with zeL4's on the test machine.
-    const usb_tasks = [_]struct { title: []const u8, file: []const u8, rt: std.Build.LazyPath, markers: []const []const u8, ref_markers: []const []const u8 }{
-        .{ .title = "stub", .file = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
-        .{ .title = "bidump", .file = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
-        .{ .title = "tests", .file = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = checks[2].markers },
-        .{ .title = "hello", .file = "hello", .rt = hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = checks[3].markers },
-        .{ .title = "sel4test", .file = "sel4test", .rt = b.path(sel4test_patched_image), .markers = &.{"Test suite "}, .ref_markers = &.{"Test suite "} },
+    // The submenu "4 cores" has the same for the SMP configuration (M8 step
+    // 9), and zeL4's alone with the checks the reference fails (races).
+    const ref_fb_smp_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-fb-smp" });
+    ref_fb_smp_build.has_side_effects = true;
+    ref_fb_smp_build.step.dependOn(&ref_build.step);
+    b.step("ref-patched-fb-smp", "Build the reference with the framebuffer console in the SMP configuration, for the test machine (M8)").dependOn(&ref_fb_smp_build.step);
+    const UsbTask = struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8, ref_markers: ?[]const []const u8 };
+    const sel4test_markers: []const []const u8 = &.{"Test suite "};
+    const usb_groups = [_]struct { smp: bool, suffix: []const u8, kernel: std.Build.LazyPath, ref: std.Build.LazyPath, tasks: []const UsbTask }{
+        .{ .smp = false, .suffix = "", .kernel = grub.zel4_kernel, .ref = grub_fb.ref_kernel, .tasks = &.{
+            .{ .title = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
+            .{ .title = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
+            .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = checks[2].markers },
+            .{ .title = "hello", .rt = hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = checks[3].markers },
+            .{ .title = "sel4test", .rt = b.path(sel4test_patched_image), .markers = sel4test_markers, .ref_markers = sel4test_markers },
+        } },
+        .{ .smp = true, .suffix = "-smp", .kernel = kernel_smp.getEmittedBin(), .ref = b.path(".ref/build-patched-fb-smp/kernel.elf"), .tasks = &.{
+            .{ .title = "stub", .rt = smp.stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
+            .{ .title = "bidump", .rt = smp.bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
+            .{ .title = "tests", .rt = smp.tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = checks[2].markers },
+            .{ .title = "hello", .rt = smp.hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = checks[3].markers },
+            .{ .title = "sel4test", .rt = b.path(sel4test_patched_smp_image), .markers = sel4test_markers, .ref_markers = sel4test_markers },
+            .{ .title = "races", .rt = smp.races.?.getEmittedBin(), .markers = &.{"ZEL4-RACES-OK"}, .ref_markers = null },
+        } },
     };
-    const usb_kernels = [_]struct { title: []const u8, file: []const u8, ref: bool }{
-        .{ .title = "zeL4", .file = "kernel", .ref = false },
-        .{ .title = "reference", .file = "kernel-ref", .ref = true },
-    };
-    const UsbEntry = struct { kernel: []const u8, title: []const u8, file: []const u8, markers: []const []const u8 };
-    var usb_entries: [usb_kernels.len * usb_tasks.len]UsbEntry = undefined;
-    for (usb_kernels, 0..) |k, ki| for (usb_tasks, 0..) |t, ti| {
-        usb_entries[ki * usb_tasks.len + ti] = .{ .kernel = k.title, .title = t.title, .file = t.file, .markers = if (k.ref) t.ref_markers else t.markers };
-    };
+    // `select` is the entry's GRUB menu path.
+    const UsbEntry = struct { kernel: []const u8, title: []const u8, smp: bool, select: []const u8, markers: []const []const u8 };
+    var usb_entries: std.ArrayList(UsbEntry) = .empty;
     const usb_tree = b.addWriteFiles();
-    usb_tree.step.dependOn(&build_st_patched.step);
-    usb_tree.step.dependOn(&ref_fb_build.step);
+    for ([_]*std.Build.Step{ &build_st_patched.step, &build_st_patched_smp.step, &ref_fb_build.step, &ref_fb_smp_build.step }) |s| usb_tree.step.dependOn(s);
     _ = usb_tree.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
-    _ = usb_tree.addCopyFile(grub.zel4_kernel, "boot/zel4/kernel");
-    _ = usb_tree.addCopyFile(grub_fb.ref_kernel, "boot/zel4/kernel-ref");
-    for (usb_tasks) |t| _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}", .{t.file}));
     {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
-        for (usb_kernels) |k| for (usb_tasks) |t| {
-            cfg.appendSlice(b.allocator, b.fmt(
-                \\menuentry "{s}: {s}" {{
-                \\    multiboot2 /boot/zel4/{s} console_port=0x3f8 debug_port=0x3f8 fb_console
-                \\    module2 /boot/zel4/{s}
-                \\    boot
-                \\}}
-                \\
-            , .{ k.title, t.title, k.file, t.file })) catch @panic("OOM");
-        };
+        for (usb_groups) |g| {
+            _ = usb_tree.addCopyFile(g.kernel, b.fmt("boot/zel4/kernel{s}", .{g.suffix}));
+            _ = usb_tree.addCopyFile(g.ref, b.fmt("boot/zel4/kernel-ref{s}", .{g.suffix}));
+            for (g.tasks) |t| _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}{s}", .{ t.title, g.suffix }));
+            const submenu = usb_entries.items.len;
+            if (g.smp) cfg.appendSlice(b.allocator, "submenu \"4 cores\" {\n") catch @panic("OOM");
+            var index: usize = 0;
+            for ([_]bool{ false, true }) |is_ref| for (g.tasks) |t| {
+                const markers = if (is_ref) t.ref_markers orelse continue else t.markers;
+                const kname = if (is_ref) "reference" else "zeL4";
+                cfg.appendSlice(b.allocator, b.fmt(
+                    \\menuentry "{s}{s}: {s}" {{
+                    \\    multiboot2 /boot/zel4/kernel{s}{s} console_port=0x3f8 debug_port=0x3f8 fb_console
+                    \\    module2 /boot/zel4/{s}{s}
+                    \\    boot
+                    \\}}
+                    \\
+                , .{ kname, if (g.smp) " 4 cores" else "", t.title, if (is_ref) "-ref" else "", g.suffix, t.title, g.suffix })) catch @panic("OOM");
+                usb_entries.append(b.allocator, .{
+                    .kernel = kname,
+                    .title = t.title,
+                    .smp = g.smp,
+                    .select = if (g.smp) b.fmt("{d}>{d}", .{ submenu, index }) else b.fmt("{d}", .{index}),
+                    .markers = markers,
+                }) catch @panic("OOM");
+                index += 1;
+            };
+            if (g.smp) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+        }
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
     const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4 with each root task and sel4test, framebuffer console) to zig-out/usb");
     usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
 
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");
-    for (usb_entries, 0..) |e, i| {
-        const sel4test = std.mem.eql(u8, e.file, "sel4test");
+    for (usb_entries.items) |e| {
+        const sel4test = std.mem.eql(u8, e.title, "sel4test");
+        const suffix = if (e.smp) "-smp" else "";
         const esp = b.addWriteFiles();
         _ = esp.addCopyDirectory(usb_tree.getDirectory(), "", .{});
-        _ = esp.add("boot/zel4/test.cfg", b.fmt("set default={d}\nset timeout=0\n", .{i}));
+        _ = esp.add("boot/zel4/test.cfg", b.fmt("set default=\"{s}\"\nset timeout=0\n", .{e.select}));
         const run = b.addRunArtifact(qemu_check);
-        run.setName(b.fmt("usb {s} {s} {s}{s}", .{ e.kernel, e.title, qemu_cpu, if (kvm) " (kvm)" else "" }));
+        run.setName(b.fmt("usb {s} {s}{s} {s}{s}", .{ e.kernel, e.title, suffix, qemu_cpu, if (kvm) " (kvm)" else "" }));
         for (e.markers) |mk| run.addArgs(&.{ "--expect", mk });
         run.addArgs(&.{ "--timeout", if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300"), "--linger-ms", "1000" });
-        const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}-{s}.log", .{ e.kernel, e.file }));
-        const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}-{s}.ppm", .{ e.kernel, e.file }));
+        const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}-{s}{s}.log", .{ e.kernel, e.title, suffix }));
+        const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}-{s}{s}.ppm", .{ e.kernel, e.title, suffix }));
         run.addArgs(&.{ "--", "qemu-system-x86_64" });
         var args = qemuArgs(qemu_cpu, kvm);
         if (sel4test) {
@@ -979,17 +1014,20 @@ pub fn build(b: *std.Build) void {
         run.addArg("-drive");
         run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
         run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+        // The test machine's 12 CPUs and APIC IDs, 0 to 5 and 8 to 13; the
+        // kernels take the first four.
+        if (e.smp) run.addArgs(&.{ "-smp", "12,sockets=2,cores=3,threads=2" });
         run.has_side_effects = true;
         const check = b.addRunArtifact(fbcon_check);
-        check.setName(b.fmt("fbcon-check usb {s} {s}", .{ e.kernel, e.title }));
+        check.setName(b.fmt("fbcon-check usb {s} {s}{s}", .{ e.kernel, e.title, suffix }));
         check.addFileArg(log);
         check.addFileArg(screen);
         check.has_side_effects = true;
         test_usb.dependOn(&check.step);
         if (sel4test) {
             const diff = b.addRunArtifact(sel4test_diff);
-            diff.setName(b.fmt("sel4test-diff usb {s}", .{e.kernel}));
-            diff.addFileArg(sel4test_grub_logs[0]);
+            diff.setName(b.fmt("sel4test-diff usb {s}{s}", .{ e.kernel, suffix }));
+            diff.addFileArg(if (e.smp) sel4test_smp_grub_ref_log else sel4test_grub_logs[0]);
             diff.addFileArg(log);
             diff.has_side_effects = true;
             test_usb.dependOn(&diff.step);
@@ -1004,6 +1042,7 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_sel4test_pit_grub);
     test_grub.dependOn(test_bootlog_smp_grub);
     test_grub.dependOn(test_sel4test_smp_grub);
+    test_grub.dependOn(test_sel4test_smp_pit_grub);
     test_grub.dependOn(test_fbcon_grub);
     test_grub.dependOn(test_fbcon_ref_grub);
     test_grub.dependOn(test_fbcon_remap_grub);

@@ -178,8 +178,15 @@ pub fn run() void {
     print("root: before yield\n", .{});
     yield_flag = 0;
     w.start(0, .write, &.{ @intFromPtr(&yield_flag), 1 });
-    sel4.yield();
-    print("root: after yield, worker0 wrote {d}\n", .{yield_flag});
+    // One yield is enough unless worker0's timeslice ends first; then it is
+    // behind the root task again, which yields again (a limited number of
+    // times, so a yield that does nothing shows as 0).
+    const flag: *volatile u8 = &yield_flag;
+    for (0..100) |_| {
+        sel4.yield();
+        if (flag.* != 0) break;
+    }
+    print("root: after yield, worker0 wrote {d}\n", .{flag.*});
     showReport("worker0 report", w.report());
     // A worker above the root task runs as soon as it is resumed.
     expect("root lowers itself", w.setPriority(self, self, 200), sel4.NoError);

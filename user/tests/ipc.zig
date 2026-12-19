@@ -82,6 +82,9 @@ pub fn run() void {
     showMsg("recv first call", sel4.recv(ep));
     w.start(1, .call, &.{ ep_badged, 2 });
     showMsg("replyrecv", sel4.replyRecv(ep, 0x90, &.{0x91}, &.{}));
+    // Worker 0, just answered, must be queued with its report before worker 1
+    // is: otherwise both are runnable and the timer decides the order.
+    w.settle();
     sel4.reply(0x92, &.{0x93}, &.{});
     showMsg("worker report", w.report());
     showMsg("worker report", w.report());
@@ -89,8 +92,10 @@ pub fn run() void {
     sel4.nbSend(ep, 1, &.{2}, &.{});
     print("nbsend with no receiver: returned\n", .{});
     showMsg("nbrecv with no sender", sel4.nbRecv(ep));
-    // Two senders queue in order.
+    // Two senders queue in order. The first must be queued before the second
+    // starts, or the timer can decide the order.
     w.start(0, .send, &.{ ep, 0xa0 });
+    w.settle();
     w.start(1, .send, &.{ ep_badged, 0xa1 });
     expect("root lowers itself", w.setPriority(self, self, 50), sel4.NoError);
     expect("root raises itself", w.setPriority(self, self, 255), sel4.NoError);

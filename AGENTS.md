@@ -46,7 +46,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests (and races, dma), rt, hello, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, dma, dma_clear), rt, hello, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -64,6 +64,7 @@ user/                         root tasks: stub, bidump, tests (and races, dma), 
 | `zig build test-ref-iommu` | M9: each root task of the IOMMU configuration on the IOMMU reference kernel (`.ref/build-iommu`, `zig build ref-iommu`), four CPU models, with and without QEMU's `intel-iommu` |
 | `zig build test-bootlog-iommu` | M9: the IOMMU kernel's output equals the IOMMU reference's, boot to halt, without an IOMMU, with `intel-iommu`, and with extra DMAR tables (`tools/dmar`) |
 | `zig build test-sel4test-iommu` | M9: `test-sel4test` for the IOMMU configuration, with QEMU's `intel-iommu` |
+| `zig build test-clear-iommu` | M9: a device reaches nothing through I/O page tables unmapped and mapped again, where the reference leaves entries (`user/tests/dma_clear.zig`), on zeL4 only |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-races-smp` | M8: races between cores that zeL4 fixes and the reference has (`user/tests/races.zig`), on zeL4 only, at `-smp` 2, 4 and 8 |

@@ -4,13 +4,13 @@
 // src/arch/x86/object/iospace.c and include/arch/x86/arch/object/iospace.h:
 //   Copyright 2014, General Dynamics C4 Systems
 //
-// As upstream, unmapping an I/O page table leaves its entries in place: a
-// table mapped again has its old mappings back (sel4test's IOPT0008 and
-// IOPT0011 check that). PLAN.md, M9 step 3, has what follows from it.
-//
-// Difference from upstream, marked "zeL4:": an I/O address with any of bits
-// 47 to 63 set that is not sign-extended fails an assertion in upstream's
-// cap setters; here the cap gets the address a release build stores.
+// Differences from upstream, marked "zeL4:":
+// - Unmapping an I/O page table clears it. Upstream leaves its entries in
+//   place, and a table mapped again has them back, whatever has become of the
+//   memory they point to (PLAN.md, M9 step 4).
+// - An I/O address with any of bits 47 to 63 set that is not sign-extended
+//   fails an assertion in upstream's cap setters; here the cap gets the
+//   address a release build stores.
 
 const config = @import("config");
 const api = @import("api");
@@ -24,6 +24,7 @@ const pci = @import("../../../plat/pc99/pci.zig");
 const vtd = @import("../../../plat/pc99/intel-vtd.zig");
 const ks = @import("../../../model/statedata.zig");
 const thread = @import("../../../kernel/thread.zig");
+const kboot = @import("../../../kernel/boot.zig");
 const cnode = @import("../../../object/cnode.zig");
 const tcbo = @import("../../../object/tcb.zig");
 const syscall = @import("../../../api/syscall.zig");
@@ -147,7 +148,18 @@ pub fn unmapVTDContextEntry(cap: cap_t) void {
 
 fn performX86IOPTInvocationUnmap(cap_in: cap_t, ctSlot: *cte_t) exception_t {
     var cap = cap_in;
-    deleteIOPageTable(cap);
+    if (cap.io_page_table_cap_get_capIOPTIsMapped() != 0) {
+        deleteIOPageTable(cap);
+        // zeL4: clear the table, as unmapping a CPU page table does, so that
+        // no entry outlives the caps that made it. This comes after the
+        // IOTLB invalidation, since a device can write a table that was
+        // mapped in the place of a page. It is also needed when
+        // deleteIOPageTable finds the table out of reach already, because
+        // the IOSpace cap or a table above it went first.
+        const table = cap.io_page_table_cap_get_capIOPTBasePtr();
+        kboot.clearMemory(table, sel4.seL4_IOPageTableBits);
+        m.flushCacheRange(table, sel4.seL4_IOPageTableBits);
+    }
     cap = cap.io_page_table_cap_set_capIOPTIsMapped(0);
     ctSlot.cap = cap;
 

@@ -6,6 +6,10 @@
 // the IOMMU does. The output depends on the machine (no IOMMU, three or
 // four table levels, reserved regions), which both kernels see alike.
 //
+// zeL4 clears an I/O page table when it is unmapped and the reference does
+// not, so nothing here looks at what a table mapped again holds: see
+// dma_clear.zig.
+//
 // I/O addresses stay below 2^47: the reference's debug build fails an
 // assertion for higher ones (PLAN.md, M9 step 3).
 
@@ -23,6 +27,8 @@ const vs = sel4.CapInitThreadVSpace;
 const master = sel4.CapIOSpace;
 const base: Word = 0x10000000;
 const high: Word = 0x7ffffffff000;
+/// Under an entry of the first table that nothing else uses.
+const apart: Word = 0x4000000000;
 
 const w_only: Word = 1;
 const r_only: Word = 2;
@@ -128,7 +134,6 @@ pub fn run() void {
     }
 
     ioSpaceCaps();
-    tableContents();
     mappings();
     unmapOrders();
     reservedDevice();
@@ -160,42 +165,6 @@ fn ioSpaceCaps() void {
     expect("mint device 0", mint(space3, master, capData(7, 0, 0, 0)), sel4.NoError);
     expect("map pt for device 0", mapPT(pt, space3, base), sel4.InvalidCapability);
     expect("delete device 0", delete(space3), sel4.NoError);
-}
-
-/// Read I/O page table entries. An unmapped table keeps its entries, so one
-/// that held a page at the last level can be mapped one level up, where the
-/// page counts as a table. The CPU can read that page, so it shows what the
-/// kernel puts in a table: addresses and rights. (Three levels.)
-fn tableContents() void {
-    const page = slot(780);
-    const page_copy = slot(781);
-    const g = slot(782);
-    const tables = slot(790);
-    const vaddr: Word = 0x8000000000;
-    // Entry 128 of its table at each of the last two levels.
-    const addr = base + 128 * 0x1000;
-
-    c.check("retype page", c.retypeAt(sel4.X86_4K, 0, page));
-    for (0..3) |i| c.check("retype g", c.retypeAt(sel4.X86_4K, 0, g + i));
-    expect("copy page", copy(page_copy, page, sel4.AllRights), sel4.NoError);
-    cpuTables(vaddr);
-    expect("page map copy", sel4.invoke(page_copy, .X86PageMap, &.{ vaddr, rw, 0 }, &.{vs}), sel4.NoError);
-
-    if (build("map io page", space2, page, rw, addr, tables) == 3) {
-        expect("last table out", unmapPT(tables + 2), sel4.NoError);
-        expect("second table out", unmapPT(tables + 1), sel4.NoError);
-        expect("last table one level up", mapPT(tables + 2, space2, addr), sel4.NoError);
-        for ([_]Word{ r_only, w_only, rw }, 0..) |rights, i| {
-            expect("map io through page", mapIO(g + i, space2, rights, base + (i + 1) * 0x1000), sel4.NoError);
-        }
-        const words: [*]const volatile Word = @ptrFromInt(vaddr);
-        print("entries: {x} {x} {x} {x} {x}\n", .{ words[0], words[1], words[2], words[3], words[4] });
-        expect("unmap one", unmapPage(g + 1), sel4.NoError);
-        print("entries: {x} {x} {x} {x} {x}\n", .{ words[0], words[1], words[2], words[3], words[4] });
-    }
-    expect("delete its iospace", delete(space2), sel4.NoError);
-    expect("page unmap copy", unmapPage(page_copy), sel4.NoError);
-    cpuTablesDelete();
 }
 
 fn mappings() void {
@@ -287,16 +256,17 @@ fn unmapOrders() void {
     var last: Word = 0;
     while (last + 1 < max_levels and sel4.capIdentify(pts + last + 1) != 0) last += 1;
 
-    // An unmapped table keeps its entries, and has them when mapped again.
+    // After a table was out its pages are unmapped and mapped again.
     expect("unmap last table", unmapPT(pts + last), sel4.NoError);
     expect("map io without it", mapIO(frame3, space, rw, base + 0x3000), sel4.FailedLookup);
     expect("map it again", mapPT(pts + last, space, base), sel4.NoError);
-    expect("its page is still there", mapIO(frame3, space, rw, base), sel4.DeleteFirst);
-    // A page unmapped while its table is out stays in the table.
+    expect("unmap its page", unmapPage(frame), sel4.NoError);
+    expect("map its page again", mapIO(frame, space, rw, base), sel4.NoError);
+    expect("its page is there", mapIO(frame3, space, rw, base), sel4.DeleteFirst);
+    // A page unmapped while its table is out.
     expect("unmap last table again", unmapPT(pts + last), sel4.NoError);
     expect("unmap page meanwhile", unmapPage(frame), sel4.NoError);
     expect("map the table again", mapPT(pts + last, space, base), sel4.NoError);
-    expect("the page's entry is left", mapIO(frame, space, rw, base), sel4.DeleteFirst);
 
     // Delete a mapped table: the level above takes a new one.
     expect("delete last table", delete(pts + last), sel4.NoError);
@@ -326,8 +296,9 @@ fn unmapOrders() void {
     expect("copy iospace", copy(tmp, space, sel4.AllRights), sel4.NoError);
     expect("delete iospace", delete(space), sel4.NoError);
     expect("map below second table", mapPT(pt, tmp, base), sel4.NoError);
-    // With three levels this reaches pt, which still has frame2's entry.
-    c.show("map io through all", mapIO(frame3, tmp, rw, base));
+    // With three levels this reaches pt.
+    c.show("map io through all", mapIO(frame3, tmp, rw, base + 0x5000));
+    expect("unmap it", unmapPage(frame3), sel4.NoError);
     expect("delete last iospace", delete(tmp), sel4.NoError);
     expect("mint it again", mint(space, master, capData(9, 0, 30, 3)), sel4.NoError);
     expect("no tables now", mapIO(frame3, space, rw, base), sel4.FailedLookup);
@@ -336,8 +307,9 @@ fn unmapOrders() void {
     expect("map other first table", mapPT(pts, space, base), sel4.NoError);
     // pt2 is not the device's first table any more.
     expect("unmap pt2", unmapPT(pt2), sel4.NoError);
-    // It stays, with what the tables below it still hold.
-    expect("first table stays", mapIO(frame3, space, rw, base), sel4.DeleteFirst);
+    // It stays: a page needs one table less than there are levels.
+    _ = build("map io, first table stays", space, frame3, rw, apart, slot(800));
+    expect("unmap frame3 from it", unmapPage(frame3), sel4.NoError);
     expect("delete first table", delete(pts), sel4.NoError);
     expect("delete second table", delete(pt2), sel4.NoError);
     expect("delete pt", delete(pt), sel4.NoError);

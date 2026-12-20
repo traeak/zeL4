@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.? }) |task| b.getInstallStep().dependOn(&task.step);
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.? }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -551,6 +551,14 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // M9: checks that the IOMMU reference fails, on zeL4 alone (PLAN.md, M9
+    // step 4).
+    const test_clear_iommu = b.step("test-clear-iommu", "zeL4's IOMMU kernel: a device reaches nothing through I/O page tables unmapped and mapped again, where the reference leaves entries (M9)");
+    for ([_][]const u8{ "", ",aw-bits=39" }) |aw| {
+        const vtd = b.fmt("intel-iommu,intremap=off{s}", .{aw});
+        test_clear_iommu.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_iommu32, iommu.dma_clear.?, &.{"ZEL4-DMA-CLEAR-OK"}, &(edu_devices ++ [_][]const u8{ "-device", vtd })));
+    }
+
     // M8: checks that the SMP reference fails, on zeL4 alone (PLAN.md, M8
     // steps 7 and 8).
     const test_races_smp = b.step("test-races-smp", "zeL4's SMP kernel: races between cores that the reference has, -smp 2, 4 and 8 (M8)");
@@ -743,6 +751,8 @@ pub fn build(b: *std.Build) void {
         diff.setName("sel4test-diff iommu");
         for ([_][]const u8{ "IOPT0001", "IOPT0002", "IOPT0004", "IOPT0008", "IOPT0009", "IOPT0011" }) |name|
             diff.addArgs(&.{ "--require", name });
+        // Asks for a table's entries to be kept while it is unmapped.
+        diff.addArgs(&.{ "--differs", "IOPT0011" });
         diff.addFileArg(logs[0]);
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
@@ -1510,6 +1520,7 @@ const Configured = struct {
     races: ?*std.Build.Step.Compile,
     /// IOMMU configuration only.
     dma: ?*std.Build.Step.Compile,
+    dma_clear: ?*std.Build.Step.Compile,
 };
 
 /// Generate the code for a configuration and build its libsel4 and root
@@ -1616,8 +1627,10 @@ fn configure(
     const tests = userImage(b, b.fmt("tests-roottask{s}", .{suffix}), "user/tests/main.zig", user_target, optimize);
     // races: with the same modules, the checks only zeL4 passes (M8).
     const races = if (kconfig.max_num_nodes == 1) null else userImage(b, b.fmt("races-roottask{s}", .{suffix}), "user/tests/races.zig", user_target, optimize);
-    // dma: likewise, the checks with a device (M9).
+    // dma: likewise, the checks with a device (M9); dma_clear: those only
+    // zeL4 passes.
     const dma = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-roottask{s}", .{suffix}), "user/tests/dma.zig", user_target, optimize);
+    const dma_clear = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-clear-roottask{s}", .{suffix}), "user/tests/dma_clear.zig", user_target, optimize);
     const rec_sys = b.createModule(.{
         .root_source_file = b.path("user/tests/rec_sys.zig"),
         .imports = &.{
@@ -1635,7 +1648,7 @@ fn configure(
             .{ .name = "sel4_sys", .module = rec_sys },
         },
     });
-    for ([_]?*std.Build.Step.Compile{ tests, races, dma }) |task| if (task) |tk| {
+    for ([_]?*std.Build.Step.Compile{ tests, races, dma, dma_clear }) |task| if (task) |tk| {
         tk.root_module.addImport("api", api_module);
         tk.root_module.addImport("sel4", libsel4.sel4);
         tk.root_module.addImport("rt", rt_module);
@@ -1659,6 +1672,7 @@ fn configure(
         .tests = tests,
         .races = races,
         .dma = dma,
+        .dma_clear = dma_clear,
     };
 }
 

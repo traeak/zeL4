@@ -11,6 +11,10 @@
 // may be printed between starting a transfer and seeing it end. The lines
 // printed here say nothing of the kind of IOMMU or its number of table
 // levels.
+//
+// Nothing here depends on what an I/O page table holds when it is mapped
+// again, where zeL4 and the reference differ: see dma_clear.zig, which uses
+// this file.
 
 const sel4 = @import("sel4.zig");
 const c = @import("common.zig");
@@ -35,11 +39,11 @@ pub const rt_stack_size: usize = 1024 * 1024;
 const vs = sel4.CapInitThreadVSpace;
 const w_only: Word = 1;
 const r_only: Word = 2;
-const rw: Word = 3;
+pub const rw: Word = 3;
 
 /// I/O addresses. The stage is in another last-level table than base.
-const stage_addr: Word = 0x4000000;
-const base: Word = 0x8000000;
+pub const stage_addr: Word = 0x4000000;
+pub const base: Word = 0x8000000;
 /// Needs tables of its own, and the edu option dma_mask.
 const high: Word = 0x5040000000;
 
@@ -66,7 +70,7 @@ fn configWrite(dev: Word, reg: Word, v: Word) void {
 
 // ---- pages ----
 
-const Page = struct {
+pub const Page = struct {
     /// The cap to map for a device; the CPU's mapping has its own copy.
     io: Word,
     mem: [*]volatile Word,
@@ -82,14 +86,14 @@ fn mapCPU(frame: Word, attr: Word) [*]volatile Word {
     return @ptrFromInt(at);
 }
 
-fn pageFrom(ut: Word) Page {
+pub fn pageFrom(ut: Word) Page {
     const io = slot(200 + 2 * pages);
     check("retype page", sel4.untypedRetype(ut, sel4.X86_4K, 0, root, 0, 0, io, 1));
     check("copy page", sel4.cnodeCopy(root, io + 1, depth, root, io, depth, sel4.AllRights));
     return .{ .io = io, .mem = mapCPU(io + 1, 0) };
 }
 
-fn newPage() Page {
+pub fn newPage() Page {
     return pageFrom(c.ut);
 }
 
@@ -149,7 +153,7 @@ fn newValue() Word {
     return last_value;
 }
 
-const Edu = struct {
+pub const Edu = struct {
     regs: [*]volatile u8,
     dev: Word,
     space: Word,
@@ -180,37 +184,37 @@ const Edu = struct {
         d.transfer(addr, buffer, len, 1);
     }
 
-    fn fromDevice(d: *Edu, addr: Word, len: Word) void {
+    pub fn fromDevice(d: *Edu, addr: Word, len: Word) void {
         d.transfer(buffer, addr, len, 3);
     }
 
     /// Put a new word in the device's buffer.
-    fn load(d: *Edu) void {
+    pub fn load(d: *Edu) void {
         d.loadWord(newValue());
     }
 
-    fn loadWord(d: *Edu, v: Word) void {
+    pub fn loadWord(d: *Edu, v: Word) void {
         d.loaded = v;
         d.stage.mem[0] = v;
         d.toDevice(stage_addr, 8);
     }
 
     /// The device writes what was loaded to addr, which is (or was) page.
-    fn write(d: *Edu, name: []const u8, addr: Word, page: Page, want: bool) void {
+    pub fn write(d: *Edu, name: []const u8, addr: Word, page: Page, want: bool) void {
         page.mem[0] = filler;
         d.fromDevice(addr, 8);
         result(name, "write", page.mem[0], d.loaded, filler, want);
     }
 
     /// The device reads page at addr.
-    fn read(d: *Edu, addr: Word, page: Page) void {
+    pub fn read(d: *Edu, addr: Word, page: Page) void {
         d.secret = newValue();
         page.mem[0] = d.secret;
         d.toDevice(addr, 8);
     }
 
     /// Whether the last read got the page's word.
-    fn got(d: *Edu, name: []const u8, want: bool) void {
+    pub fn got(d: *Edu, name: []const u8, want: bool) void {
         d.stage.mem[0] = filler;
         d.fromDevice(stage_addr, 8);
         const v = d.stage.mem[0];
@@ -223,7 +227,7 @@ const Edu = struct {
     }
 
     /// Both directions.
-    fn both(d: *Edu, name: []const u8, addr: Word, page: Page, write_ok: bool, read_ok: bool) void {
+    pub fn both(d: *Edu, name: []const u8, addr: Word, page: Page, write_ok: bool, read_ok: bool) void {
         d.load();
         d.write(name, addr, page, write_ok);
         d.read(addr, page);
@@ -248,19 +252,19 @@ fn result(name: []const u8, way: []const u8, now: Word, value: Word, before: Wor
 
 // ---- I/O mappings ----
 
-fn mint(d: *Edu, domain: Word) void {
+pub fn mint(d: *Edu, domain: Word) void {
     check("mint iospace", sel4.cnodeMint(root, d.space, depth, root, sel4.CapIOSpace, depth, sel4.AllRights, domain << 16 | d.dev << 3));
 }
 
-fn delete(s: Word) void {
+pub fn delete(s: Word) void {
     check("delete", sel4.cnodeDelete(root, s, depth));
 }
 
-fn mapPT(table: Word, d: *Edu, addr: Word) void {
+pub fn mapPT(table: Word, d: *Edu, addr: Word) void {
     check("map io page table", sel4.invoke(table, .X86IOPageTableMap, &.{addr}, &.{d.space}));
 }
 
-fn unmapPT(table: Word) void {
+pub fn unmapPT(table: Word) void {
     check("unmap io page table", sel4.invoke(table, .X86IOPageTableUnmap, &.{}, &.{}));
 }
 
@@ -268,13 +272,13 @@ fn tryMap(d: *Edu, page: Page, rights: Word, addr: Word) Msg {
     return sel4.invoke(page.io, .X86PageMapIO, &.{ rights, addr }, &.{d.space});
 }
 
-fn unmap(page: Page) void {
+pub fn unmap(page: Page) void {
     check("unmap page", sel4.invoke(page.io, .X86PageUnmap, &.{}, &.{}));
 }
 
 /// Map page for the device, with the tables that takes. Returns the last
 /// table it made (0: none).
-fn map(d: *Edu, page: Page, rights: Word, addr: Word) Word {
+pub fn map(d: *Edu, page: Page, rights: Word, addr: Word) Word {
     var last: Word = 0;
     for (0..6) |_| {
         const m = tryMap(d, page, rights, addr);
@@ -288,7 +292,7 @@ fn map(d: *Edu, page: Page, rights: Word, addr: Word) Word {
     @panic("too many table levels");
 }
 
-fn newTable(d: *Edu) Word {
+pub fn newTable(d: *Edu) Word {
     const table = d.tables;
     d.tables += 1;
     check("retype io page table", c.retypeAt(sel4.X86_IOPageTableObject, 0, table));
@@ -299,12 +303,28 @@ fn newTable(d: *Edu) Word {
 
 pub fn main(bi: *const c.BootInfo) void {
     print("ZEL4-DMA-BEGIN\n", .{});
+    const devices = setUp(bi) orelse return;
+    const a = &devices[0];
+    const b = &devices[1];
+    nothingMapped(a);
+    rightsAndUnmap(a);
+    tables(a);
+    twoDevices(a, b);
+
+    print("ZEL4-DMA-END failures={d}\n", .{c.failures});
+    if (c.failures == 0) print("ZEL4-DMA-OK\n", .{});
+}
+
+var edus: [2]Edu = undefined;
+
+/// Find the devices and map their registers.
+pub fn setUp(bi: *const c.BootInfo) ?*[2]Edu {
     c.bi = bi;
     c.findUntyped();
     if (sel4.capIdentify(sel4.CapIOSpace) == 0) {
         // The devices would reach all of memory.
         print("no IOMMU\n", .{});
-        return;
+        return null;
     }
 
     check("pci ports", sel4.invoke(sel4.CapIOPortControl, .X86IOPortControlIssue, &.{ 0xcf8, 0xcff, pci_ports, depth }, &.{root}));
@@ -313,31 +333,19 @@ pub fn main(bi: *const c.BootInfo) void {
         check("map cpu table", sel4.invoke(slot(i), label, &.{ vaddr, 0 }, &.{vs}));
     }
 
-    var devices: [2]Edu = undefined;
     var found: usize = 0;
     for (0..32) |dev| {
-        if (found == devices.len or configRead(dev, 0) != 0x11e81234) continue;
+        if (found == edus.len or configRead(dev, 0) != 0x11e81234) continue;
         // Memory space and bus master.
         configWrite(dev, 4, configRead(dev, 4) & 0xffff | 6);
         const bar = configRead(dev, 0x10) & ~@as(Word, 0xf);
         const regs = mapCPU(deviceFrame(bar), 3);
-        devices[found] = .{ .regs = @volatileCast(@as([*]volatile u8, @ptrCast(regs))), .dev = dev, .space = slot(10 + found), .tables = slot(400 + 100 * found) };
-        print("edu at 0:{x}.0, identification {x}\n", .{ dev, devices[found].reg32(0).* });
+        edus[found] = .{ .regs = @volatileCast(@as([*]volatile u8, @ptrCast(regs))), .dev = dev, .space = slot(10 + found), .tables = slot(400 + 100 * found) };
+        print("edu at 0:{x}.0, identification {x}\n", .{ dev, edus[found].reg32(0).* });
         found += 1;
     }
-    if (found != devices.len) @panic("two edu devices needed");
-
-    const a = &devices[0];
-    const b = &devices[1];
-    nothingMapped(a);
-    rightsAndUnmap(a);
-    tables(a);
-    twoDevices(a, b);
-    staleEntry(a);
-    tableAsPage(a);
-
-    print("ZEL4-DMA-END failures={d}\n", .{c.failures});
-    if (c.failures == 0) print("ZEL4-DMA-OK\n", .{});
+    if (found != edus.len) @panic("two edu devices needed");
+    return &edus;
 }
 
 /// Before the device has any table, and then the stage. The address is the
@@ -420,7 +428,7 @@ fn rightsAndUnmap(d: *Edu) void {
     d.write("untyped revoked", base, again, false);
 }
 
-fn physical(page: Page) Word {
+pub fn physical(page: Page) Word {
     return sel4.invoke(page.io, .X86PageGetAddress, &.{}, &.{}).mr[0];
 }
 
@@ -434,7 +442,9 @@ fn tables(d: *Edu) void {
     unmapPT(table);
     d.both("table unmapped", addr, page, false, false);
     mapPT(table, d, addr);
-    d.both("table mapped again", addr, page, true, true);
+    unmap(page);
+    _ = map(d, page, rw, addr);
+    d.both("table and page mapped again", addr, page, true, true);
     delete(table);
     d.both("table deleted", addr, page, false, false);
     unmap(page);
@@ -476,41 +486,4 @@ fn twoDevices(a: *Edu, b: *Edu) void {
     a.both("first device unmapped", base, pa, false, false);
     b.both("second device still", base, pb, true, true);
     unmap(pb);
-}
-
-/// An unmapped table keeps its entries (PLAN.md, M9 step 3): a page unmapped
-/// meanwhile is still the device's when the table is mapped again.
-fn staleEntry(d: *Edu) void {
-    const addr = base + 0x400000;
-    const page = newPage();
-    const table = map(d, page, rw, addr);
-    unmapPT(table);
-    unmap(page);
-    delete(page.io);
-    d.both("page unmapped without its table", addr, page, false, false);
-    mapPT(table, d, addr);
-    d.both("its table mapped again", addr, page, true, true);
-    delete(table);
-    d.both("the table deleted", addr, page, false, false);
-}
-
-/// One table more than there are levels is mapped as a page (PLAN.md, M9
-/// step 3): the device can write its entries, and use them once it is
-/// mapped as a table. The kernel rounds a table's address down to what the
-/// table covers, so the extra one goes in the first entry of the last level.
-fn tableAsPage(d: *Edu) void {
-    const addr = base + 0x600000;
-    const under = base + 0x800000;
-    const page = newPage();
-    const victim = newPage();
-    _ = map(d, page, rw, addr + 0x1000);
-    const table = newTable(d);
-    mapPT(table, d, addr);
-    d.loadWord(physical(victim) | 3);
-    d.fromDevice(addr, 8);
-    unmapPT(table);
-    mapPT(table, d, under);
-    d.both("a page never mapped, through an entry the device wrote", under, victim, true, true);
-    delete(table);
-    d.both("that table deleted", under, victim, false, false);
 }

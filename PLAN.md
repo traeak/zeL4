@@ -1936,10 +1936,7 @@ Steps:
    - `user/tests/iommu.zig`, a new section of `tests`: the errors, minting
      IOSpace caps, rights, a frame mapped for a device or the CPU but not
      both, and tables, pages and IOSpace caps unmapped and deleted out of
-     order. It also prints I/O page table entries: an unmapped table keeps
-     its entries, so a last-level table mapped one level up makes the page
-     it held count as a table, which the CPU can read.
-     `test-bootlog-iommu` runs it without an IOMMU, with
+     order. `test-bootlog-iommu` runs it without an IOMMU, with
      `intel-iommu`, with 39-bit addresses, and with two of the DMAR tables
      that have reserved regions.
    - `zig build test-sel4test-iommu`: sel4test built for this
@@ -1951,29 +1948,29 @@ Steps:
      where there are three.
    - Tables, compared once by hand: `tests` ends with mappings left in
      place, and in QEMU every entry reachable from the root table is the
-     same on both kernels, with and without reserved regions. The logs show
-     page table entries only, not the root and context tables.
-   - Planted, 17 bugs. The logs catch 15. The other two (the wrong table
-     width and the wrong domain number in the context table) only show in
-     the table comparison, which is not a build step.
+     same on both kernels, with and without reserved regions. The logs
+     cannot show these.
+   - Planted, 17 bugs. The logs of `tests` catch 13, and `dma` (step 4) two
+     more: read and write swapped, and the wrong table width. The wrong
+     domain number only shows in the table comparison, which is not a build
+     step. The last, clearing a table when it is unmapped, is what zeL4 does
+     since step 4.
    - Upstream bug, fixed here: the debug reference kernel stops on a failed
      assertion when an I/O address has bit 47 or above set and is not
      sign-extended, so any holder of an IOSpace cap can halt it. zeL4
      stores the low 48 bits, as upstream's release build does
      (`capIOAddress`). Checked by hand on both kernels; `tests` stays below
      2^47.
-   - Upstream behaviour, kept, since sel4test's IOPT0011 asks for it: an
-     unmapped I/O page table keeps its entries, unlike a CPU page table,
-     which is cleared. So a page unmapped, or its frame deleted, while its
-     table is out is still in the table when that is mapped again, and by
-     the code a device could then reach memory that has since become
-     something else, kernel objects included. `tests` shows the entry is
-     left ("the page's entry is left"); that a device gets through is for
-     step 4 to show.
+   - Upstream behaviour, kept in this step and changed in step 4, which
+     shows that a device gets through: an unmapped I/O page table keeps its
+     entries, unlike a CPU page table, which is cleared. So a page unmapped,
+     or its frame deleted, while its table is out is still in the table when
+     that is mapped again, and by the code a device could then reach memory
+     that has since become something else, kernel objects included.
    - Upstream behaviour, kept: one I/O page table more than there are levels
      is accepted and goes where a page would, readable and writable by the
-     device. With the point above, a device could by the code write that
-     table's entries before it is mapped as a table. Also for step 4.
+     device. With the point above, a device could write that table's
+     entries before it is mapped as a table; step 4 ends that too.
    - Upstream behaviour, kept: with three levels, address bits above 38 are
      ignored, so 2^39 is the same place as 0.
    - The full matrix, with `test-sel4test-iommu` added, passes (16, 14, 29,
@@ -2000,37 +1997,45 @@ Steps:
      CPU models; 8 each under KVM, 3 each on the emulator), up to six at a
      time.
    - One refusal is not reported: the write-only page's read, just after a
-     write there. QEMU raises no fault for it (its trace has 33 fault
-     records in a run, and the reference prints 33 reports). With the read
+     write there. QEMU raises no fault for it (with the task as
+     first written, its trace has 33 fault records in a run, and the
+     reference prints 33 reports). With the read
      first it is reported, so QEMU's cached translation is the likely
      reason. The kernel drops none.
-   - Upstream behaviour, kept, now shown to matter (step 3 has the code's
-     side): the device reaches memory through entries that no cap accounts
-     for. In `dma` that memory is still the root task's own.
-     - A page unmapped, and its cap deleted, while its table is out is
-       reached by the device again once the table is mapped again.
+   - Upstream hole, closed here: on the reference a device reaches memory
+     through I/O page table entries that no cap accounts for, because an
+     unmapped table keeps its entries.
+     - A page unmapped, or its untyped revoked and the memory made into
+       something else, while its table is out is reached again once the
+       table is mapped again.
      - An I/O page table mapped as a page is written by the device, and its
-       entries count once it is mapped as a table. The test reaches a page
-       never mapped for the device this way; the address is the device's to
-       choose, so the code allows any physical address.
-     Checked once by hand, on both kernels: with the table out, the page's
-     untyped is revoked and made into a new page; with the table back, the
-     device reads and writes the new page. By the code it could as well be
-     a kernel object, or belong to another task; that was not tried.
-     To decide: whether zeL4 should differ. Clearing a table when it is
-     unmapped would end both, but sel4test's IOPT0011 asks for the entries
-     to be kept.
+       entries count once it is mapped as a table. By the code they can hold
+       any physical address.
+     zeL4 clears a table when it is unmapped, after the IOTLB invalidation,
+     as both kernels do with CPU page tables; also when the table was out of
+     reach already, its IOSpace cap or a table above it having gone first.
+     Deleting the cap does not clear the table, as with CPU page tables: the
+     memory is cleared before it is used again.
+   - `zig build test-clear-iommu` (`user/tests/dma_clear.zig`, zeL4 only, as
+     `test-races-smp`) checks this with 48-bit and 39-bit addresses; the
+     reference fails each of its cases. `tests` and `dma` no longer look at
+     what a table mapped again holds. sel4test's IOPT0011 asks for the page
+     to be kept, so it passes on the reference and fails on zeL4:
+     `sel4test-diff --differs` makes sure of both.
+     Planted: no clearing, half the table cleared, and not clearing a table
+     out of reach; all caught. Clearing before the invalidation would leave
+     a race with the device, which no test shows.
+   - The full matrix with these two changes, and `test-clear-iommu` added,
+     passes (18, 15, 23, 41 min; 952 steps each).
    - Planted, against the boot log comparison. Caught: no IOTLB
      invalidation after unmapping a page, or a table; no invalidation after
      deleting the IOSpace cap, or of the context cache only; the report's
      direction, address or reason wrong; the report left out; and from step
-     3, read and write swapped, the table cleared on unmap, and the table
-     width, which the logs missed before. Not caught: step 3's wrong domain
-     number, since the kernel always invalidates everything. The
-     fault record not cleared makes the kernel repeat one report without
-     end (22071 times in 12 s), and that hangs the check instead of failing
-     it: `qemu-check` looks at its deadline only when no output is waiting.
-     Not fixed.
+     3, read and write swapped and the table width, which `tests` misses.
+     Not caught: step 3's wrong domain number, since the kernel always
+     invalidates everything. The fault record not cleared makes the kernel
+     repeat one report without end (22071 times in 12 s), which hangs the check instead of failing it:
+     `qemu-check` looks at its deadline only when no output is waiting.
    - The full matrix, with `dma` in `test-bootlog-iommu` and
      `test-ref-iommu`, passes (17, 16, 27, 42 min; 946 steps each).
    - Not tested: several faults in one report, the fault overflow bit, a

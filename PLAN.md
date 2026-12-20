@@ -2103,8 +2103,8 @@ Steps:
      event is in memory; the kernel did not wait for it until step 6.
 6. **Hardware.** The Ryzen 5 3600: enabling AMD-Vi, mapping and unmapping,
    and blocking a real device's DMA. VT-d stays checked in QEMU only,
-   without an Intel machine. *Prepared (2026-12-20); not yet run on the
-   machine.*
+   without an Intel machine. *Done (2026-12-20): every IOMMU
+   entry passes on the machine; results below.*
    - The device is HD Audio, which PCs commonly have on the board and on the
      graphics card, and which QEMU has too (`intel-hda`).
      `user/tests/hda.zig`, written from Intel's specification, finds up to
@@ -2153,7 +2153,8 @@ Steps:
      settings used there. If the firmware has an "IOMMU" setting, set it to
      Enabled (Auto may leave the IOMMU out of the ACPI tables). Delete the
      old `EFI` and `boot` from the stick first. Run stub, bidump, tests,
-     hello, then hda, and photograph each last screen; for stub also the lines with `IOMMU` and `ACPI`.
+     hello, then hda, and photograph each last screen; for stub also the
+     lines with `IOMMU` and `ACPI`.
    - Expected: "ACPI: 1 AMD IOMMUs detected", "IOMMU 0x0: features 0x...",
      "IOMMU 0x0: enabling... enabled", then each task's marker as on one
      core. For hda, each controller: "both pages mapped" and "command page
@@ -2169,8 +2170,32 @@ Steps:
      something it refuses. The table itself, from Linux on the machine:
      `sudo xxd /sys/firmware/acpi/tables/IVRS`.
    - The full matrix passes (20, 19, 30, 47 min; 1061 steps each).
-   - Not tested until then: the list at the end of step 5, except the
-     counters' registers, and the wait for an event.
+   - Results (2026-12-20, four photos and a video, not kept in the repo):
+     - Boot: "IOMMU 0x0: features 0x58f77ef22294a5a", 3 page-table levels,
+       "enabling... enabled". The features and the I/O APIC ids (13 and 14)
+       are those of the real table above. The lines of the IVRS scan had
+       left the screen.
+     - stub, bidump, tests and hello end with their markers
+       (`ZEL4-STUB-OK`, `ZEL4-PREEMPT-OK`, `ZEL4-TESTS-END failures=0`,
+       `ZEL4-HELLO-OK`). Kernel stack high water: 1184, 1184, 1200 and 1184
+       bytes.
+     - hda: two controllers, the graphics card's at 8:0.1 (codec 1002aa01)
+       and the board's at a:0.4 (codec 10ec0897). On both, "both pages
+       mapped" and "command page read-only" arrived and the other six were
+       blocked: `ZEL4-HDA-END tested=2 failures=0`, `ZEL4-HDA-OK`.
+     - Each "blocked" has its fault lines, from the right device and at the
+       right address (the pages' physical addresses, 0x8000000 for the
+       command, 0x8200000 or 0x8200008 for the reply), "write" for writes.
+       The flags fit: 0x50 and 0x70 (no permission) without tables and for
+       the write to a read-only page, 0x0 and 0x20 (not present) for
+       unmapped pages. None came from another device, and none is garbled.
+     - Unlike in QEMU, a controller whose command is blocked or missing
+       still writes a reply, so "no tables" shows a read and a write. The
+       graphics card also reads the reply page.
+   - Not tested: more than one IOMMU, reserved regions and aliases on
+     hardware, the event log's overflow on hardware, and an IOMMU that
+     firmware left on. Nothing shows whether the kernel ever had to wait for
+     an event.
 
 Not planned: the IOMMU together with SMP, which would be a fourth
 configuration; interrupt remapping, which upstream does not have either.

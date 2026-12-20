@@ -2268,6 +2268,16 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   (10-15% in the first runs, within 1% in the quieter one; repeat on an
   idle host or on hardware); runs on the test machine (the stick has neither the
   benchmark nor the release kernels yet).
+- On the USB stick (2026-12-20): a submenu "IPC benchmark" with the six
+  kernels of `bench-ipc`, zeL4's with the fastpath first; the reference's
+  are built with the framebuffer console (`tools/ref/build.sh`
+  `patched-fb-bench`, `patched-fb-bench-fastpath`, and the console
+  reference for "reference debug"). Each prints the TSC rate the kernel
+  measured at boot (`tsc_mhz`) and each median in nanoseconds too, so a
+  photo of the screen is enough. `test-usb` boots every entry (markers and
+  screen only; under `test-usb` the runs go in parallel, so their numbers
+  mean nothing), and zeL4's two kernels with the fastpath must report
+  having taken it. Not yet run on the test machine.
 - With zeL4's fastpath (2026-12-20), one of three runs in a row, whose
   medians agree within 1%:
 ```

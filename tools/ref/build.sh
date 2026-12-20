@@ -18,6 +18,9 @@
 # its generator oracles in <out-dir>/oracle-smp (PLAN.md, M8). With
 # "patched-smp", "patched" and "smp" together, in <out-dir>/build-patched-smp,
 # and with "patched-fb-smp", "patched-fb" and "smp", in build-patched-fb-smp.
+# With "patched-fb-bench" or "patched-fb-bench-fastpath", "patched-fb" and
+# "bench" or "bench-fastpath" together, in <out-dir>/build-<variant>, for the
+# IPC benchmark on the test machine.
 # With "iommu", the unpatched source with VT-d (CONFIG_IOMMU) in
 # <out-dir>/build-iommu, its generator oracles in <out-dir>/oracle-iommu
 # (PLAN.md, M9);
@@ -43,7 +46,12 @@ if [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ]; then
     nodes=4
     domains=1
 fi
-if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ]; then
+case $variant in
+patched-fb-bench) debug=OFF; fastpath=OFF ;;
+patched-fb-bench-fastpath) debug=OFF ;;
+esac
+if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ] ||
+    [ "$variant" = patched-fb-bench ] || [ "$variant" = patched-fb-bench-fastpath ]; then
     here=$(cd "$(dirname "$0")" && pwd)
     patchfiles="$here/patches/*.patch"
     case $variant in patched-fb*) patchfiles="$patchfiles $here/fb-patches/*.patch" ;; esac

@@ -13,7 +13,7 @@
 //             takes messages up to this length)
 //   call10    the same with 10 words (6 through the IPC buffer)
 // Each line gives the median and the minimum of the batches' mean cost in
-// TSC ticks, to a tenth. The numbers depend on the machine and on timing;
+// TSC ticks, to a tenth, and the median in nanoseconds. The numbers depend on the machine and on timing;
 // they are not compared by the output tests.
 //
 // Uses only system calls that every kernel configuration has, apart from
@@ -94,6 +94,25 @@ fn runOnce(comptime op: Op) void {
     }
 }
 
+/// The TSC's rate as the kernel measured it at boot, from the extra
+/// bootinfo after the bootinfo frame; 0 if it is not there.
+fn tscMhz() u32 {
+    const base = @intFromPtr(bi) + 4096;
+    var off: usize = 0;
+    while (off < bi.extraLen) {
+        const h: *align(1) const t.seL4_BootInfoHeader = @ptrFromInt(base + off);
+        if (h.id == t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ) {
+            const mhz: *align(1) const u32 = @ptrFromInt(base + off + @sizeOf(t.seL4_BootInfoHeader));
+            return mhz.*;
+        }
+        if (h.len == 0) break;
+        off += h.len;
+    }
+    return 0;
+}
+
+var tsc_mhz: u32 = 0;
+
 /// Mean cost per operation of each batch, in tenths of a tick.
 var results: [batches]u64 = @splat(0);
 
@@ -109,7 +128,9 @@ fn measure(comptime op: Op) void {
     std.mem.sort(u64, &results, {}, std.sort.asc(u64));
     const med = results[batches / 2];
     const min = results[0];
-    print("IPCBENCH {s} median={d}.{d} min={d}.{d}\n", .{ @tagName(op), med / 10, med % 10, min / 10, min % 10 });
+    // Tenths of a tick to nanoseconds.
+    const ns = if (tsc_mhz == 0) 0 else med * 100 / tsc_mhz;
+    print("IPCBENCH {s} median={d}.{d} min={d}.{d} median_ns={d}\n", .{ @tagName(op), med / 10, med % 10, min / 10, min % 10, ns });
 }
 
 pub fn main(boot: *const t.seL4_BootInfo) void {
@@ -134,7 +155,8 @@ pub fn main(boot: *const t.seL4_BootInfo) void {
         .tls = &thread_tls,
         .entry = &serverMain,
     }));
-    print("IPCBENCH batches={d} per_batch={d} (TSC ticks per round trip)\n", .{ batches, per_batch });
+    tsc_mhz = tscMhz();
+    print("IPCBENCH batches={d} per_batch={d} tsc_mhz={d} (TSC ticks per round trip)\n", .{ batches, per_batch, tsc_mhz });
     measure(.yield);
     measure(.call0);
     measure(.call4);

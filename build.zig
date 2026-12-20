@@ -466,8 +466,8 @@ pub fn build(b: *std.Build) void {
     // M9: the IOMMU configuration, zeL4 against the IOMMU reference, boot to
     // halt. Every root task without an IOMMU and with QEMU's intel-iommu;
     // then bidump (which prints the bootinfo, untypeds included) with other
-    // CPU models, other intel-iommu settings, amd-iommu (which neither kernel
-    // knows), and a second DMAR table (tools/dmar) with reserved regions or
+    // CPU models, other intel-iommu settings, amd-iommu with the IOMMU
+    // disabled, and a second DMAR table (tools/dmar) with reserved regions or
     // with entries the kernels refuse; and tests with 39-bit I/O addresses and
     // with reserved regions; and dma, which has two of QEMU's edu devices do
     // DMA. Two cases stop the boot: their logs are compared up to the reason.
@@ -500,7 +500,9 @@ pub fn build(b: *std.Build) void {
             cases.append(b.allocator, .{ .name = name, .task = iommu.bidump, .args = vtd, .cpu = cpu }) catch @panic("OOM");
         cases.appendSlice(b.allocator, &.{
             .{ .name = "disabled", .task = iommu.bidump, .args = vtd ++ .{ "-append", "disable_iommu" } },
-            .{ .name = "amd-iommu", .task = iommu.bidump, .args = &.{ "-device", "amd-iommu" } },
+            // zeL4 uses AMD's, the reference does not know it: the same only
+            // when zeL4 is told not to (see test-amd-iommu).
+            .{ .name = "amd-disabled", .task = iommu.bidump, .args = &.{ "-device", "amd-iommu", "-append", "disable_iommu" } },
             .{ .name = "vtd-aw39", .task = iommu.bidump, .args = &.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } },
             .{ .name = "vtd-caching", .task = iommu.bidump, .args = &.{ "-device", "intel-iommu,intremap=off,caching-mode=on" }, .end = "A Caching Mode of 1 is unsupported" },
             .{ .name = "rmrr-large", .task = iommu.bidump, .args = vtd, .table = "large", .end = "free memory management initialization failed" },
@@ -551,12 +553,124 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // M9: AMD-Vi (PLAN.md, M9 step 5). The reference does not support it, so
+    // zeL4 with QEMU's amd-iommu is compared with zeL4 with intel-iommu, which
+    // test-bootlog-iommu compares with the reference. Without dma-remap QEMU
+    // lets every device through.
+    const test_amd_iommu = b.step("test-amd-iommu", "zeL4's IOMMU kernel prints the same with QEMU's amd-iommu as with intel-iommu, and refuses what it does not support (M9)");
+    const amd_iommu_args: []const []const u8 = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" };
+    {
+        const ivrs = b.addExecutable(.{
+            .name = "ivrs",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/ivrs/main.zig"),
+                .target = host,
+                .optimize = .Debug,
+            }),
+        });
+        const dmar = b.addExecutable(.{
+            .name = "dmar",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/dmar/main.zig"),
+                .target = host,
+                .optimize = .Debug,
+            }),
+        });
+        const end = "Kernel entry via";
+        const Case = struct { task: *std.Build.Step.Compile, cpu: []const u8 = "", cpu_name: []const u8 = "", table: ?[]const u8 = null };
+        var cases: std.ArrayList(Case) = .empty;
+        for ([_]*std.Build.Step.Compile{ iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.? }) |task| {
+            cases.append(b.allocator, .{ .task = task, .cpu = qemu_cpu }) catch @panic("OOM");
+        }
+        for (cpus[1..], [_][]const u8{ "rome", "skylake-client", "skylake-server" }) |cpu, name| {
+            for ([_]*std.Build.Step.Compile{ iommu.tests, iommu.dma.? }) |task|
+                cases.append(b.allocator, .{ .task = task, .cpu = cpu, .cpu_name = name }) catch @panic("OOM");
+        }
+        // The same reserved regions, in each kind of table.
+        for ([_][]const u8{ "one", "shared" }) |table|
+            cases.append(b.allocator, .{ .task = iommu.tests, .cpu = qemu_cpu, .table = table }) catch @panic("OOM");
+
+        for (cases.items) |c| {
+            const name = b.fmt("{s}{s}{s}{s}{s}", .{ c.task.name, if (c.cpu_name.len == 0) "" else "-", c.cpu_name, if (c.table == null) "" else "-", c.table orelse "" });
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_][]const u8{ "intel", "amd" }, 0..) |kind, i| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("{s} log {s}-iommu", .{ name, kind }));
+                run.addArgs(&.{ "--expect", end, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-{s}-iommu.log", .{ name, kind }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(c.cpu, kvm));
+                run.addArgs(&edu_devices);
+                run.addArgs(if (i == 0) &.{ "-device", "intel-iommu,intremap=off" } else amd_iommu_args);
+                if (c.table) |table| {
+                    const gen = b.addRunArtifact(if (i == 0) dmar else ivrs);
+                    gen.addArg(table);
+                    const out = gen.addOutputFileArg(b.fmt("{s}-{s}.bin", .{ table, kind }));
+                    run.addArg("-acpitable");
+                    run.addPrefixedFileArg(if (i == 0) "sig=DMAR,data=" else "sig=IVRS,data=", out);
+                }
+                run.addArg("-kernel");
+                run.addFileArg(kernel_iommu32);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff amd-iommu {s}", .{name}));
+            diff.addArgs(&.{ "--iommus", end });
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_amd_iommu.dependOn(&diff.step);
+        }
+
+        // The IOMMU's registers (16 KiB at 0xfed80000) are not user space's:
+        // the index shows that no untyped before this one has a part of them.
+        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_iommu32, iommu.bidump, &.{ "ACPI: 1 AMD IOMMUs detected", "untyped 22: paddr=0xfed84000 sizeBits=14 device", "ZEL4-BI-END" }, amd_iommu_args));
+        // Tables the kernel refuses; it then runs without an IOMMU.
+        for ([_][2][]const u8{
+            .{ "many", "Too many IVMD entries, disabling" },
+            .{ "all", "IVMD type 0x20 flags 0x7 not supported, disabling" },
+            .{ "range", "IVMD type 0x22 flags 0x7 not supported, disabling" },
+            .{ "exclusion", "IVMD type 0x21 flags 0x8 not supported, disabling" },
+            .{ "above", "IVMD region above 4GiB, disabling" },
+            .{ "wraps", "IVMD region above 4GiB, disabling" },
+            .{ "segment", "IVHD at 0xfed00000 not supported, disabling" },
+            .{ "iommu-above", "IVHD at 0x1fed80000 not supported, disabling" },
+            .{ "iommus", "too many IOMMUs, disabling" },
+            .{ "empty-block", "malformed IVRS, disabling" },
+            .{ "long-block", "malformed IVRS, disabling" },
+            .{ "short-ivhd", "malformed IVHD, disabling" },
+            .{ "unknown", "Unknown IVRS block type: 30" },
+        }) |c| {
+            const gen = b.addRunArtifact(ivrs);
+            gen.addArg(c[0]);
+            const out = gen.addOutputFileArg(b.fmt("{s}.ivrs", .{c[0]}));
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("qemu-check ivrs {s}", .{c[0]}));
+            run.addArgs(&.{ "--expect", c[1], "--expect", "ZEL4-BI-END", "--timeout", "120", "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArgs(amd_iommu_args);
+            run.addArg("-acpitable");
+            run.addPrefixedFileArg("sig=IVRS,data=", out);
+            run.addArg("-kernel");
+            run.addFileArg(kernel_iommu32);
+            run.addArg("-initrd");
+            run.addArtifactArg(iommu.bidump);
+            run.has_side_effects = true;
+            test_amd_iommu.dependOn(&run.step);
+        }
+    }
+
     // M9: checks that the IOMMU reference fails, on zeL4 alone (PLAN.md, M9
     // step 4).
     const test_clear_iommu = b.step("test-clear-iommu", "zeL4's IOMMU kernel: a device reaches nothing through I/O page tables unmapped and mapped again, where the reference leaves entries (M9)");
     for ([_][]const u8{ "", ",aw-bits=39" }) |aw| {
         const vtd = b.fmt("intel-iommu,intremap=off{s}", .{aw});
         test_clear_iommu.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_iommu32, iommu.dma_clear.?, &.{"ZEL4-DMA-CLEAR-OK"}, &(edu_devices ++ [_][]const u8{ "-device", vtd })));
+    }
+    for (cpus) |cpu| {
+        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.dma_clear.?, &.{"ZEL4-DMA-CLEAR-OK"}, &(edu_devices ++ amd_iommu_args[0..2].*)));
     }
 
     // M8: checks that the SMP reference fails, on zeL4 alone (PLAN.md, M8
@@ -731,32 +845,36 @@ pub fn build(b: *std.Build) void {
     // All the builds install into the same .ref/venv.
     build_st_iommu.step.dependOn(&build_st_smp.step);
     {
-        var logs: [2]std.Build.LazyPath = undefined;
-        for ([_]std.Build.LazyPath{ ref_iommu_kernel32, kernel_iommu32 }, 0..) |k, i| {
+        var logs: [3]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_iommu_kernel32, kernel_iommu32, kernel_iommu32 }, [_][]const u8{ "reference", "zeL4", "zeL4 amd-iommu" }, [_][]const u8{ "ref", "zel4", "zel4-amd" }, 0..) |k, kernel_name, file, i| {
             const run = b.addRunArtifact(qemu_check);
-            run.setName(b.fmt("sel4test iommu {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.setName(b.fmt("sel4test iommu {s}", .{kernel_name}));
             run.step.dependOn(&build_st_iommu.step);
             run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
-            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-iommu-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-iommu-{s}.log", .{file}));
             run.addArgs(&.{ "--", "qemu-system-x86_64" });
             var args = qemuArgs(qemu_cpu, kvm);
             args[5] = "3G";
             run.addArgs(&args);
-            run.addArgs(&.{ "-device", "intel-iommu,intremap=off", "-kernel" });
+            run.addArgs(if (i == 2) amd_iommu_args else &.{ "-device", "intel-iommu,intremap=off" });
+            run.addArg("-kernel");
             run.addFileArg(k);
             run.addArgs(&.{ "-initrd", ".ref/sel4test/build-iommu/images/sel4test-driver-image-x86_64-pc99" });
             run.has_side_effects = true;
         }
-        const diff = b.addRunArtifact(sel4test_diff);
-        diff.setName("sel4test-diff iommu");
-        for ([_][]const u8{ "IOPT0001", "IOPT0002", "IOPT0004", "IOPT0008", "IOPT0009", "IOPT0011" }) |name|
-            diff.addArgs(&.{ "--require", name });
-        // Asks for a table's entries to be kept while it is unmapped.
-        diff.addArgs(&.{ "--differs", "IOPT0011" });
-        diff.addFileArg(logs[0]);
-        diff.addFileArg(logs[1]);
-        diff.has_side_effects = true;
-        test_sel4test_iommu.dependOn(&diff.step);
+        // zeL4 with AMD's IOMMU against the same reference run.
+        for (logs[1..], [_][]const u8{ "sel4test-diff iommu", "sel4test-diff iommu amd-iommu" }) |log, diff_name| {
+            const diff = b.addRunArtifact(sel4test_diff);
+            diff.setName(diff_name);
+            for ([_][]const u8{ "IOPT0001", "IOPT0002", "IOPT0004", "IOPT0008", "IOPT0009", "IOPT0011" }) |name|
+                diff.addArgs(&.{ "--require", name });
+            // Asks for a table's entries to be kept while it is unmapped.
+            diff.addArgs(&.{ "--differs", "IOPT0011" });
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(log);
+            diff.has_side_effects = true;
+            test_sel4test_iommu.dependOn(&diff.step);
+        }
     }
 
     // ---- GRUB/UEFI boot (M7) ------------------------------------------------

@@ -97,6 +97,7 @@ const smp_files = if (config.enable_smp_support) .{
 const iommu_files = if (config.iommu) .{
     @import("arch/x86/object/iospace.zig"),
     @import("plat/pc99/intel-vtd.zig"),
+    @import("plat/pc99/amd-vi.zig"),
 } else .{};
 
 comptime {

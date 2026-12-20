@@ -1893,7 +1893,8 @@ Steps:
    - `zig build test-bootlog-iommu` compares zeL4 with the reference, boot
      to halt: each root task without an IOMMU and with `intel-iommu`, and
      `bidump` on the three other CPU models, with `disable_iommu`,
-     `amd-iommu`, 39-bit addresses, and extra DMAR tables. With
+     `amd-iommu` (since step 5 only with `disable_iommu`), 39-bit
+     addresses, and extra DMAR tables. With
      `caching-mode=on`, which the kernel refuses, the logs are compared up
      to the reason.
    - Reserved regions (RMRRs) are tested after all. QEMU's table has none,
@@ -2042,16 +2043,65 @@ Steps:
    - Not tested: several faults in one report, the fault overflow bit, a
      device behind a bridge, and the devices without an IOMMU (the task
      stops, as they would reach all of memory).
-5. **AMD-Vi.** IVRS scan, device table, command and event buffers, and I/O
-   page tables behind the same caps; which IOMMU to use is decided at boot
-   by the ACPI table found. *Check: step 4's root task prints the same on
-   zeL4 with `amd-iommu` as with `intel-iommu`, kernel lines aside.*
-   To settle first: where the contiguous device table comes from at boot;
-   how events are noticed (the interrupt is set up through PCI
-   configuration space, which the kernel does not touch today); IVRS unity
-   ranges, the counterpart of RMRRs; and whether QEMU's
-   `dma-remap` option (off by default, added for passed-through host
-   devices) matters for an emulated one.
+5. **AMD-Vi.** *Done (2026-12-20), in QEMU.*
+   - `kernel/plat/pc99/amd-vi.zig`, new code written from AMD's
+     specification (48882), and `acpi_ivrs_scan` in `acpi.zig`. The IVRS is
+     looked at when the DMAR scan finds no IOMMU. The caps are the same:
+     what depends on the kind of IOMMU in `iospace.zig` sits in a few
+     functions there, and the VT-d code still reads against the C.
+   - Device table: 2 MiB, an entry for each of the 65536 requester IDs, from
+     the boot's page table allocator, which hands out consecutive pages. An
+     entry that is not valid lets DMA through, so every entry is valid from
+     the start and grants nothing.
+   - Three table levels (39-bit addresses), as VT-d when it has the choice.
+   - Domain IDs: the IOTLB is tagged with them, and two devices with
+     different tables must not share one. The kernel uses the device's own
+     ID, not the number in the IOSpace cap, which user space picks.
+   - Faults: the IOMMU writes them to a log and sends an interrupt, which is
+     set up through the MSI capability of its PCI function, at boot only. A
+     root task with the I/O port cap can turn that interrupt off; the
+     blocking does not depend on it.
+   - Reserved regions (IVMD blocks, the counterpart of RMRRs) are mapped for
+     single devices below 4 GiB. Blocks for all devices or for a range,
+     exclusion ranges, other PCI segments and registers above 4 GiB are
+     refused: the kernel then runs without an IOMMU, with a line of output,
+     as upstream does for what it does not support in a DMAR.
+   - QEMU needs `dma-remap=on`; without it every device gets through. Its
+     events always have address 0 (`amdvi_setevent_bits` shifts by 64, seen
+     in the source of 11.1.3) and no write flag, so on QEMU every report says
+     "read" and address 0. It reports an 8-byte transfer twice.
+   - `zig build test-amd-iommu`: the reference has no AMD-Vi, so zeL4 with
+     `amd-iommu` is compared with zeL4 with `intel-iommu`
+     (`bootlog-diff --iommus`), from the end of the boot to the halt:
+     `hello`, `tests`, `dma` and `dma_clear`, `tests` and `dma` on the four
+     CPU models, and `tests` with the same reserved regions in both kinds
+     of table (`tools/ivrs`). The kernel's error lines are compared, and
+     the place and device of fault reports, but not their number or text:
+     with the trace on, QEMU raised 54 faults in a run of `dma` and the
+     kernel printed 54 reports. Also: the registers are not in the
+     untypeds, and 13 tables with blocks the kernel refuses or skips.
+     `test-sel4test-iommu` also runs sel4test with `amd-iommu`, against the
+     reference with `intel-iommu`.
+   - Planted, 15 bugs. Caught, 13: entries not valid, or without a
+     level count; no invalidation of device entries at boot; no IOTLB
+     invalidation, or with the wrong domain, in the command or in the entry;
+     read and write swapped; the wrong next level; no interrupt; the log's
+     head not moved; the wrong device reported; no reserved regions; the
+     registers left to user space (after the check was made stricter). Not
+     caught: no invalidation when a device entry changes, since QEMU reads
+     the entry each time, and the log's interrupt bit not cleared, which
+     QEMU does not need.
+   - Not covered by a build step: the event log's overflow. Checked by hand
+     with an eight-entry log that was not read until it was full: one line
+     of output, then 46 more reports, and `dma` passes.
+   - The full matrix, with `test-amd-iommu` added, passes (20, 19, 26, 45 min;
+     1028 steps each).
+   - Not tested: more than one IOMMU, the firmware's flags for the control
+     register, performance counter registers, aliases (devices behind a
+     PCI bridge, whose DMA comes from the bridge's ID), and an IOMMU that
+     firmware left on. For step 6: hardware may move the event log's tail
+     before the event is in memory; the kernel does not wait for it, so such
+     an event would be reported wrong.
 6. **Hardware.** The Ryzen 5 3600: enabling AMD-Vi, and mapping and
    unmapping. It has no `edu`, so blocking a real device's DMA there
    needs a driver for one. VT-d stays checked in QEMU only, without an

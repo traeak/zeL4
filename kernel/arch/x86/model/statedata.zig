@@ -202,6 +202,8 @@ pub var x86KScacheLineSizeBits: u32 = 0;
 pub var x86KSnumDrhu: u32 = 0;
 
 // CONFIG_IOMMU only:
+/// zeL4: the IOMMUs are AMD's (plat/pc99/amd-vi.zig), not Intel's.
+pub var x86KSamdVi: bool = false;
 /// Intel VT-d Root Entry Table
 pub var x86KSvtdRootTable: if (config.iommu) [*]@import("hardware").vtd_rte_t else void = undefined;
 pub var x86KSnumIOPTLevels: u32 = 0;

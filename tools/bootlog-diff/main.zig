@@ -27,7 +27,15 @@
 // added: source and destination must each lie in one region (PLAN.md, M7:
 // upstream's move crossed memory holes).
 //
-// Usage: bootlog-diff <end-marker> <reference.log> <zel4.log>
+// With --iommus, both logs are zeL4's, with different kinds of IOMMU (Intel's
+// first). They are compared from the end of the boot on, and:
+//   - reports of refused DMA that follow each other are taken as one, and only
+//     the device in them is compared: the IOMMUs report different things, and
+//     QEMU's split a transfer differently;
+//   - the address of a TCB is replaced with '*': the IOMMUs' tables take
+//     different amounts of memory.
+//
+// Usage: bootlog-diff [--iommus] <end-marker> <reference.log> <zel4.log>
 
 const std = @import("std");
 
@@ -327,11 +335,49 @@ fn extract(arena: std.mem.Allocator, text: []const u8, end_marker: []const u8) !
     return error.EndMarkerNotFound;
 }
 
+const boot_end = "Booting all finished";
+const dma_report = " page fault from ";
+
+/// The lines after the boot, for --iommus (see the header).
+fn normalizeIommu(arena: std.mem.Allocator, lines: []const []const u8) ![]const []const u8 {
+    const start = for (lines, 0..) |l, i| {
+        if (std.mem.startsWith(u8, l, boot_end)) break i;
+    } else return error.BootNotFinished;
+    var out: std.ArrayList([]const u8) = .empty;
+    var last_report: ?[]const u8 = null;
+    for (lines[start..]) |l| {
+        if (std.mem.startsWith(u8, l, "IOMMU: DMA ")) {
+            const at = std.mem.indexOf(u8, l, dma_report) orelse return error.BadReport;
+            const rest = l[at + dma_report.len ..];
+            const device = rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse return error.BadReport];
+            if (last_report) |d| if (std.mem.eql(u8, d, device)) continue;
+            last_report = device;
+            try out.append(arena, try std.mem.concat(arena, u8, &.{ "IOMMU: DMA refused from ", device }));
+            continue;
+        }
+        last_report = null;
+        try out.append(arena, try maskTcb(arena, l));
+    }
+    return out.items;
+}
+
+fn maskTcb(arena: std.mem.Allocator, line: []const u8) ![]const u8 {
+    for ([_][]const u8{ " T0x", "from user thread 0x" }) |key| {
+        const at = (std.mem.indexOf(u8, line, key) orelse continue) + key.len;
+        var end = at;
+        while (end < line.len and std.ascii.isHex(line[end])) end += 1;
+        return std.mem.concat(arena, u8, &.{ line[0..at], "*", line[end..] });
+    }
+    return line;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
+    const all_args = try init.minimal.args.toSlice(arena);
+    const iommus = 1 < all_args.len and std.mem.eql(u8, all_args[1], "--iommus");
+    const args = if (iommus) all_args[1..] else all_args;
     if (args.len != 4) {
-        std.debug.print("usage: bootlog-diff <end-marker> <reference.log> <zel4.log>\n", .{});
+        std.debug.print("usage: bootlog-diff [--iommus] <end-marker> <reference.log> <zel4.log>\n", .{});
         return 2;
     }
     const cwd = std.Io.Dir.cwd();
@@ -352,12 +398,21 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
 
-    normalizeUntypeds(arena, &ref, &zel) catch |err| {
-        std.debug.print("bootlog-diff: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    ref = try maskReserved(arena, ref);
-    zel = try maskReserved(arena, zel);
+    if (iommus) {
+        for ([_]*[]const []const u8{ &ref, &zel }) |log| {
+            log.* = normalizeIommu(arena, log.*) catch |err| {
+                std.debug.print("bootlog-diff: {s}\n", .{@errorName(err)});
+                return 1;
+            };
+        }
+    } else {
+        normalizeUntypeds(arena, &ref, &zel) catch |err| {
+            std.debug.print("bootlog-diff: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        ref = try maskReserved(arena, ref);
+        zel = try maskReserved(arena, zel);
+    }
 
     var mismatches: usize = 0;
     const n = @max(ref.len, zel.len);
@@ -375,6 +430,37 @@ pub fn main(init: std.process.Init) !u8 {
     }
     std.debug.print("bootlog-diff: {d} lines match\n", .{ref.len});
     return 0;
+}
+
+test "logs with different IOMMUs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = try normalizeIommu(arena, &.{
+        "IOMMU 0x0: enabling... enabled",
+        "Booting all finished, dropped to user space",
+        "IOMMU: DMA read page fault from 0x28 (bus: 0x0/dev: 0x5/fun: 0x0) on address 0x0:0 with flags 0xa",
+        "IOMMU: DMA write page fault from 0x28 (bus: 0x0/dev: 0x5/fun: 0x0) on address 0x0:8 with reason code 0x2",
+        "IOMMU: DMA read page fault from 0x30 (bus: 0x0/dev: 0x6/fun: 0x0) on address 0x0:0 with flags 0xa",
+        "a: blocked",
+        "IOMMU: DMA read page fault from 0x30 (bus: 0x0/dev: 0x6/fun: 0x0) on address 0x0:0 with flags 0xa",
+        "IOMMU 0x0: event log overflow",
+        "<<seL4(CPU 0) [*/* T0xffffff801fec5800 \"rootserver\" @40bafd]: X>>",
+        "Debug halt syscall from user thread 0xffffff801fec5800 \"rootserver\"",
+    });
+    const want = [_][]const u8{
+        "Booting all finished, dropped to user space",
+        "IOMMU: DMA refused from 0x28",
+        "IOMMU: DMA refused from 0x30",
+        "a: blocked",
+        "IOMMU: DMA refused from 0x30",
+        "IOMMU 0x0: event log overflow",
+        "<<seL4(CPU 0) [*/* T0x* \"rootserver\" @40bafd]: X>>",
+        "Debug halt syscall from user thread 0x* \"rootserver\"",
+    };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+    try std.testing.expectError(error.BootNotFinished, normalizeIommu(arena, &.{"IOMMU"}));
 }
 
 test "address values are normalised" {

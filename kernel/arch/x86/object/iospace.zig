@@ -11,6 +11,9 @@
 // - An I/O address with any of bits 47 to 63 set that is not sign-extended
 //   fails an assertion in upstream's cap setters; here the cap gets the
 //   address a release build stores.
+// - AMD IOMMUs: what depends on the kind of IOMMU goes through the functions
+//   under "the two kinds of IOMMU". With an AMD one a device has no context
+//   entry but a device table entry (plat/pc99/amd-vi.zig).
 
 const config = @import("config");
 const api = @import("api");
@@ -22,6 +25,7 @@ const hw = @import("../../../plat/pc99/hardware.zig");
 const hwgen = @import("hardware");
 const pci = @import("../../../plat/pc99/pci.zig");
 const vtd = @import("../../../plat/pc99/intel-vtd.zig");
+const amdvi = @import("../../../plat/pc99/amd-vi.zig");
 const ks = @import("../../../model/statedata.zig");
 const thread = @import("../../../kernel/thread.zig");
 const kboot = @import("../../../kernel/boot.zig");
@@ -80,13 +84,17 @@ pub fn master_iospace_cap() cap_t {
     );
 }
 
-fn lookup_vtd_context_slot(cap: cap_t) *vtd_cte_t {
-    const pci_request_id: pci.dev_id_t = @intCast(switch (cap.get_capType()) {
+fn pci_request_id_of(cap: cap_t) pci.dev_id_t {
+    return @intCast(switch (cap.get_capType()) {
         .io_space_cap => cap.io_space_cap_get_capPCIDevice(),
         .io_page_table_cap => cap.io_page_table_cap_get_capIOPTIOASID(),
         .frame_cap => cap.frame_cap_get_capFMappedASID(),
         else => @panic("Invalid cap type"),
     });
+}
+
+fn lookup_vtd_context_slot(cap: cap_t) *vtd_cte_t {
+    const pci_request_id = pci_request_id_of(cap);
 
     const vtd_root_index = pci.get_pci_bus(pci_request_id);
     const vtd_root_slot = &sd.x86KSvtdRootTable[vtd_root_index];
@@ -94,6 +102,70 @@ fn lookup_vtd_context_slot(cap: cap_t) *vtd_cte_t {
     const vtd_context: [*]vtd_cte_t = @ptrFromInt(hw.paddr_to_pptr(vtd_root_slot.ptr_get_ctp()));
     const vtd_context_index = (@as(u32, pci.get_pci_dev(pci_request_id)) << 3) | pci.get_pci_fun(pci_request_id);
     return &vtd_context[vtd_context_index];
+}
+
+// ---- zeL4: the two kinds of IOMMU ----
+
+/// The first I/O page table of the device a cap is for, or null if it has
+/// none. (`context_slot.present` and `context_slot.asr` upstream.)
+fn lookup_first_table(cap: cap_t) ?[*]vtd_pte_t {
+    if (sd.x86KSamdVi) {
+        const dev = pci_request_id_of(cap);
+        if (!amdvi.device_mapped(dev)) return null;
+        return @ptrFromInt(hw.paddr_to_pptr(amdvi.device_root(dev)));
+    }
+    const vtd_context_slot = lookup_vtd_context_slot(cap);
+    if (vtd_context_slot.ptr_get_present() == 0) return null;
+    return @ptrFromInt(hw.paddr_to_pptr(vtd_context_slot.ptr_get_asr()));
+}
+
+/// Take a device's first table out. The IOTLB is left to the caller.
+fn clear_context(cap: cap_t) void {
+    if (sd.x86KSamdVi) return amdvi.unmap_device(pci_request_id_of(cap));
+    const vtd_context_slot = lookup_vtd_context_slot(cap);
+    vtd_context_slot.* = vtd_cte_t.new(
+        0, // Domain ID
+        0, // RMRR
+        0, // Address Width
+        0, // Address Space Root
+        0, // Translation Type
+        0, // Present
+    );
+    // Removal of a context-table entry
+    m.flushCacheRange(@intFromPtr(vtd_context_slot), VTD_CTE_SIZE_BITS);
+    vtd.invalidate_context_cache();
+}
+
+fn invalidate_iotlb(cap: cap_t) void {
+    if (sd.x86KSamdVi) amdvi.invalidate_iotlb(pci_request_id_of(cap)) else vtd.invalidate_iotlb();
+}
+
+inline fn iopte_word(slot: *const vtd_pte_t) u64 {
+    return @as(*const u64, @ptrCast(slot)).*;
+}
+
+/// Whether an entry above the last level leads to a table.
+inline fn iopte_is_table(slot: *const vtd_pte_t) bool {
+    return if (sd.x86KSamdVi) amdvi.pte_present(iopte_word(slot)) else slot.ptr_get_write() != 0;
+}
+
+inline fn iopte_get_addr(slot: *const vtd_pte_t) t.paddr_t {
+    return if (sd.x86KSamdVi) amdvi.pte_addr(iopte_word(slot)) else slot.ptr_get_addr();
+}
+
+/// `levels_below`: how many levels of tables follow, counting the one at
+/// `paddr`; 0 for a page.
+fn iopte_new(paddr: t.paddr_t, write: u1, read: u1, levels_below: t.word_t) vtd_pte_t {
+    if (sd.x86KSamdVi) {
+        const word = amdvi.pte_new(paddr, write, read, levels_below);
+        return @as(*const vtd_pte_t, @ptrCast(&word)).*;
+    }
+    return vtd_pte_t.new(paddr, write, read);
+}
+
+/// An AMD IOMMU may keep entries that were not present.
+inline fn iopte_mapped(cap: cap_t) void {
+    if (sd.x86KSamdVi) amdvi.invalidate_iotlb(pci_request_id_of(cap));
 }
 
 fn lookupIOPTSlot_resolve_levels(iopt: ?[*]vtd_pte_t, translation: t.word_t, levels_to_resolve: t.word_t, levels_remaining: t.word_t) lookupIOPTSlot_ret_t {
@@ -107,12 +179,12 @@ fn lookupIOPTSlot_resolve_levels(iopt: ?[*]vtd_pte_t, translation: t.word_t, lev
         t.MASK(VTD_PT_INDEX_BITS);
     const iopt_slot = &table[iopt_index];
 
-    if (iopt_slot.ptr_get_write() == 0 or levels_remaining == 0) return .{
+    if (!iopte_is_table(iopt_slot) or levels_remaining == 0) return .{
         .ioptSlot = iopt_slot,
         .level = levels_remaining,
         .status = .EXCEPTION_NONE,
     };
-    const next_iopt_slot: [*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(iopt_slot.ptr_get_addr()));
+    const next_iopt_slot: [*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(iopte_get_addr(iopt_slot)));
     return lookupIOPTSlot_resolve_levels(next_iopt_slot, translation, levels_to_resolve, levels_remaining - 1);
 }
 
@@ -129,20 +201,8 @@ inline fn lookupIOPTSlot(iopt: ?[*]vtd_pte_t, io_address: t.word_t) lookupIOPTSl
 }
 
 pub fn unmapVTDContextEntry(cap: cap_t) void {
-    const cte = lookup_vtd_context_slot(cap);
-    cte.* = vtd_cte_t.new(
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-
-    // Removal of a context-table entry
-    m.flushCacheRange(@intFromPtr(cte), VTD_CTE_SIZE_BITS);
-    vtd.invalidate_context_cache();
-    vtd.invalidate_iotlb();
+    clear_context(cap);
+    invalidate_iotlb(cap);
     thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
 }
 
@@ -166,9 +226,14 @@ fn performX86IOPTInvocationUnmap(cap_in: cap_t, ctSlot: *cte_t) exception_t {
     return .EXCEPTION_NONE;
 }
 
-fn performX86IOPTInvocationMapContextRoot(cap: cap_t, ctSlot: *cte_t, vtd_cte: vtd_cte_t, vtd_context_slot: *vtd_cte_t) exception_t {
-    vtd_context_slot.* = vtd_cte;
-    m.flushCacheRange(@intFromPtr(vtd_context_slot), VTD_CTE_SIZE_BITS);
+fn performX86IOPTInvocationMapContextRoot(cap: cap_t, ctSlot: *cte_t, vtd_cte: vtd_cte_t) exception_t {
+    if (sd.x86KSamdVi) {
+        amdvi.map_device(pci_request_id_of(cap), hw.pptr_to_paddr(cap.io_page_table_cap_get_capIOPTBasePtr()));
+    } else {
+        const vtd_context_slot = lookup_vtd_context_slot(cap);
+        vtd_context_slot.* = vtd_cte;
+        m.flushCacheRange(@intFromPtr(vtd_context_slot), VTD_CTE_SIZE_BITS);
+    }
     ctSlot.cap = cap;
 
     return .EXCEPTION_NONE;
@@ -177,6 +242,7 @@ fn performX86IOPTInvocationMapContextRoot(cap: cap_t, ctSlot: *cte_t, vtd_cte: v
 fn performX86IOPTInvocationMapPT(cap: cap_t, ctSlot: *cte_t, iopte: vtd_pte_t, ioptSlot: *vtd_pte_t) exception_t {
     ioptSlot.* = iopte;
     m.flushCacheRange(@intFromPtr(ioptSlot), VTD_PTE_SIZE_BITS);
+    iopte_mapped(cap);
     ctSlot.cap = cap;
 
     return .EXCEPTION_NONE;
@@ -234,9 +300,9 @@ pub fn decodeX86IOPTInvocation(invLabel: t.word_t, length: t.word_t, slot: *cte_
     }
 
     const paddr = hw.pptr_to_paddr(cap.io_page_table_cap_get_capIOPTBasePtr());
-    const vtd_context_slot = lookup_vtd_context_slot(io_space);
+    const vtd_pte = lookup_first_table(io_space);
 
-    if (vtd_context_slot.ptr_get_present() == 0) {
+    if (vtd_pte == null) {
 
         // 1st Level Page Table
         const vtd_cte = vtd_cte_t.new(
@@ -253,9 +319,8 @@ pub fn decodeX86IOPTInvocation(invLabel: t.word_t, length: t.word_t, slot: *cte_
         cap = cap.io_page_table_cap_set_capIOPTIOASID(pci_request_id);
 
         thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
-        return performX86IOPTInvocationMapContextRoot(cap, slot, vtd_cte, vtd_context_slot);
+        return performX86IOPTInvocationMapContextRoot(cap, slot, vtd_cte);
     } else {
-        const vtd_pte: ?[*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(vtd_context_slot.ptr_get_asr()));
         var lu_ret = lookupIOPTSlot(vtd_pte, io_address);
 
         if (lu_ret.status != .EXCEPTION_NONE) {
@@ -265,16 +330,17 @@ pub fn decodeX86IOPTInvocation(invLabel: t.word_t, length: t.word_t, slot: *cte_
         }
 
         lu_ret.level = sd.x86KSnumIOPTLevels - lu_ret.level;
-        if (lu_ret.ioptSlot.?.ptr_get_addr() != 0) {
+        if (iopte_get_addr(lu_ret.ioptSlot.?) != 0) {
             f.current_syscall_error.type = f.seL4_DeleteFirst;
 
             return .EXCEPTION_SYSCALL_ERROR;
         }
 
-        const iopte = vtd_pte_t.new(
+        const iopte = iopte_new(
             paddr, // physical addr
             1, // write permission flag
             1, // read  permission flag
+            sd.x86KSnumIOPTLevels - lu_ret.level,
         );
 
         cap = cap.io_page_table_cap_set_capIOPTIsMapped(1);
@@ -291,6 +357,7 @@ fn performX86IOInvocationMap(cap: cap_t, ctSlot: *cte_t, iopte: vtd_pte_t, ioptS
     ctSlot.cap = cap;
     ioptSlot.* = iopte;
     m.flushCacheRange(@intFromPtr(ioptSlot), VTD_PTE_SIZE_BITS);
+    iopte_mapped(cap);
 
     return .EXCEPTION_NONE;
 }
@@ -338,16 +405,15 @@ pub fn decodeX86IOMapInvocation(length: t.word_t, slot: *cte_t, cap_in: cap_t, b
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    const vtd_context_slot = lookup_vtd_context_slot(io_space);
+    const vtd_pte = lookup_first_table(io_space);
 
-    if (vtd_context_slot.ptr_get_present() == 0) {
+    if (vtd_pte == null) {
         // 1st Level Page Table is not installed
         f.current_syscall_error.type = f.seL4_FailedLookup;
         f.current_syscall_error.failedLookupWasSource = false;
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    const vtd_pte: ?[*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(vtd_context_slot.ptr_get_asr()));
     const lu_ret = lookupIOPTSlot(vtd_pte, io_address);
     if (lu_ret.status != .EXCEPTION_NONE or lu_ret.level != 0) {
         f.current_syscall_error.type = f.seL4_FailedLookup;
@@ -355,7 +421,7 @@ pub fn decodeX86IOMapInvocation(length: t.word_t, slot: *cte_t, cap_in: cap_t, b
         return .EXCEPTION_SYSCALL_ERROR;
     }
 
-    if (lu_ret.ioptSlot.?.ptr_get_addr() != 0) {
+    if (iopte_get_addr(lu_ret.ioptSlot.?) != 0) {
         f.current_syscall_error.type = f.seL4_DeleteFirst;
         return .EXCEPTION_SYSCALL_ERROR;
     }
@@ -370,7 +436,7 @@ pub fn decodeX86IOMapInvocation(length: t.word_t, slot: *cte_t, cap_in: cap_t, b
         f.current_syscall_error.invalidArgumentNumber = 0;
         return .EXCEPTION_SYSCALL_ERROR;
     }
-    const iopte = vtd_pte_t.new(paddr, @intFromBool(write), @intFromBool(read));
+    const iopte = iopte_new(paddr, @intFromBool(write), @intFromBool(read), 0);
 
     cap = cap.frame_cap_set_capFMapType(st.X86_MappingIOSpace);
     cap = cap.frame_cap_set_capFMappedASID(pci_request_id);
@@ -386,26 +452,14 @@ pub fn deleteIOPageTable(io_pt_cap_in: cap_t) void {
     if (io_pt_cap.io_page_table_cap_get_capIOPTIsMapped() != 0) {
         io_pt_cap = io_pt_cap.io_page_table_cap_set_capIOPTIsMapped(0);
         const level = io_pt_cap.io_page_table_cap_get_capIOPTLevel();
-        const vtd_context_slot = lookup_vtd_context_slot(io_pt_cap);
+        const vtd_pte = lookup_first_table(io_pt_cap);
 
-        if (vtd_context_slot.ptr_get_present() == 0) return;
-
-        const vtd_pte: ?[*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(vtd_context_slot.ptr_get_asr()));
+        if (vtd_pte == null) return;
 
         if (level == 0) {
             // if we have been overmapped or something
             if (hw.pptr_to_paddr(@intFromPtr(vtd_pte)) != hw.pptr_to_paddr(io_pt_cap.io_page_table_cap_get_capIOPTBasePtr())) return;
-            vtd_context_slot.* = vtd_cte_t.new(
-                0, // Domain ID
-                0, // RMRR
-                0, // Address Width
-                0, // Address Space Root
-                0, // Translation Type
-                0, // Present
-            );
-            // Removal of a context-table entry
-            m.flushCacheRange(@intFromPtr(vtd_context_slot), VTD_CTE_SIZE_BITS);
-            vtd.invalidate_context_cache();
+            clear_context(io_pt_cap);
             // IOTLB is invalidated later
         } else {
             const io_address = io_pt_cap.io_page_table_cap_get_capIOPTMappedAddress();
@@ -414,7 +468,7 @@ pub fn deleteIOPageTable(io_pt_cap_in: cap_t) void {
             // if we have been overmapped or something
             if (lu_ret.status != .EXCEPTION_NONE or lu_ret.level != 0) return;
             const ioptSlot = lu_ret.ioptSlot.?;
-            if (ioptSlot.ptr_get_addr() != hw.pptr_to_paddr(io_pt_cap.io_page_table_cap_get_capIOPTBasePtr())) return;
+            if (iopte_get_addr(ioptSlot) != hw.pptr_to_paddr(io_pt_cap.io_page_table_cap_get_capIOPTBasePtr())) return;
             ioptSlot.* = vtd_pte_t.new(
                 0, // Physical Address
                 0, // Read Permission
@@ -424,23 +478,21 @@ pub fn deleteIOPageTable(io_pt_cap_in: cap_t) void {
             m.flushCacheRange(@intFromPtr(ioptSlot), VTD_PTE_SIZE_BITS);
             // IOTLB is invalidated later
         }
-        vtd.invalidate_iotlb();
+        invalidate_iotlb(io_pt_cap);
     }
 }
 
 pub fn unmapIOPage(cap: cap_t) void {
     const io_address = cap.frame_cap_get_capFMappedAddress();
-    const vtd_context_slot = lookup_vtd_context_slot(cap);
+    const vtd_pte = lookup_first_table(cap);
 
-    if (vtd_context_slot.ptr_get_present() == 0) return;
-
-    const vtd_pte: ?[*]vtd_pte_t = @ptrFromInt(hw.paddr_to_pptr(vtd_context_slot.ptr_get_asr()));
+    if (vtd_pte == null) return;
 
     const lu_ret = lookupIOPTSlot(vtd_pte, io_address);
     if (lu_ret.status != .EXCEPTION_NONE or lu_ret.level != 0) return;
 
     const ioptSlot = lu_ret.ioptSlot.?;
-    if (ioptSlot.ptr_get_addr() != hw.pptr_to_paddr(cap.frame_cap_get_capFBasePtr())) return;
+    if (iopte_get_addr(ioptSlot) != hw.pptr_to_paddr(cap.frame_cap_get_capFBasePtr())) return;
 
     ioptSlot.* = vtd_pte_t.new(
         0, // Physical Address
@@ -450,7 +502,7 @@ pub fn unmapIOPage(cap: cap_t) void {
 
     // Removal of a Second-stage page-table entry
     m.flushCacheRange(@intFromPtr(ioptSlot), VTD_PTE_SIZE_BITS);
-    vtd.invalidate_iotlb();
+    invalidate_iotlb(cap);
 }
 
 pub fn performX86IOUnMapInvocation(cap: cap_t, ctSlot: *cte_t) exception_t {

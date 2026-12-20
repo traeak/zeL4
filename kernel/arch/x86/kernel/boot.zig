@@ -25,6 +25,7 @@ const m = @import("../machine.zig");
 const vspace = @import("vspace.zig");
 const apic = @import("apic.zig");
 const vtd = @import("../../../plat/pc99/intel-vtd.zig");
+const amdvi = @import("../../../plat/pc99/amd-vi.zig");
 const iospace = @import("../object/iospace.zig");
 const fpu = @import("../machine/fpu.zig");
 
@@ -174,7 +175,9 @@ pub fn init_sys_state(
 
     if (config.iommu) {
         // calculate the number of io pts before initialising memory
-        if (!vtd.vtd_init_num_iopts(num_drhu)) return false;
+        if (sd.x86KSamdVi) {
+            if (!amdvi.amdvi_init_num_iopts(num_drhu)) return false;
+        } else if (!vtd.vtd_init_num_iopts(num_drhu)) return false;
     }
 
     if (!arch_init_freemem(ui_info.p_reg, it_v_reg, mem_p_regs, extra_bi_size_bits)) {
@@ -295,7 +298,9 @@ pub fn init_sys_state(
 
     if (config.iommu) {
         // initialise VTD-related data structures and the IOMMUs
-        if (!vtd.vtd_init(cpu_id, rmrr_list)) return false;
+        if (sd.x86KSamdVi) {
+            if (!amdvi.amdvi_init(cpu_id, rmrr_list)) return false;
+        } else if (!vtd.vtd_init(cpu_id, rmrr_list)) return false;
 
         // write number of IOMMU PT levels into bootinfo
         kboot.ndks_boot.bi_frame.numIOPTLevels = sd.x86KSnumIOPTLevels;

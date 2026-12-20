@@ -34,6 +34,7 @@ const traps = @import("../64/traps.zig");
 const tlb_bitmap = @import("tlb_bitmap.zig");
 const boot_sys = @import("boot_sys.zig");
 const vtd = @import("../../../plat/pc99/intel-vtd.zig");
+const amdvi = @import("../../../plat/pc99/amd-vi.zig");
 const iospace = @import("../object/iospace.zig");
 const ipi = @import("../smp/ipi.zig");
 const mode_ipi = @import("../64/smp/ipi.zig");
@@ -207,7 +208,18 @@ fn map_kernel_window_devices(pt: []s.pte_t, num_ioapic: u32, ioapic_paddrs: []co
         idx += 1;
     }
     // map kernel devices: IOMMUs
-    for (drhu_list, 0..) |phys, d| {
+    if (config.iommu and sd.x86KSamdVi) {
+        // zeL4: AMD's have four pages of registers, and may have performance
+        // counters after them, which user space must not get either.
+        for (drhu_list, boot_sys.boot_state.ivhd_list[0..drhu_list.len]) |phys, ivhd| {
+            if (!kboot.reserve_region(.{ .start = phys, .end = phys + ivhd.mmio_size })) return false;
+            for (0..amdvi.MMIO_PAGES) |page| {
+                pt[idx] = x86_make_device_pte(phys + page * t.BIT(t.PAGE_BITS));
+                idx += 1;
+                if (idx == t.BIT(t.PT_INDEX_BITS)) return false;
+            }
+        }
+    } else for (drhu_list, 0..) |phys, d| {
         if (!kboot.reserve_region(.{ .start = phys, .end = phys + 0x1000 })) return false;
         std.debug.assert(idx == ((hw.PPTR_DRHU_START + d * t.BIT(t.PAGE_BITS)) & t.MASK(t.LARGE_PAGE_BITS)) >> t.PAGE_BITS);
         pt[idx] = x86_make_device_pte(phys);
@@ -570,7 +582,10 @@ pub fn arch_get_n_paging(it_v_reg: t.v_region_t) t.word_t {
     var n = kboot.get_n_paging(it_v_reg, t.PD_INDEX_OFFSET);
     n += kboot.get_n_paging(it_v_reg, t.PDPT_INDEX_OFFSET);
     n += kboot.get_n_paging(it_v_reg, t.PML4_INDEX_OFFSET);
-    if (config.iommu) n += vtd.vtd_get_n_paging(&boot_sys.boot_state.rmrr_list);
+    if (config.iommu) n += if (sd.x86KSamdVi)
+        amdvi.amdvi_get_n_paging(&boot_sys.boot_state.rmrr_list)
+    else
+        vtd.vtd_get_n_paging(&boot_sys.boot_state.rmrr_list);
     return n;
 }
 

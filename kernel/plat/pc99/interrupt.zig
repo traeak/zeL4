@@ -12,6 +12,7 @@ const sd = @import("../../arch/x86/model/statedata.zig");
 const apic = @import("../../arch/x86/kernel/apic.zig");
 const ioapic = @import("ioapic.zig");
 const vtd = @import("intel-vtd.zig");
+const amdvi = @import("amd-vi.zig");
 const s = @import("structures");
 
 comptime {
@@ -98,7 +99,7 @@ pub fn maskInterrupt(disable: bool, irq: irq_t) void {
 
 pub fn handleReservedIRQ(irq: irq_t) void {
     if (config.iommu and irq == hw.irq_iommu) {
-        vtd.vtd_handle_fault();
+        if (sd.x86KSamdVi) amdvi.amdvi_handle_fault() else vtd.vtd_handle_fault();
         return;
     }
 

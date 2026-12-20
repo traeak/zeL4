@@ -64,6 +64,33 @@ const DEVSCOPE_START_BUS = 5;
 const DEVSCOPE_PATH_0_DEV = 6;
 const DEVSCOPE_PATH_0_FUN = 7;
 const dmar_devscope_size = 8;
+// zeL4: the I/O Virtualization Reporting Structure (AMD IOMMU Specification,
+// "I/O Virtualization ACPI Table"): header, IVinfo, 8 reserved bytes; blocks
+// follow.
+const IVRS_SIZE = HDR_SIZE + 12;
+const IVRS_BLOCK_TYPE = 0;
+const IVRS_BLOCK_FLAGS = 1;
+const IVRS_BLOCK_LENGTH = 2;
+const IVRS_BLOCK_DEVICE = 4;
+// Hardware definition blocks. The three types may describe the same IOMMU.
+const IVRS_IVHD_10 = 0x10;
+const IVRS_IVHD_11 = 0x11;
+const IVRS_IVHD_40 = 0x40;
+const IVHD_BASE = 8;
+const IVHD_SEGMENT = 16;
+const IVHD_FEATURES = 20; // type 10h: performance counters in bits 13 to 22
+const IVHD_EFR = 24; // types 11h and 40h: the extended feature register
+const ivhd_10_size = 24;
+const ivhd_11_size = 40;
+// Memory definition blocks: for all devices, one, or a range of them
+const IVRS_IVMD_ALL = 0x20;
+const IVRS_IVMD_ONE = 0x21;
+const IVRS_IVMD_RANGE = 0x22;
+const IVMD_START = 16;
+const IVMD_LENGTH = 24;
+const ivmd_size = 32;
+const IVMD_FLAG_UNITY = 1 << 0;
+const IVMD_FLAG_EXCLUSION = 1 << 3;
 // Entry sizes (sizeof the PACKED structs upstream).
 const madt_apic_size = 2 + 6;
 const madt_x2apic_size = 2 + 14;
@@ -98,6 +125,21 @@ pub const acpi_rmrr_list_t = struct {
     num: usize = 0,
 };
 
+/// zeL4: an AMD IOMMU. Its register window is mapped at the same index as in
+/// the list of IOMMUs' addresses.
+pub const acpi_ivhd_t = struct {
+    /// its PCI function
+    device: pci.dev_id_t = 0,
+    flags: u8 = 0,
+    /// the size of its registers, performance counters included
+    mmio_size: t.word_t = 0,
+};
+pub const MAX_NUM_IVHD = 16;
+pub const IVHD_FLAG_COHERENT = 1 << 5;
+
+fn read64(addr: t.word_t) u64 {
+    return @as(*align(1) const u64, @ptrFromInt(addr)).*;
+}
 fn read32(addr: t.word_t) u32 {
     return @as(*align(1) const u32, @ptrFromInt(addr)).*;
 }
@@ -301,6 +343,119 @@ pub fn acpi_dmar_scan(
     }
     rmrr_list.num = rmrr_count;
     io.printf("ACPI: {d} IOMMUs detected\n", .{num_drhu.*});
+}
+
+/// zeL4: look for AMD IOMMUs when there is no Intel one. As acpi_dmar_scan,
+/// it reports none when the table asks for something not supported. It
+/// returns whether it found any.
+pub fn acpi_ivrs_scan(
+    rsdp: *const acpi_rsdp_t,
+    iommu_list: []t.paddr_t,
+    ivhd_list: *[MAX_NUM_IVHD]acpi_ivhd_t,
+    num_iommus: *u32,
+    rmrr_list: *acpi_rmrr_list_t,
+) bool {
+    const e = rsdtEntries(rsdp);
+    var found = false;
+
+    num_iommus.* = 0;
+    rmrr_list.num = 0;
+    for (0..e.count) |count| {
+        const table = acpi_table_init(read32(e.base + count * 4));
+        if (!std.mem.eql(u8, bytesAt(table + HDR_SIGNATURE, 4), "IVRS")) continue;
+        found = true;
+        io.printf("ACPI: IVRS paddr=0x{x}\n", .{table});
+
+        const end = table + read32(table + HDR_LENGTH);
+        var block = table + IVRS_SIZE;
+        while (block + 4 <= end) {
+            const length = read16(block + IVRS_BLOCK_LENGTH);
+            if (length < 4 or end < block + length) {
+                io.printf("ACPI: malformed IVRS, disabling IOMMU support\n", .{});
+                num_iommus.* = 0;
+                return false;
+            }
+            if (!ivrs_block(block, length, iommu_list, ivhd_list, num_iommus, rmrr_list)) {
+                num_iommus.* = 0; // report zero IOMMUs
+                rmrr_list.num = 0;
+                return false;
+            }
+            block += length;
+        }
+    }
+    if (found) io.printf("ACPI: {d} AMD IOMMUs detected\n", .{num_iommus.*});
+    return num_iommus.* != 0;
+}
+
+fn ivrs_block(
+    block: t.word_t,
+    length: u16,
+    iommu_list: []t.paddr_t,
+    ivhd_list: *[MAX_NUM_IVHD]acpi_ivhd_t,
+    num_iommus: *u32,
+    rmrr_list: *acpi_rmrr_list_t,
+) bool {
+    const type_ = read8(block + IVRS_BLOCK_TYPE);
+    const flags = read8(block + IVRS_BLOCK_FLAGS);
+    switch (type_) {
+        IVRS_IVHD_10, IVRS_IVHD_11, IVRS_IVHD_40 => {
+            if (length < @as(u16, if (type_ == IVRS_IVHD_10) ivhd_10_size else ivhd_11_size)) {
+                io.printf("ACPI: malformed IVHD, disabling IOMMU support\n", .{});
+                return false;
+            }
+            const base = read64(block + IVHD_BASE);
+            if (read16(block + IVHD_SEGMENT) != 0 or base == 0 or base & t.MASK(14) != 0 or t.BIT(32) <= base) {
+                io.printf("ACPI: IVHD at 0x{x} not supported, disabling IOMMU support\n", .{base});
+                return false;
+            }
+            const counters = if (type_ == IVRS_IVHD_10)
+                read32(block + IVHD_FEATURES) & 0x7fe000 != 0
+            else
+                read64(block + IVHD_EFR) & (1 << 9) != 0;
+            const size: t.word_t = if (counters) 0x80000 else 0x4000;
+
+            const n = num_iommus.*;
+            for (iommu_list[0..n], ivhd_list[0..n]) |known, *ivhd| {
+                if (known != base) continue;
+                ivhd.mmio_size = @max(ivhd.mmio_size, size);
+                return true;
+            }
+            if (n == MAX_NUM_IVHD) {
+                io.printf("ACPI: too many IOMMUs, disabling IOMMU support\n", .{});
+                return false;
+            }
+            iommu_list[n] = base;
+            ivhd_list[n] = .{ .device = read16(block + IVRS_BLOCK_DEVICE), .flags = flags, .mmio_size = size };
+            num_iommus.* += 1;
+        },
+        IVRS_IVMD_ALL, IVRS_IVMD_ONE, IVRS_IVMD_RANGE => {
+            // As upstream with RMRRs: regions of single devices, below 4 GiB.
+            if (type_ != IVRS_IVMD_ONE or flags & IVMD_FLAG_EXCLUSION != 0 or flags & IVMD_FLAG_UNITY == 0) {
+                io.printf("ACPI: IVMD type 0x{x} flags 0x{x} not supported, disabling IOMMU support\n", .{ type_, flags });
+                return false;
+            }
+            if (length < ivmd_size) {
+                io.printf("ACPI: malformed IVMD, disabling IOMMU support\n", .{});
+                return false;
+            }
+            const start = read64(block + IVMD_START);
+            const size = read64(block + IVMD_LENGTH);
+            if (size == 0 or t.BIT(32) <= start or t.BIT(32) - start < size) {
+                io.printf("ACPI: IVMD region above 4GiB, disabling IOMMU support\n", .{});
+                return false;
+            }
+            if (rmrr_list.num == config.max_rmrr_entries) {
+                io.printf("ACPI: Too many IVMD entries, disabling IOMMU support\n", .{});
+                return false;
+            }
+            const dev = read16(block + IVRS_BLOCK_DEVICE);
+            io.printf("\tACPI: registering IVMD region for device: bus=0x{x} dev=0x{x} fun=0x{x}\n", .{ pci.get_pci_bus(dev), pci.get_pci_dev(dev), pci.get_pci_fun(dev) });
+            rmrr_list.entries[rmrr_list.num] = .{ .device = dev, .base = @intCast(start), .limit = @intCast(start + size - 1) };
+            rmrr_list.num += 1;
+        },
+        else => io.printf("ACPI: Unknown IVRS block type: {x}\n", .{type_}),
+    }
+    return true;
 }
 
 fn acpi_madt_valid(entry: t.word_t, name: []const u8, expected: u8) bool {

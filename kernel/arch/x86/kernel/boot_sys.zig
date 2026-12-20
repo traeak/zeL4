@@ -79,6 +79,8 @@ pub const boot_state_t = struct {
     /// list of physical addresses of the IOMMUs
     drhu_list: [hw.MAX_NUM_DRHU]t.paddr_t = @splat(0),
     rmrr_list: acpi.acpi_rmrr_list_t = .{},
+    /// zeL4: with AMD IOMMUs, the rest of what ACPI says about them
+    ivhd_list: if (config.iommu) [acpi.MAX_NUM_IVHD]acpi.acpi_ivhd_t else void = if (config.iommu) @splat(.{}) else {},
     acpi_rsdp: acpi.acpi_rsdp_t = .{ .bytes = @splat(0) },
     mods_end_paddr: t.paddr_t = 0,
     boot_module_start: t.paddr_t = 0,
@@ -316,6 +318,10 @@ fn try_boot_sys() bool {
     } else {
         // query available IOMMUs from ACPI
         acpi.acpi_dmar_scan(&boot_state.acpi_rsdp, &boot_state.drhu_list, &boot_state.num_drhu, &boot_state.rmrr_list);
+        // zeL4: or AMD's
+        if (boot_state.num_drhu == 0) {
+            statedata.x86KSamdVi = acpi.acpi_ivrs_scan(&boot_state.acpi_rsdp, &boot_state.drhu_list, &boot_state.ivhd_list, &boot_state.num_drhu, &boot_state.rmrr_list);
+        }
     }
 
     boot_state.num_cpus = acpi.acpi_madt_scan(&boot_state.acpi_rsdp, &boot_state.cpus, &boot_state.num_ioapic, &boot_state.ioapic_paddr);

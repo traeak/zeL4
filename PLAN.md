@@ -2337,9 +2337,16 @@ not ported.
 - The reply to a thread whose fault is still recorded carries its saved
   `rsp`, which a system call does not save and a timer interrupt does, so the
   tests don't show it (one run in 24 differed).
-- Not tested: the fastpath on hardware; a ready thread of the same priority
-  as the one called or replied to, as which of them runs would depend on the
-  timer.
+- Hardware: the Ryzen 5 3600, from the USB stick, 2026-12-20 (IOMMU
+  configuration, ReleaseSafe; photos of the screen). All five entries pass.
+  `tests` ends with no failures and takes the fastpath as often as in QEMU
+  (61 calls, 44 reply-receives); `hda` passes on both audio controllers.
+  Only the end of each run is on the photos, so the rest of the output was
+  not compared.
+- Not tested: on hardware, the fastpath with several cores, `regs` and the
+  benchmark (none is on the stick by default); a ready thread of the same
+  priority as the one called or replied to, as which of them runs would
+  depend on the timer.
 
 ## Userspace, drivers and the GPU
 

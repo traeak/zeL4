@@ -383,6 +383,9 @@ pub fn halt() noreturn {
                 interrupt.zel4_user_timer_ticks, stack.highWater(ks.CURRENT_CPU_INDEX()), stack.size,
             });
             if (0 < interrupt.zel4_user_timer_ticks) io.printf("ZEL4-USER-TICKS-OK\n", .{});
+            const fastpath = @import("../fastpath/fastpath.zig");
+            io.printf("zeL4: fastpath: {d} calls, {d} reply-receives\n", .{ fastpath.zel4_calls, fastpath.zel4_reply_recvs });
+            if (0 < fastpath.zel4_calls and 0 < fastpath.zel4_reply_recvs) io.printf("ZEL4-FASTPATH-OK\n", .{});
         }
     }
     asm volatile ("jmp idle_thread");

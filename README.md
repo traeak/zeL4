@@ -23,16 +23,17 @@ Ported from upstream seL4 at `c98d70adf`:
 | M4. All system calls, invocations and IPC | done |
 | M5. Zig libsel4, root-task runtime, first Zig root task | done |
 | M6. seL4's own test suite (sel4test) | done |
-| M7. Real hardware (GRUB/UEFI) | planned |
-| M8. SMP | planned |
-| M9. IOMMU (AMD-Vi, then Intel VT-d) | planned |
+| M7. Real hardware (GRUB/UEFI) | done on AMD (Ryzen 5 3600); not yet run on an Intel machine |
+| M8. SMP | done |
+| M9. IOMMU (Intel VT-d and AMD-Vi) | done; VT-d only under QEMU so far |
 
-The kernel implements the non-MCS, uniprocessor x86_64 configuration: every
-system call, all object types (untyped retype, CNodes and the capability
-derivation tree, TCBs, endpoints, notifications, reply caps, x86_64 paging
-structures, ASID pools, I/O ports, IOAPIC and MSI interrupts, domains),
-fault delivery and preemption of long-running operations. MCS, SMP, VT-x,
-the IOMMU, the fastpath and capDL snapshots are not ported yet.
+The kernel is built in three configurations: one core, SMP (four cores), and
+one core with the IOMMU. All are non-MCS x86_64 and have the IPC fastpath. They
+implement every system call, all object types (untyped retype, CNodes and the
+capability derivation tree, TCBs, endpoints, notifications, reply caps, x86_64
+paging structures, ASID pools, I/O ports, IOAPIC and MSI interrupts, domains),
+fault delivery and preemption of long-running operations. MCS, VT-x and capDL
+snapshots are not ported.
 
 `PLAN.md` has the plan, and for each milestone what was checked, what was
 found, how zeL4 differs from upstream and what is not yet tested.
@@ -42,7 +43,8 @@ found, how zeL4 differs from upstream and what is not yet tested.
 x86-64-v3 plus FSGSBASE, SMEP, SMAP and XSAVEC: AMD Zen 1 or Intel Skylake
 and later. GPUs that can run NoGraphicsAPI are a later userspace target.
 Development and testing use QEMU (KVM and the emulator) with the `EPYC`,
-`EPYC-Rome`, `Skylake-Client` and `Skylake-Server` CPU models.
+`EPYC-Rome`, `Skylake-Client` and `Skylake-Server` CPU models; the hardware
+runs were on a Ryzen 5 3600, booted from a USB stick (`zig build usb`).
 
 ## Building
 
@@ -78,6 +80,9 @@ as QEMU's `-kernel`). A root task is passed as the first boot module.
 | `zig build test-bootlog` | zeL4's output equals the reference kernel's, from the first boot message to the halt |
 | `zig build test-sel4test` | seL4's test suite gives the same result for every test on zeL4 as on the reference kernel (opt-in: it fetches sel4test and its libraries from GitHub on first use) |
 
+The SMP and IOMMU configurations have steps of their own, and `test-grub` boots
+both kernels through GRUB and UEFI; `AGENTS.md` lists every step.
+
 The root tasks used as tests are in `user/`:
 
 - `stub`: prints a marker.
@@ -88,8 +93,10 @@ The root tasks used as tests are in `user/`:
   interrupts and deliberately malformed arguments.
 - `hello`: a root task on libsel4 and the runtime that starts a thread and
   exchanges messages with it.
+- `races`, `regs`, `dma`, `dma_clear` and `hda` (in `user/tests/`): races
+  between cores, registers across an IPC, and devices behind an IOMMU.
 
-A change is complete when these pass under KVM and the emulator, in Debug
+A change is complete when all of them pass under KVM and the emulator, in Debug
 and ReleaseSafe.
 
 ## Layout
@@ -101,7 +108,7 @@ tools/                        generators (bfgen, idlgen) and test tools
 kernel/                       the kernel, laid out like upstream src/
 libsel4/                      Zig libsel4: types, syscalls, generated stubs
 user/rt/                      root-task runtime: entry, TLS, threads, output
-user/                         root tasks (stub, bidump, tests, hello)
+user/                         root tasks (stub, bidump, tests, hello, ipcbench)
 ```
 
 `AGENTS.md` has the conventions for working on the code.

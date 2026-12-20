@@ -1,8 +1,9 @@
 # zeL4: porting seL4 to Zig
 
 Source: `../seL4` at `c98d70adf` (version 17.0.0-dev). Toolchain: Zig 0.17.1.
-Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done; M8 (several cores) done, also on that
-machine (see Milestones).
+Status: M0 to M6 done; M7 in progress, steps 1 to 5, the reference framebuffer console and step 6 on the Ryzen 5 3600 done; M8 (several cores) and M9
+(IOMMU) done, also on that machine; the IPC fastpath ported (see Milestones).
+M7 stays open for an Intel machine.
 
 ## What this is and is not
 
@@ -1803,7 +1804,8 @@ then port Intel VT-d. QEMU emulates both (`amd-iommu`, `intel-iommu`).
 *Check: a userspace driver's DMA outside its IOSpace is blocked and reported,
 on each IOMMU.*
 
-*Status: in progress (started 2026-12-18); steps 0 to 4 done.* Upstream
+*Status: done (2026-12-18 to 2026-12-20), steps 0 to 6; VT-d only under QEMU,
+without an Intel machine.* Upstream
 supports VT-d only: `src/plat/pc99/machine/intel-vtd.c` (552 lines: root
 and context tables, reserved regions, enabling, fault reports),
 `src/arch/x86/object/iospace.c` (519: the IOSpace and I/O page table caps,
@@ -2200,7 +2202,7 @@ Steps:
 Not planned: the IOMMU together with SMP, which would be a fourth
 configuration; interrupt remapping, which upstream does not have either.
 
-**Later, as wanted:** MCS, fastpath, a Zig UEFI loader, virtualisation (AMD SVM,
+**Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
@@ -2209,8 +2211,8 @@ they are right.
 
 ## IPC benchmark
 
-Added 2026-12-17: `zig build bench-ipc` runs `user/ipcbench` on five
-kernels, one after another under QEMU (`-cpu EPYC`, KVM by default), and
+Added 2026-12-17: `zig build bench-ipc` runs `user/ipcbench` on six
+kernels (five until the fastpath was ported), one after another under QEMU (`-cpu EPYC`, KVM by default), and
 `tools/ipcbench-report` prints a table. Timing only: nothing is compared,
 and no other step runs it.
 - The root task (ReleaseFast, the same image on every kernel) and a server
@@ -2220,11 +2222,11 @@ and no other step runs it.
   `seL4_Yield` (a system call that switches to no other thread), and
   `seL4_Call` answered by `seL4_ReplyRecv` with 0, 4 (all in registers,
   the fastpath's limit) and 10 words (6 through the IPC buffer).
-- Kernels: the reference as tested (debug build, fastpath off,
-  `.ref/build`); the reference without `CONFIG_DEBUG_BUILD` (printing
+- Kernels: the reference as tested (debug build, `.ref/build`; its fastpath
+  was off until 2026-12-20, so in the first two tables below); the reference without `CONFIG_DEBUG_BUILD` (printing
   kept) with the fastpath off and on (`tools/ref/build.sh bench` and
-  `bench-fastpath`, `.ref/build-bench*`); zeL4 built ReleaseSafe and
-  ReleaseFast (`zel4Kernel` in build.zig; zeL4's config is always the debug
+  `bench-fastpath`, `.ref/build-bench*`); zeL4 built ReleaseSafe without its
+  fastpath, ReleaseSafe and ReleaseFast (`zel4Kernel` in build.zig; zeL4's config is always the debug
   build's). Without `CONFIG_DEBUG_BUILD` the root task's final
   `seL4_DebugHalt` is an unknown system call; the marker comes first.
 - First results, on the dev host (Ryzen 7 5700X, KVM), three runs. Medians
@@ -2265,7 +2267,79 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   hardware numbers will tell); whether zeL4's slow path is slower at all
   (10-15% in the first runs, within 1% in the quieter one; repeat on an
   idle host or on hardware); runs on the test machine (the stick has neither the
-  benchmark nor the release kernels yet); a port of the fastpath.
+  benchmark nor the release kernels yet).
+- With zeL4's fastpath (2026-12-20), one of three runs in a row, whose
+  medians agree within 1%:
+```
+kernel                                   yield             call0             call4            call10
+reference debug                  220.0 (220.0)   1088.4 (1080.8)   1093.0 (1084.8)   1317.5 (1298.0)
+reference release                198.1 (196.9)   1221.1 (1210.8)   1243.4 (1233.3)   1243.0 (1228.7)
+reference release+fastpath       198.8 (197.7)   1048.3 (1039.2)   1049.7 (1043.0)   1247.2 (1236.7)
+zeL4 ReleaseSafe, no fastpath     224.5 (215.6)   1276.5 (1262.9)   1282.0 (1268.7)   1303.0 (1288.8)
+zeL4 ReleaseSafe                 232.6 (231.4)   1128.6 (1118.7)   1136.1 (1119.5)   1311.6 (1294.9)
+zeL4 ReleaseFast                 210.3 (208.8)   1092.0 (1077.0)   1092.0 (1081.3)   1289.5 (1270.7)
+```
+  The fastpath saves zeL4 (ReleaseSafe) about 12% of a round trip with a
+  short message, and the reference about 14%. Against the reference's debug
+  build, which does the same debug bookkeeping on each system call, zeL4
+  takes about 4% more ticks built ReleaseSafe and about the same built
+  ReleaseFast. An earlier run the same day, right after other work on the
+  host, was up to 70% higher and is not used.
+
+## IPC fastpath
+
+Ported 2026-12-20: `kernel/fastpath/fastpath.zig`, from upstream's
+`fastpath.c` and the x86_64 `fastpath.h`. `seL4_Call` and
+`seL4_ReplyRecv` with at most four message words and no caps go straight to
+a thread that is waiting, without the scheduler; everything else takes the
+slowpath. The signal and exception fastpaths are AArch64's and MCS's and are
+not ported.
+
+- It is on in all three configurations (`CONFIG_FASTPATH`, upstream's
+  default) and in the reference kernels and sel4test they are compared with;
+  only the benchmark still builds kernels without it. Before any of it was
+  written, zeL4 without a fastpath was compared with the references with
+  theirs: all output the same, sel4test included (469 of 469 steps, Debug,
+  KVM). So the fastpath cannot be seen in what these tests print, except as
+  below.
+- **Upstream bug, fixed here.** The fastpath always resumes a thread with
+  `sysret`, which does not load `rsp`, `rcx` or `r11`. When
+  `TCB_WriteRegisters` has written a blocked thread's registers, the slowpath
+  returns by `iretq` instead and loads them all; the fastpath does not look,
+  so the thread goes on with `rsp` 0 and the written `rcx` lost.
+  zeL4 sends such a thread down the slowpath (`resumesBySysret`, marked
+  `zeL4:`). `zig build test-fastpath` (`user/tests/regs.zig`) shows it,
+  on zeL4 only: the reference fails it both for a call and for a reply.
+- Upstream forms two pointers before it checks them (the endpoint's first
+  waiter, the waiter's PML4). zeL4 keeps them as words until then, since Zig
+  stops at a null pointer where C does not.
+- The words the fastpath packs by hand are checked at compile time against
+  the generated accessors, in every configuration.
+- Checks: section 9 of the root task `tests` (`user/tests/fastpath.zig`),
+  compared with the reference, has a case for each condition that sends an
+  IPC to the slowpath, with the rest in order, and for what the fastpath
+  leaves behind (the reply cap, the endpoint's queue, registers, FPU, FS
+  base). zeL4's halt report counts the IPCs that took the fastpath, and
+  `tests` must have taken both halves (`ZEL4-FASTPATH-OK`; 61 calls and 44
+  reply-receives on one core). `test-races-smp` has one more race: a page
+  unmapped in an address space that a core entered by the fastpath.
+- Planted bugs: 51, each a check or an effect removed. 48 are caught. The
+  other three change no result: without the test for a valid VSpace cap
+  (call and reply) the ASID test still refuses an empty one, and without the
+  look at the grant right a call takes the slowpath for nothing. Eight were
+  missed at first; three of those were gaps in the tests (a cap with grant
+  but not write, a lookup that forgets the guard, the TLB bitmap), closed
+  since, and two are the upstream bug above, which `regs` catches.
+- All steps pass in Debug and ReleaseSafe, under KVM and the emulator
+  (2026-12-20). After the last change, to `user/tests/fastpath.zig` alone,
+  everything was run again in Debug under the emulator, and in the other
+  three the steps that use that file.
+- The reply to a thread whose fault is still recorded carries its saved
+  `rsp`, which a system call does not save and a timer interrupt does, so the
+  tests don't show it (one run in 24 differed).
+- Not tested: the fastpath on hardware; a ready thread of the same priority
+  as the one called or replied to, as which of them runs would depend on the
+  timer.
 
 ## Userspace, drivers and the GPU
 

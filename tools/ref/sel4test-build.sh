@@ -64,7 +64,7 @@ cd "$bdir"
         -DKernelRetypeFanOutLimit=256 \
         -DKernelBenchmarks=none \
         -DKernelDangerousCodeInjection=OFF \
-        -DKernelFastpath=OFF \
+        -DKernelFastpath=ON \
         -DKernelNumDomains=$domains \
         -DKernelRootCNodeSizeBits=13 \
         -DKernelMaxNumBootinfoUntypedCaps=230 \

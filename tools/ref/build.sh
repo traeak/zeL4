@@ -22,7 +22,7 @@
 # <out-dir>/build-iommu, its generator oracles in <out-dir>/oracle-iommu
 # (PLAN.md, M9);
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
-# classic scheduler, single core, printing on, and the hardware baseline
+# classic scheduler, IPC fastpath, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
 # x87+SSE+AVX state, no PCID requirement.
 set -eu
@@ -30,7 +30,7 @@ src=$(cd "$1" && pwd)
 out=$2
 variant=${3:-}
 debug=ON
-fastpath=OFF
+fastpath=ON
 nodes=1
 domains=16
 iommu=OFF
@@ -66,7 +66,7 @@ if [ "$variant" = patched ] || [ "$variant" = patched-fb ] || [ "$variant" = pat
     build="$out/build-$variant"
 elif [ "$variant" = bench ] || [ "$variant" = bench-fastpath ]; then
     debug=OFF
-    [ "$variant" = bench-fastpath ] && fastpath=ON
+    [ "$variant" = bench ] && fastpath=OFF
     build="$out/build-$variant"
 elif [ "$variant" = smp ]; then
     nodes=4

@@ -25,6 +25,7 @@ pub const Config = struct {
 
     // Kernel features.
     kernel_mcs: bool = false,
+    fastpath: bool = true,
     max_num_nodes: u32 = 1,
     debug_build: bool = true,
     printing: bool = true,

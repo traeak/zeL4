@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.? }) |task| b.getInstallStep().dependOn(&task.step);
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -277,12 +277,13 @@ pub fn build(b: *std.Build) void {
     const cpus = [_][]const u8{ "EPYC", "EPYC-Rome", "Skylake-Client,+pdpe1gb", "Skylake-Server" };
 
     // Each root task and the markers it prints when it has run correctly.
-    // On zeL4, bidump must also have been interrupted by the timer: zeL4's
-    // halt report says so after upstream's output.
+    // On zeL4, bidump must also have been interrupted by the timer, and tests
+    // must have taken both halves of the IPC fastpath: zeL4's halt report says
+    // so after upstream's output.
     const checks = [_]struct { task: *std.Build.Step.Compile, markers: []const []const u8, zel4_markers: []const []const u8 }{
         .{ .task = stub, .markers = &.{"ZEL4-STUB-OK"}, .zel4_markers = &.{"ZEL4-STUB-OK"} },
         .{ .task = bidump, .markers = &.{"ZEL4-PREEMPT-OK"}, .zel4_markers = &.{ "ZEL4-PREEMPT-OK", "ZEL4-USER-TICKS-OK" } },
-        .{ .task = tests, .markers = &.{"ZEL4-TESTS-OK"}, .zel4_markers = &.{"ZEL4-TESTS-OK"} },
+        .{ .task = tests, .markers = &.{"ZEL4-TESTS-OK"}, .zel4_markers = &.{ "ZEL4-TESTS-OK", "ZEL4-FASTPATH-OK" } },
         .{ .task = hello, .markers = &.{"ZEL4-HELLO-OK"}, .zel4_markers = &.{"ZEL4-HELLO-OK"} },
     };
 
@@ -703,11 +704,21 @@ pub fn build(b: *std.Build) void {
         test_races_smp.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_smp32, smp.races.?, &.{"ZEL4-RACES-OK"}, &.{ "-smp", n }));
     }
 
+    // The IPC fastpath check that the reference fails, on zeL4 alone (PLAN.md,
+    // "IPC fastpath").
+    const test_fastpath = b.step("test-fastpath", "zeL4: an IPC keeps the registers written to a waiting thread, where the reference's fastpath loses some");
+    for (cpus) |cpu| {
+        test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel32, up.regs, &.{"ZEL4-REGS-OK"}, &.{}));
+        test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_smp32, smp.regs, &.{"ZEL4-REGS-OK"}, &.{ "-smp", "4" }));
+        test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.regs, &.{"ZEL4-REGS-OK"}, &.{}));
+    }
+
     // ---- IPC benchmark ------------------------------------------------------
-    // user/ipcbench on zeL4 (ReleaseSafe and ReleaseFast kernels) and on the
-    // reference kernel in three builds: the test reference (debug build,
-    // fastpath off), and without CONFIG_DEBUG_BUILD with the fastpath off and
-    // on (tools/ref/build.sh bench, bench-fastpath). The root task is the same
+    // user/ipcbench on zeL4 (ReleaseSafe without the fastpath, ReleaseSafe and
+    // ReleaseFast) and on the reference kernel in three builds: the test
+    // reference (debug build, fastpath on, as zeL4), and without
+    // CONFIG_DEBUG_BUILD with the fastpath off and on (tools/ref/build.sh
+    // bench, bench-fastpath). The root task is the same
     // ReleaseFast image on every kernel. The runs go one after another, and
     // ipcbench-report prints a table. Timing, not compared (PLAN.md, "IPC
     // benchmark").
@@ -725,7 +736,7 @@ pub fn build(b: *std.Build) void {
     const bench_ipc = b.step("bench-ipc", "Run the IPC benchmark on zeL4 and on the reference kernel (with and without its fastpath) and print a table");
     {
         const BenchKernel = struct { label: []const u8, file: []const u8, k32: std.Build.LazyPath };
-        var kernels: [5]BenchKernel = undefined;
+        var kernels: [6]BenchKernel = undefined;
         kernels[0] = .{ .label = "reference debug", .file = "ref-debug", .k32 = ref_kernel32 };
         for ([_][]const u8{ "bench", "bench-fastpath" }, 1..) |variant, i| {
             const rb = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", variant });
@@ -739,15 +750,22 @@ pub fn build(b: *std.Build) void {
                 .k32 = conv.addOutputFileArg(b.fmt("ref-{s}-kernel32.elf", .{variant})),
             };
         }
-        for ([_]std.builtin.OptimizeMode{ .ReleaseSafe, .ReleaseFast }, 3..) |mode, i| {
-            const kname = b.fmt("zel4-kernel-bench-{s}", .{@tagName(mode)});
+        // zeL4 without its fastpath, to show what that saves.
+        var slow_config = up.kconfig;
+        slow_config.fastpath = false;
+        const slow_options = b.addOptions();
+        slow_config.addOptions(slow_options);
+        var slow_parts = kernel_parts;
+        slow_parts.options = slow_options;
+        const ZigKernel = struct { label: []const u8, file: []const u8, mode: std.builtin.OptimizeMode, parts: KernelParts };
+        for ([_]ZigKernel{
+            .{ .label = "zeL4 ReleaseSafe, no fastpath", .file = "zel4-slow", .mode = .ReleaseSafe, .parts = slow_parts },
+            .{ .label = "zeL4 ReleaseSafe", .file = "zel4-ReleaseSafe", .mode = .ReleaseSafe, .parts = kernel_parts },
+            .{ .label = "zeL4 ReleaseFast", .file = "zel4-ReleaseFast", .mode = .ReleaseFast, .parts = kernel_parts },
+        }, 3..) |zk, i| {
             const conv = b.addRunArtifact(elf32);
-            conv.addArtifactArg(zel4Kernel(b, kname, mode, kernel_parts));
-            kernels[i] = .{
-                .label = b.fmt("zeL4 {s}", .{@tagName(mode)}),
-                .file = b.fmt("zel4-{s}", .{@tagName(mode)}),
-                .k32 = conv.addOutputFileArg(b.fmt("{s}32.elf", .{kname})),
-            };
+            conv.addArtifactArg(zel4Kernel(b, b.fmt("{s}-kernel", .{zk.file}), zk.mode, zk.parts));
+            kernels[i] = .{ .label = zk.label, .file = zk.file, .k32 = conv.addOutputFileArg(b.fmt("{s}-kernel32.elf", .{zk.file})) };
         }
         const report = b.addRunArtifact(ipcbench_report);
         report.has_side_effects = true;
@@ -1688,6 +1706,7 @@ const Configured = struct {
     bidump: *std.Build.Step.Compile,
     hello: *std.Build.Step.Compile,
     tests: *std.Build.Step.Compile,
+    regs: *std.Build.Step.Compile,
     /// SMP configuration only.
     races: ?*std.Build.Step.Compile,
     /// IOMMU configuration only.
@@ -1800,6 +1819,8 @@ fn configure(
     const tests = userImage(b, b.fmt("tests-roottask{s}", .{suffix}), "user/tests/main.zig", user_target, optimize);
     // races: with the same modules, the checks only zeL4 passes (M8).
     const races = if (kconfig.max_num_nodes == 1) null else userImage(b, b.fmt("races-roottask{s}", .{suffix}), "user/tests/races.zig", user_target, optimize);
+    // regs: likewise, the IPC fastpath check only zeL4 passes.
+    const regs = userImage(b, b.fmt("regs-roottask{s}", .{suffix}), "user/tests/regs.zig", user_target, optimize);
     // dma: likewise, the checks with a device (M9); dma_clear: those only
     // zeL4 passes.
     const dma = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-roottask{s}", .{suffix}), "user/tests/dma.zig", user_target, optimize);
@@ -1823,7 +1844,7 @@ fn configure(
             .{ .name = "sel4_sys", .module = rec_sys },
         },
     });
-    for ([_]?*std.Build.Step.Compile{ tests, races, dma, dma_clear, hda }) |task| if (task) |tk| {
+    for ([_]?*std.Build.Step.Compile{ tests, races, regs, dma, dma_clear, hda }) |task| if (task) |tk| {
         tk.root_module.addImport("api", api_module);
         tk.root_module.addImport("sel4", libsel4.sel4);
         tk.root_module.addImport("rt", rt_module);
@@ -1847,6 +1868,7 @@ fn configure(
         .tests = tests,
         .races = races,
         .dma = dma,
+        .regs = regs,
         .dma_clear = dma_clear,
         .hda = hda,
     };

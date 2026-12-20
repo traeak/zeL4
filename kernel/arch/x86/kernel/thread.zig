@@ -29,7 +29,7 @@ pub const Arch_configureIdleThread = sd.Arch_configureIdleThread;
 
 /// The trap entry stubs push a thread's registers from here
 /// (nodeInfo_t.currentThreadUserContext, SMP only).
-inline fn setCurrentThreadUserContext(tcb: *tcb_t) void {
+pub inline fn setCurrentThreadUserContext(tcb: *tcb_t) void {
     asm volatile (std.fmt.comptimePrint("movq %[value], %%gs:{d}", .{@offsetOf(smp.nodeInfo_t, "currentThreadUserContext")})
         :
         : [value] "r" (&tcb.tcbArch.tcbContext.registers[sd.Error + 1]),

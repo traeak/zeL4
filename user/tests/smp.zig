@@ -611,6 +611,13 @@ pub fn races() void {
         }
     }
 
+    var kept: Word = 0;
+    for (0..50) |_| {
+        if (!unmapAfterCall()) kept += 1;
+    }
+    print("unmap a page in an address space entered by a call, 50 times: ", .{});
+    expectEq("reads after it", kept, 0);
+
     // Stalls of a thread that sets its FS base and enters the kernel, with
     // threads on the remaining cores keeping the kernel lock busy.
     for (1..max) |i| if (i + 1 < c.bi.numNodes) {
@@ -676,10 +683,19 @@ export fn zel4_other_entry() align(4096) callconv(.naked) noreturn {
         \\incq (%rdi)
         \\syscall
         \\jmp zel4_other_calls
+        // zel4_other_reads: a system call, then read at r12 and count at r13
+        // for ever.
+        \\.global zel4_other_reads
+        \\zel4_other_reads:
+        \\syscall
+        \\1: movq (%r12), %rax
+        \\incq (%r13)
+        \\jmp 1b
     );
 }
 extern const zel4_other_spin: u8;
 extern const zel4_other_calls: u8;
+extern const zel4_other_reads: u8;
 
 /// What deleteRunning deletes.
 const Deletion = enum {
@@ -738,6 +754,58 @@ fn deleteRunning(what: Deletion, calls: bool) bool {
     c.check("delete other tcb", sel4.cnodeDelete(root, other_tcb, depth));
     unmapAll();
     for ([_]Word{ other_pml4, other_ep, slot(653), slot(654), slot(655), slot(656), copy, pool_ut }) |cap| {
+        c.check("delete", sel4.cnodeDelete(root, cap, depth));
+    }
+    return ok;
+}
+
+var data_page: [4096]u8 align(4096) = @splat(0);
+
+/// Unmap a page that a thread on another core reads, after an IPC switched
+/// that core to its address space. While the thread waited, its core left
+/// the set of cores that may hold translations of that address space
+/// (tlb_bitmap), so the switch, which the fastpath makes, must put it back.
+fn unmapAfterCall() bool {
+    const code = @intFromPtr(&zel4_other_entry);
+    const there = (code & ~@as(Word, 0x1fffff)) + 0x1ff000;
+    const copy = slot(662);
+    const data = slot(663);
+    const pd2 = slot(664);
+    makeOther(sel4.CapInitThreadASIDPool, c.ut);
+    mapAll();
+    const count: *volatile Word = @ptrFromInt(base);
+    count.* = 0;
+    c.check("copy counter frame", sel4.cnodeCopy(root, copy, depth, root, caps[0], depth, sel4.AllRights));
+    c.check("map counter", sel4.invoke(copy, .X86PageMap, &.{ there, 0x3, 0 }, &.{other_pml4}));
+    c.check("copy data frame", sel4.cnodeCopy(root, data, depth, root, w.frameCap(@intFromPtr(&data_page)), depth, sel4.AllRights));
+    c.check("map data", sel4.invoke(data, .X86PageMap, &.{ there - 0x1000, 0x3, 0 }, &.{other_pml4}));
+    c.check("retype pd2", c.retypeAt(sel4.X86_PageDirectoryObject, 0, pd2));
+    c.check("map pd2", sel4.invoke(pd2, .X86PageDirectoryMap, &.{ code + (1 << 30), 0 }, &.{other_pml4}));
+    c.check("move other", setAffinity(other_tcb, 1));
+    var regs: [20]Word = @splat(0);
+    regs[0] = @intFromPtr(&zel4_other_reads); // rip
+    regs[6] = @bitCast(@as(i64, @backingInt(sel4.Sys.SysRecv))); // rdx
+    regs[8] = other_ep; // rdi
+    regs[14] = there - 0x1000; // r12
+    regs[15] = there; // r13
+    c.check("start other", w.writeRegisters(other_tcb, true, &regs));
+    // Worker 0, on the same core with the same priority, answers after it has
+    // run, so it waits by then.
+    _ = sel4.call(cmdSlot(0), @backingInt(Cmd.echo), &.{}, &.{});
+    // Flushes the whole address space, on core 1 too, which is not in it.
+    c.check("unmap pd2", sel4.invoke(pd2, .X86PageDirectoryUnmap, &.{}, &.{}));
+    start(0, .call, &.{ other_ep, 1 });
+    const t0 = rdtsc();
+    while (count.* == 0 and rdtsc() -% t0 < 40_000_000_000) std.atomic.spinLoopHint();
+    const ran = count.* != 0;
+    c.check("unmap data", sel4.invoke(data, .X86PageUnmap, &.{}, &.{}));
+    const ok = ran and faultsBefore(count, count.* +% 2);
+
+    c.check("suspend caller", sel4.invoke(tcbSlot(0), .TCBSuspend, &.{}, &.{}));
+    restart(0);
+    c.check("delete other tcb", sel4.cnodeDelete(root, other_tcb, depth));
+    unmapAll();
+    for ([_]Word{ other_pml4, other_ep, slot(653), slot(654), slot(655), slot(656), copy, data, pd2 }) |cap| {
         c.check("delete", sel4.cnodeDelete(root, cap, depth));
     }
     return ok;

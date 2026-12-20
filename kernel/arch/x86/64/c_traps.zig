@@ -5,7 +5,7 @@
 //   Copyright 2014, General Dynamics C4 Systems
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
-// Configuration: no fastpath, syscall (not sysenter), no hardware debug API,
+// Configuration: syscall (not sysenter), no hardware debug API,
 // no VT-x; one core or SMP.
 
 const std = @import("std");
@@ -24,6 +24,7 @@ const shared = @import("shared_types");
 const m = @import("../machine.zig");
 const smp = @import("model/smp.zig");
 const lock = @import("../../../smp/lock.zig");
+const fastpath = @import("../../../fastpath/fastpath.zig");
 
 export fn c_nested_interrupt(i: i32) callconv(.c) void {
     // This is not a real entry point, so we do not grab locks or
@@ -43,7 +44,7 @@ pub inline fn c_entry_hook() void {
 }
 
 /// Restore the FS and GS bases of the thread about to run.
-inline fn c_exit_hook() void {
+pub inline fn c_exit_hook() void {
     const cur = ks.NODE_STATE().ksCurThread;
     m.x86_write_fs_base(sd.getRegister(cur, sd.FS_BASE));
     m.x86_write_gs_base(sd.getRegister(cur, sd.GS_BASE));
@@ -122,7 +123,7 @@ fn benchmark_debug_syscall_start(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_
 
 /// `sys` is a syscall_t, a word (seL4 compares it as unsigned against
 /// SYSCALL_MIN/MAX, the same range as these signed comparisons).
-fn slowpath(sys: i64) noreturn {
+pub fn slowpath(sys: i64) noreturn {
     lock.assertHeld();
     // check for undefined syscall
     if (sys < api.SYSCALL_MIN or api.SYSCALL_MAX < sys) {
@@ -152,7 +153,15 @@ export fn c_handle_syscall(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) cal
         benchmark_debug_syscall_start(cptr, msgInfo, sys);
         ks.ksKernelEntry.setIsFastpath(true);
     }
-    // (No fastpath: CONFIG_FASTPATH is off.)
+    if (config.fastpath) {
+        lock.assertHeld();
+        const syscall_no: i64 = @bitCast(sys);
+        if (syscall_no == @backingInt(api.syscall_t.SysCall)) {
+            fastpath.fastpath_call(cptr, msgInfo);
+        } else if (syscall_no == @backingInt(api.syscall_t.SysReplyRecv)) {
+            fastpath.fastpath_reply_recv(cptr, msgInfo);
+        }
+    }
     slowpath(@bitCast(sys));
 }
 

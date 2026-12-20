@@ -47,6 +47,7 @@ const all_files = .{
     @import("arch/x86/object/ioport.zig"),
     @import("arch/x86/object/objecttype.zig"),
     @import("arch/x86/object/tcb.zig"),
+    @import("fastpath/fastpath.zig"),
     @import("kernel/boot.zig"),
     @import("kernel/cspace.zig"),
     @import("kernel/faulthandler.zig"),

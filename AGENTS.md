@@ -47,7 +47,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests (and races, dma, dma_clear, hda), rt, hello, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -70,9 +70,10 @@ user/                         root tasks: stub, bidump, tests (and races, dma, d
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-races-smp` | M8: races between cores that zeL4 fixes and the reference has (`user/tests/races.zig`), on zeL4 only, at `-smp` 2, 4 and 8 |
+| `zig build test-fastpath` | an IPC keeps the registers written to a waiting thread, where the reference's fastpath loses some (`user/tests/regs.zig`), on zeL4 only, all three configurations (PLAN.md, "IPC fastpath") |
 | `zig build test-sel4test-smp` | M8: `test-sel4test` for the SMP configuration on four cores |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
-| `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe, ReleaseFast) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
+| `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's IOMMU configuration with each root task and `hda`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`. `-Dusb-all` (also for `test-usb`) adds zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, and a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`; use it when a change touches the console or SMP |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and the USB stick tree (`test-usb`: each menu entry), and the SMP configuration (`test-bootlog-smp-grub`, `test-sel4test-smp-grub`, and on the PIT `test-sel4test-smp-pit-grub`, against `.ref/build-patched-smp`); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
@@ -130,7 +131,8 @@ demand.
   and `user/tests/hda.zig` the HD Audio controllers real machines have.
   QEMU's `amd-iommu` blocks nothing without `dma-remap=on`.
 - **Not ported** (fail loudly where reachable): MCS, VT-x, capDL
-  snapshots, benchmarks, hardware breakpoints, the fastpath.
+  snapshots, benchmarks, hardware breakpoints, the signal and exception
+  fastpaths (the IPC fastpath is, in `kernel/fastpath/fastpath.zig`).
 
 ## Tests that compare with the reference
 

@@ -50,6 +50,10 @@ pub inline fn c_exit_hook() void {
     m.x86_write_gs_base(sd.getRegister(cur, sd.GS_BASE));
 }
 
+/// TRACK_KERNEL_ENTRIES (benchmark_track.h): upstream also sets it for
+/// CONFIG_BENCHMARK_TRACK_KERNEL_ENTRIES, which is not ported.
+const TRACK_KERNEL_ENTRIES = config.debug_build;
+
 comptime {
     if (config.hardware_debug_api) @compileError("hardware debug exceptions are not ported");
     if (config.vtx) @compileError("VT-x entry (SysVMEnter, c_handle_vmexit) is not ported");
@@ -67,17 +71,23 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
         // Error code is in Error. Pull out bit 4, which is whether it was
         // instruction or data.
         const vm_type: t.word_t = (cur.tcbArch.tcbContext.registers[sd.Error] >> 4) & 1;
-        ks.ksKernelEntry.setPath(.Entry_VMFault);
-        ks.ksKernelEntry.setWord(vm_type);
+        if (TRACK_KERNEL_ENTRIES) {
+            ks.ksKernelEntry.setPath(.Entry_VMFault);
+            ks.ksKernelEntry.setWord(vm_type);
+        }
         _ = syscall.handleVMFaultEvent(vm_type);
     } else if (i < hw.int_irq_min) {
-        ks.ksKernelEntry.setPath(.Entry_UserLevelFault);
-        ks.ksKernelEntry.setWord(@intCast(i));
+        if (TRACK_KERNEL_ENTRIES) {
+            ks.ksKernelEntry.setPath(.Entry_UserLevelFault);
+            ks.ksKernelEntry.setWord(@intCast(i));
+        }
         _ = syscall.handleUserLevelFault(@intCast(i), cur.tcbArch.tcbContext.registers[sd.Error]);
     } else if (i < hw.int_trap_min) {
         sd.ARCH_NODE_STATE().x86KScurInterrupt = i;
-        ks.ksKernelEntry.setPath(.Entry_Interrupt);
-        ks.ksKernelEntry.setWord(@intCast(i));
+        if (TRACK_KERNEL_ENTRIES) {
+            ks.ksKernelEntry.setPath(.Entry_Interrupt);
+            ks.ksKernelEntry.setWord(@intCast(i));
+        }
         _ = syscall.handleInterruptEntry();
         // check for other pending interrupts
         irq.receivePendingIRQ();
@@ -91,8 +101,10 @@ export fn c_handle_interrupt(i: i32, sys: i32) callconv(.c) noreturn {
         // (C int arithmetic: the shift wraps into the sign bit).
         const sys_num: i32 = @bitCast((@as(u32, @bitCast(i)) << 24) | (@as(u32, @bitCast(sys)) & 0x00ffffff));
         const sys_word: t.word_t = @bitCast(@as(i64, sys_num));
-        ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
-        ks.ksKernelEntry.setWord(sys_word);
+        if (TRACK_KERNEL_ENTRIES) {
+            ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
+            ks.ksKernelEntry.setWord(sys_word);
+        }
         _ = syscall.handleUnknownSyscall(sys_word);
     }
     restore_user_context();
@@ -128,12 +140,12 @@ pub fn slowpath(sys: i64) noreturn {
     // check for undefined syscall
     if (sys < api.SYSCALL_MIN or api.SYSCALL_MAX < sys) {
         // ksKernelEntry.word is already the syscall number
-        ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
+        if (TRACK_KERNEL_ENTRIES) ks.ksKernelEntry.setPath(.Entry_UnknownSyscall);
         // Contrary to the name, this handles all non-standard syscalls,
         // including the debug ones.
         _ = syscall.handleUnknownSyscall(@bitCast(sys));
     } else {
-        ks.ksKernelEntry.setIsFastpath(false);
+        if (TRACK_KERNEL_ENTRIES) ks.ksKernelEntry.setIsFastpath(false);
         _ = syscall.handleSyscall(@fromBackingInt(@intCast(sys)));
     }
     restore_user_context();
@@ -149,7 +161,7 @@ export fn c_handle_syscall(cptr: t.word_t, msgInfo: t.word_t, sys: t.word_t) cal
     lock.NODE_LOCK_SYS();
 
     c_entry_hook();
-    if (config.debug_build) {
+    if (TRACK_KERNEL_ENTRIES) {
         benchmark_debug_syscall_start(cptr, msgInfo, sys);
         ks.ksKernelEntry.setIsFastpath(true);
     }

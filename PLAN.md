@@ -2211,8 +2211,9 @@ they are right.
 
 ## IPC benchmark
 
-Added 2026-12-17: `zig build bench-ipc` runs `user/ipcbench` on six
-kernels (five until the fastpath was ported), one after another under QEMU (`-cpu EPYC`, KVM by default), and
+Added 2026-12-17: `zig build bench-ipc` runs `user/ipcbench` on eight
+kernels (five until the fastpath was ported, six until the release
+configuration), one after another under QEMU (`-cpu EPYC`, KVM by default), and
 `tools/ipcbench-report` prints a table. Timing only: nothing is compared,
 and no other step runs it.
 - The root task (ReleaseFast, the same image on every kernel) and a server
@@ -2226,8 +2227,9 @@ and no other step runs it.
   was off until 2026-12-20, so in the first two tables below); the reference without `CONFIG_DEBUG_BUILD` (printing
   kept) with the fastpath off and on (`tools/ref/build.sh bench` and
   `bench-fastpath`, `.ref/build-bench*`); zeL4 built ReleaseSafe without its
-  fastpath, ReleaseSafe and ReleaseFast (`zel4Kernel` in build.zig; zeL4's config is always the debug
-  build's). Without `CONFIG_DEBUG_BUILD` the root task's final
+  fastpath, ReleaseSafe and ReleaseFast in the debug build's configuration
+  (`zel4Kernel` in build.zig), and ReleaseSafe and ReleaseFast in the
+  release configuration (below). Without `CONFIG_DEBUG_BUILD` the root task's final
   `seL4_DebugHalt` is an unknown system call; the marker comes first.
 - First results, on the dev host (Ryzen 7 5700X, KVM), three runs. Medians
   move by about 10% between runs, so only differences larger than that
@@ -2268,7 +2270,7 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   (10-15% in the first runs, within 1% in the quieter one; repeat on an
   idle host or on hardware); runs on the test machine (the stick has neither the
   benchmark nor the release kernels yet).
-- On the USB stick (2026-12-20): a submenu "IPC benchmark" with the six
+- On the USB stick (2026-12-20): a submenu "IPC benchmark" with the
   kernels of `bench-ipc`, zeL4's with the fastpath first; the reference's
   are built with the framebuffer console (`tools/ref/build.sh`
   `patched-fb-bench`, `patched-fb-bench-fastpath`, and the console
@@ -2316,6 +2318,40 @@ zeL4 ReleaseFast                 210.3 (208.8)   1092.0 (1077.0)   1092.0 (1081.
   takes about 4% more ticks built ReleaseSafe and about the same built
   ReleaseFast. An earlier run the same day, right after other work on the
   host, was up to 70% higher and is not used.
+- **The release configuration** (2026-12-20): `zconfig.release` in
+  build/config.zig, the one-core configuration without
+  `CONFIG_DEBUG_BUILD`, as the reference's release builds. Only the
+  benchmark's kernels use it ("zeL4 ReleaseSafe, no debug", "zeL4
+  ReleaseFast, no debug"); it has its own generated code
+  (`generate()` in build.zig) and no libsel4 or root tasks, since those use
+  debug system calls. `test-config` and `test-idlgen` check it against
+  `.ref/build-bench-fastpath`; planted, the fastpath off fails
+  `test-config`. Upstream records each kernel entry (`ksKernelEntry`)
+  only under `TRACK_KERNEL_ENTRIES`; zeL4 recorded it always, and now
+  under the same condition (`c_traps.zig`). That changes no ReleaseSafe
+  kernel (loaded images identical) and, in Debug, only adds one byte of
+  read-only data, shifting the addresses after it. The no-debug kernels
+  have none of the debug symbols (`ksKernelEntry`, the zeL4 counters,
+  `tcbDebugAppend`). Three runs in a row on the dev host (KVM); the third:
+```
+kernel                                   yield             call0             call4            call10
+reference debug                  218.8 (217.6)   1080.9 (1069.2)   1085.5 (1073.9)   1310.3 (1288.1)
+reference release                197.4 (195.9)   1216.6 (1205.0)   1224.2 (1205.7)   1238.3 (1220.1)
+reference release+fastpath       198.1 (196.6)   1040.2 (1029.1)   1046.1 (1033.6)   1238.5 (1222.1)
+zeL4 ReleaseSafe, no fastpath     223.1 (212.5)   1269.4 (1255.6)   1277.7 (1254.6)   1295.2 (1275.3)
+zeL4 ReleaseSafe                 231.4 (230.1)   1122.4 (1108.4)   1144.3 (1117.7)   1329.0 (1278.9)
+zeL4 ReleaseFast                 209.2 (205.9)   1088.6 (1073.2)   1092.0 (1073.7)   1294.1 (1277.2)
+zeL4 ReleaseSafe, no debug       196.6 (195.5)   1077.5 (1063.1)   1081.7 (1065.4)   1250.0 (1231.0)
+zeL4 ReleaseFast, no debug       192.2 (190.4)   1061.3 (1046.5)   1066.2 (1054.5)   1236.4 (1216.6)
+```
+  Over the three runs a short round trip took 1061-1070 ticks on zeL4
+  ReleaseFast without the debug build and 1040-1108 on the reference's
+  release build with the fastpath: the same within the runs' spread.
+  `seL4_Yield` took 192-194 against 198-207, and 10 words (the slow path)
+  1236-1254 against 1238-1331. ReleaseSafe's checks cost about 1.5%.
+- Not tested in the release configuration: anything but the benchmark
+  (the root tasks of the comparisons use debug system calls, so they
+  cannot run on it), and the fastpath's own checks there.
 
 ## IPC fastpath
 

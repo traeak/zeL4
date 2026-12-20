@@ -133,6 +133,9 @@ pub fn build(b: *std.Build) void {
     const up = configure(b, bfgen, idlgen, kconfig, user_target, optimize, "");
     const smp = configure(b, bfgen, idlgen, zconfig.smp, user_target, optimize, "-smp");
     const iommu = configure(b, bfgen, idlgen, zconfig.iommu, user_target, optimize, "-iommu");
+    // Without CONFIG_DEBUG_BUILD: only the IPC benchmark's kernels use it,
+    // so it has no libsel4 or root tasks (those use debug system calls).
+    const release = generate(b, bfgen, idlgen, zconfig.release);
     // Installed for reading: kernel code is written against these names.
     for (zconfig.bitfields, 0..) |bf, i| b.getInstallStep().dependOn(&b.addInstallFile(up.bitfield_zig[i], b.fmt("gen/{s}.zig", .{bf.name})).step);
     b.getInstallStep().dependOn(&b.addInstallFile(up.api_zig, "gen/api.zig").step);
@@ -244,6 +247,15 @@ pub fn build(b: *std.Build) void {
     ref_iommu_k32.step.dependOn(&ref_iommu_build.step);
     ref_iommu_k32.addFileArg(b.path(".ref/build-iommu/kernel.elf"));
     const ref_iommu_kernel32 = ref_iommu_k32.addOutputFileArg("ref-iommu-kernel32.elf");
+
+    // The reference without CONFIG_DEBUG_BUILD, with the fastpath off and on
+    // (.ref/build-bench, .ref/build-bench-fastpath): the IPC benchmark's, and
+    // what the release configuration is checked against.
+    var ref_bench_builds: [2]*std.Build.Step.Run = undefined;
+    for ([_][]const u8{ "bench", "bench-fastpath" }, 0..) |variant, i| {
+        ref_bench_builds[i] = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", variant });
+        ref_bench_builds[i].has_side_effects = true;
+    }
 
     // What the generator checks compare each configuration with.
     const GenCheck = struct { tag: []const u8, suffix: []const u8, c: *const Configured, ref: []const u8, oracle: []const u8, ref_step: *std.Build.Step };
@@ -362,9 +374,15 @@ pub fn build(b: *std.Build) void {
         }
     };
 
+    // The release configuration has no bitfield oracles (the build is not
+    // the unpatched one's), only its generated headers and its config.
+    const IdlCheck = struct { tag: []const u8, suffix: []const u8, defines: []const []const u8, kconfig: zconfig.Config, ref: []const u8, ref_step: *std.Build.Step };
+    var idl_checks: [gen_checks.len + 1]IdlCheck = undefined;
+    for (gen_checks, 0..) |gk, i| idl_checks[i] = .{ .tag = gk.tag, .suffix = gk.suffix, .defines = gk.c.defines, .kconfig = gk.c.kconfig, .ref = gk.ref, .ref_step = gk.ref_step };
+    idl_checks[gen_checks.len] = .{ .tag = " release", .suffix = "-release", .defines = release.defines, .kconfig = zconfig.release, .ref = ".ref/build-bench-fastpath", .ref_step = &ref_bench_builds[1].step };
     const test_idlgen = b.step("test-idlgen", "Check idlgen against upstream's generated syscall and invocation headers");
-    for (gen_checks) |gk| {
-        const run = idlgenRun(b, idlgen, gk.c.defines);
+    for (idl_checks) |gk| {
+        const run = idlgenRun(b, idlgen, gk.defines);
         const gen_zig = run.addPrefixedOutputFileArg("-o", "api.zig");
         const test_zig = run.addPrefixedOutputFileArg("--difftest=", "api_test.zig");
         const tc = b.addTranslateC(.{
@@ -391,12 +409,12 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_config = b.step("test-config", "Check the zeL4 kernel config against the reference build's");
-    for (gen_checks) |gk| {
+    for (idl_checks) |gk| {
         const cc = b.addRunArtifact(config_check);
         cc.setName(b.fmt("config-check{s}", .{gk.tag}));
         cc.step.dependOn(gk.ref_step);
-        cc.addFileArg(b.path(b.fmt("{s}/kernel_config.json", .{gk.oracle})));
-        cc.addArgs(gk.c.kconfig.checkPairs(b.allocator) catch @panic("OOM"));
+        cc.addFileArg(b.path(b.fmt("{s}/gen_config/kernel/gen_config.json", .{gk.ref})));
+        cc.addArgs(gk.kconfig.checkPairs(b.allocator) catch @panic("OOM"));
         test_config.dependOn(&cc.step);
     }
 
@@ -735,15 +753,14 @@ pub fn build(b: *std.Build) void {
     });
     // zeL4's kernels of the benchmark, also on the USB stick.
     const ZigBenchKernel = struct { label: []const u8, file: []const u8, kernel: *std.Build.Step.Compile };
-    var zel4_bench: [3]ZigBenchKernel = undefined;
+    var zel4_bench: [5]ZigBenchKernel = undefined;
     const bench_ipc = b.step("bench-ipc", "Run the IPC benchmark on zeL4 and on the reference kernel (with and without its fastpath) and print a table");
     {
         const BenchKernel = struct { label: []const u8, file: []const u8, k32: std.Build.LazyPath };
-        var kernels: [6]BenchKernel = undefined;
+        var kernels: [8]BenchKernel = undefined;
         kernels[0] = .{ .label = "reference debug", .file = "ref-debug", .k32 = ref_kernel32 };
         for ([_][]const u8{ "bench", "bench-fastpath" }, 1..) |variant, i| {
-            const rb = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", variant });
-            rb.has_side_effects = true;
+            const rb = ref_bench_builds[i - 1];
             const conv = b.addRunArtifact(elf32);
             conv.step.dependOn(&rb.step);
             conv.addFileArg(b.path(b.fmt(".ref/build-{s}/kernel.elf", .{variant})));
@@ -760,11 +777,23 @@ pub fn build(b: *std.Build) void {
         slow_config.addOptions(slow_options);
         var slow_parts = kernel_parts;
         slow_parts.options = slow_options;
+        // And without the debug build's bookkeeping, as the reference's
+        // release builds.
+        const release_options = b.addOptions();
+        zconfig.release.addOptions(release_options);
+        const release_parts: KernelParts = .{
+            .target = kernel_target,
+            .options = release_options,
+            .api = release.api,
+            .bitfields = &release.bitfields,
+        };
         const ZigKernel = struct { label: []const u8, file: []const u8, mode: std.builtin.OptimizeMode, parts: KernelParts };
         for ([_]ZigKernel{
             .{ .label = "zeL4 ReleaseSafe, no fastpath", .file = "zel4-slow", .mode = .ReleaseSafe, .parts = slow_parts },
             .{ .label = "zeL4 ReleaseSafe", .file = "zel4-ReleaseSafe", .mode = .ReleaseSafe, .parts = kernel_parts },
             .{ .label = "zeL4 ReleaseFast", .file = "zel4-ReleaseFast", .mode = .ReleaseFast, .parts = kernel_parts },
+            .{ .label = "zeL4 ReleaseSafe, no debug", .file = "zel4-nodebug-ReleaseSafe", .mode = .ReleaseSafe, .parts = release_parts },
+            .{ .label = "zeL4 ReleaseFast, no debug", .file = "zel4-nodebug-ReleaseFast", .mode = .ReleaseFast, .parts = release_parts },
         }, 3..) |zk, i| {
             const zig_kernel = zel4Kernel(b, b.fmt("{s}-kernel", .{zk.file}), zk.mode, zk.parts);
             zel4_bench[i - 3] = .{ .label = zk.label, .file = zk.file, .kernel = zig_kernel };
@@ -1352,23 +1381,24 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(ipcbench.getEmittedBin(), "boot/zel4/ipcbench");
         cfg.appendSlice(b.allocator, "submenu \"IPC benchmark\" {\n") catch @panic("OOM");
         const BenchEntry = struct { label: []const u8, file: []const u8, kernel: std.Build.LazyPath, markers: []const []const u8 };
-        var bench_entries: [6]BenchEntry = undefined;
+        var bench_entries: [8]BenchEntry = undefined;
         const bench_markers: []const []const u8 = &.{"ZEL4-IPCBENCH-OK"};
-        // With the fastpath first; their halt report shows it was taken.
-        for ([_]usize{ 1, 2, 0 }, 0..) |from, i| {
+        // With the fastpath first; the debug builds' halt report shows it
+        // was taken (the others have no halt report).
+        for ([_]usize{ 1, 2, 4, 3, 0 }, 0..) |from, i| {
             const zk = zel4_bench[from];
             bench_entries[i] = .{
                 .label = zk.label,
                 .file = zk.file,
                 .kernel = zk.kernel.getEmittedBin(),
-                .markers = if (from == 0) bench_markers else &.{ "ZEL4-IPCBENCH-OK", "ZEL4-FASTPATH-OK" },
+                .markers = if (from == 0 or 3 <= from) bench_markers else &.{ "ZEL4-IPCBENCH-OK", "ZEL4-FASTPATH-OK" },
             };
         }
         for ([_]struct { label: []const u8, file: []const u8, variant: []const u8 }{
             .{ .label = "reference release+fastpath", .file = "ref-bench-fastpath", .variant = "patched-fb-bench-fastpath" },
             .{ .label = "reference release", .file = "ref-bench", .variant = "patched-fb-bench" },
             .{ .label = "reference debug", .file = "ref-debug", .variant = "patched-fb" },
-        }, 3..) |r, i| {
+        }, 5..) |r, i| {
             if (std.mem.eql(u8, r.variant, "patched-fb")) {
                 usb_tree.step.dependOn(&ref_fb_build.step);
             } else {
@@ -1777,6 +1807,37 @@ const Configured = struct {
 
 /// Generate the code for a configuration and build its libsel4 and root
 /// tasks; `suffix` goes on the root task names ("" for the default).
+/// A configuration's generated code: what the kernel needs from it, and
+/// the libsel4 stubs.
+const Generated = struct {
+    defines: []const []const u8,
+    bitfield_zig: [zconfig.bitfields.len]std.Build.LazyPath,
+    bitfields: [zconfig.bitfields.len]*std.Build.Module,
+    api_zig: std.Build.LazyPath,
+    api: *std.Build.Module,
+    client_zig: std.Build.LazyPath,
+};
+
+fn generate(b: *std.Build, bfgen: *std.Build.Step.Compile, idlgen: *std.Build.Step.Compile, kconfig: zconfig.Config) Generated {
+    // Bitfield types from spec/*.bf. These modules are what kernel and
+    // libsel4 code import; building them needs nothing from the reference
+    // build.
+    var g: Generated = undefined;
+    g.defines = kconfig.defines(b.allocator) catch @panic("OOM");
+    for (zconfig.bitfields, 0..) |bf, i| {
+        const run = bfgenRun(b, bfgen, g.defines, bf);
+        g.bitfield_zig[i] = run.addPrefixedOutputFileArg("-o", b.fmt("{s}.zig", .{bf.name}));
+        g.bitfields[i] = b.createModule(.{ .root_source_file = g.bitfield_zig[i] });
+    }
+    // Syscall numbers and invocation labels from spec/libsel4 XML.
+    const idl_run = idlgenRun(b, idlgen, g.defines);
+    g.api_zig = idl_run.addPrefixedOutputFileArg("-o", "api.zig");
+    g.api = b.createModule(.{ .root_source_file = g.api_zig });
+    // libsel4 client stubs (sel4_client.h in Zig), from the same XML.
+    g.client_zig = idl_run.addPrefixedOutputFileArg("--stubs=", "sel4_client.zig");
+    return g;
+}
+
 fn configure(
     b: *std.Build,
     bfgen: *std.Build.Step.Compile,
@@ -1786,27 +1847,16 @@ fn configure(
     optimize: std.builtin.OptimizeMode,
     suffix: []const u8,
 ) Configured {
-    // Bitfield types from spec/*.bf. These modules are what kernel and
-    // libsel4 code import; building them needs nothing from the reference
-    // build.
-    const defines = kconfig.defines(b.allocator) catch @panic("OOM");
-    var bitfield_zig: [zconfig.bitfields.len]std.Build.LazyPath = undefined;
-    var bitfield_modules: [zconfig.bitfields.len]*std.Build.Module = undefined;
-    for (zconfig.bitfields, 0..) |bf, i| {
-        const run = bfgenRun(b, bfgen, defines, bf);
-        bitfield_zig[i] = run.addPrefixedOutputFileArg("-o", b.fmt("{s}.zig", .{bf.name}));
-        bitfield_modules[i] = b.createModule(.{ .root_source_file = bitfield_zig[i] });
-    }
+    const gen = generate(b, bfgen, idlgen, kconfig);
+    const defines = gen.defines;
+    const bitfield_zig = gen.bitfield_zig;
+    const bitfield_modules = gen.bitfields;
+    const api_zig = gen.api_zig;
+    const api_module = gen.api;
+    const client_zig = gen.client_zig;
     const shared_types_index = comptime for (zconfig.bitfields, 0..) |bf, i| {
         if (std.mem.eql(u8, bf.name, "shared_types")) break i;
     } else unreachable;
-
-    // Syscall numbers and invocation labels from spec/libsel4 XML.
-    const idl_run = idlgenRun(b, idlgen, defines);
-    const api_zig = idl_run.addPrefixedOutputFileArg("-o", "api.zig");
-    const api_module = b.createModule(.{ .root_source_file = api_zig });
-    // libsel4 client stubs (sel4_client.h in Zig), from the same XML.
-    const client_zig = idl_run.addPrefixedOutputFileArg("--stubs=", "sel4_client.zig");
 
     // ---- libsel4 (M5) ----
     // Modules: sel4_types (libsel4/types.zig), sel4_sys (libsel4/sys.zig),

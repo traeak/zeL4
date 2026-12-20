@@ -154,6 +154,14 @@ pub const iommu: Config = .{
     .max_rmrr_entries = 32,
 };
 
+/// The one-core configuration without CONFIG_DEBUG_BUILD (printing kept),
+/// for the IPC benchmark: no debug system calls, thread names or kernel
+/// entry records. Checked against .ref/build-bench-fastpath
+/// (tools/ref/build.sh bench-fastpath).
+pub const release: Config = .{
+    .debug_build = false,
+};
+
 fn upper(comptime s: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(10000);

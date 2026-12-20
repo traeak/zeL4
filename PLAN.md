@@ -2034,8 +2034,9 @@ Steps:
      3, read and write swapped and the table width, which `tests` misses.
      Not caught: step 3's wrong domain number, since the kernel always
      invalidates everything. The fault record not cleared makes the kernel
-     repeat one report without end (22071 times in 12 s), which hangs the check instead of failing it:
-     `qemu-check` looks at its deadline only when no output is waiting.
+     repeat one report without end (22071 times in 12 s), which hung the check instead of failing it:
+     `qemu-check` looked at its deadline only when no output was waiting.
+     Fixed; `zig build test` runs it on output without end.
    - The full matrix, with `dma` in `test-bootlog-iommu` and
      `test-ref-iommu`, passes (17, 16, 27, 42 min; 946 steps each).
    - Not tested: several faults in one report, the fault overflow bit, a

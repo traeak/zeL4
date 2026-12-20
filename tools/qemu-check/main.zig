@@ -88,6 +88,11 @@ pub fn main(init: std.process.Init) !u8 {
             found = true;
             break;
         }
+        // fill looks at the deadline only when it has to wait for output.
+        if (passed(io, deadline)) {
+            why = "timed out";
+            break;
+        }
         mr.fill(256, deadline) catch |err| {
             why = switch (err) {
                 error.Timeout => "timed out",
@@ -102,7 +107,7 @@ pub fn main(init: std.process.Init) !u8 {
             .raw = Io.Duration.fromMilliseconds(linger_ms),
             .clock = .awake,
         }) };
-        while (true) mr.fill(1, linger) catch break;
+        while (!passed(io, linger)) mr.fill(1, linger) catch break;
     }
     const log = try init.arena.allocator().dupe(u8, out.buffered());
     var dumped = true;
@@ -116,10 +121,10 @@ pub fn main(init: std.process.Init) !u8 {
         // The monitor prints a prompt when it takes over, and another when
         // the command has finished.
         try stdin.writeStreamingAll(io, "\x01c");
-        if (waitPrompts(&mr, out, log.len, 1, dump_deadline)) {
+        if (waitPrompts(io, &mr, out, log.len, 1, dump_deadline)) {
             const cmd = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}\n", .{path});
             try stdin.writeStreamingAll(io, cmd);
-            dumped = waitPrompts(&mr, out, log.len, 2, dump_deadline);
+            dumped = waitPrompts(io, &mr, out, log.len, 2, dump_deadline);
         }
         if (dumped) {
             _ = Io.Dir.cwd().statFile(io, path, .{}) catch {
@@ -158,11 +163,16 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// Read until the output after `from` holds `n` monitor prompts.
-fn waitPrompts(mr: *Io.File.MultiReader, out: *Io.Reader, from: usize, n: usize, deadline: Io.Timeout) bool {
+fn waitPrompts(io: Io, mr: *Io.File.MultiReader, out: *Io.Reader, from: usize, n: usize, deadline: Io.Timeout) bool {
     while (true) {
         if (n <= std.mem.count(u8, out.buffered()[from..], "(qemu)")) return true;
+        if (passed(io, deadline)) return false;
         mr.fill(1, deadline) catch return false;
     }
+}
+
+fn passed(io: Io, deadline: Io.Timeout) bool {
+    return deadline.toDurationFromNow(io).?.raw.nanoseconds <= 0;
 }
 
 fn usage() u8 {

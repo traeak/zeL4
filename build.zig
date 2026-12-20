@@ -1452,6 +1452,16 @@ pub fn build(b: *std.Build) void {
         cmpcheck_run.addFileArg(c.api_zig);
         cmpcheck_run.addFileArg(c.client_zig);
     }
+    // qemu-check must stop a guest that never stops printing, before and
+    // after it has seen the marker.
+    for ([_]struct { marker: []const u8, exit: u8 }{ .{ .marker = "never", .exit = 1 }, .{ .marker = "x", .exit = 0 } }) |c| {
+        const run = b.addRunArtifact(qemu_check);
+        run.setName(b.fmt("qemu-check endless output, {s}", .{if (c.exit == 0) "marker seen" else "marker not seen"}));
+        run.addArgs(&.{ "--expect", c.marker, "--timeout", "1", "--linger-ms", "200", "--", "sh", "-c", "while :; do echo x; done" });
+        run.expectExitCode(c.exit);
+        _ = run.captureStdErr(.{});
+        test_step.dependOn(&run.step);
+    }
     const check_style = b.step("check-style", "Check that ordering comparisons use only < and <=");
     check_style.dependOn(&cmpcheck_run.step);
     test_step.dependOn(check_style);

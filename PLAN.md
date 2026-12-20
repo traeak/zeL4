@@ -2264,7 +2264,7 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   run.
 - Open: why a round trip costs 1300-2000 ticks under KVM, several times a
   bare system call (the TSC runs at a fixed rate, not the core clock;
-  hardware numbers will tell); whether zeL4's slow path is slower at all
+  hardware shows the same ratio, below); whether zeL4's slow path is slower at all
   (10-15% in the first runs, within 1% in the quieter one; repeat on an
   idle host or on hardware); runs on the test machine (the stick has neither the
   benchmark nor the release kernels yet).
@@ -2277,7 +2277,28 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   photo of the screen is enough. `test-usb` boots every entry (markers and
   screen only; under `test-usb` the runs go in parallel, so their numbers
   mean nothing), and zeL4's two kernels with the fastpath must report
-  having taken it. Not yet run on the test machine.
+  having taken it.
+- On the Ryzen 5 3600 (2026-12-20, from the stick, one run each; photos of
+  the screen). TSC 3593 MHz; medians, ticks (ns):
+```
+kernel                          yield        call0        call4       call10
+reference debug              266.6 (74)  1231.7 (342) 1244.6 (346) 1673.1 (465)
+reference release            233.1 (64)  1472.6 (409) 1488.0 (414) 1514.6 (421)
+reference release+fastpath   233.2 (64)  1156.3 (321) 1170.9 (325) 1529.1 (425)
+zeL4 ReleaseSafe, no fastpath 274.3 (76) 1583.1 (440) 1596.8 (444) 1640.8 (456)
+zeL4 ReleaseSafe             273.4 (76)  1271.1 (353) 1283.5 (357) 1631.6 (454)
+zeL4 ReleaseFast             248.6 (69)  1237.3 (344) 1249.7 (347) 1622.3 (451)
+```
+  Minimum and median agree within 1% on every line but one (0.7%), far
+  steadier than under KVM. The fastpath saves 20% of a short round trip on
+  zeL4 and 21% on the reference. zeL4 ReleaseFast is within 0.5% of the
+  reference's debug build, which does the same debug bookkeeping, on short
+  messages and 3% faster with 10 words; the reference's release build is 7%
+  faster than both, which is about what the bookkeeping costs it (6% on a
+  short round trip). The slow path: zeL4 ReleaseSafe 7.5% behind the
+  reference release build. A round trip costs about five times
+  `seL4_Yield` here too, so that is not KVM's doing; the nanoseconds are
+  close to the dev host's under KVM.
 - With zeL4's fastpath (2026-12-20), one of three runs in a row, whose
   medians agree within 1%:
 ```

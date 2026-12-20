@@ -122,7 +122,7 @@ demand.
   `smp_files` are compiled for it alone. Where zeL4 fixes an upstream race, a
   comment starting `zeL4:` says so, and `PLAN.md` has the evidence.
 - **IOMMU** is a third configuration (`-iommu` names; one core,
-  `CONFIG_IOMMU`), in progress (M9). Code only it uses sits behind
+  `CONFIG_IOMMU`; M9). Code only it uses sits behind
   `config.iommu`; the files in `kernel.zig`'s `iommu_files` are compiled for
   it alone. The kernel supports Intel VT-d (a port) and AMD-Vi (new code,
   `kernel/plat/pc99/amd-vi.zig`, which the reference lacks: it is compared

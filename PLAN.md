@@ -2138,14 +2138,22 @@ Steps:
      a block of type 10h and of type 11h: the registers then take 512 KiB,
      and none of it is in the untypeds. Planted: ignoring the counters in
      either type fails its table.
-   - The stick has a submenu "IOMMU" with five entries, `zeL4 IOMMU: ` with
-     stub, bidump, tests, hello and hda. There are none for the reference,
-     which has no AMD-Vi. `test-usb` boots them with `amd-iommu`.
+   - The stick has five entries, `zeL4 IOMMU: ` with stub, bidump, tests,
+     hello and hda. There are none for the reference, which has no AMD-Vi.
+     `test-usb` boots them with `amd-iommu`. The entries of M7 and M8 are
+     left out since 2026-12-20; `-Dusb-all` puts them after these, for
+     `usb` and `test-usb`. Without it nothing checks the console's screen
+     with several cores. Both menus pass `test-usb` (Debug, KVM).
+   - A real table (2026-12-20, 208 bytes, from a machine with AMD's
+     Starship/Matisse IOMMU): one IOMMU at 0xfd500000, in a block of type
+     10h and one of type 11h, with performance counters and no reserved
+     regions. The kernel's scan takes it as it is. With the address changed
+     to QEMU's, hda, bidump, tests and dma pass with `amd-iommu`.
    - Running it: copy the stick again as in M7 step 6, with the firmware
      settings used there. If the firmware has an "IOMMU" setting, set it to
-     Enabled (Auto may leave the IOMMU out of the ACPI tables). In "IOMMU",
-     run stub, bidump, tests, hello, then hda, and photograph each last
-     screen; for stub also the lines with `IOMMU` and `ACPI`.
+     Enabled (Auto may leave the IOMMU out of the ACPI tables). Delete the
+     old `EFI` and `boot` from the stick first. Run stub, bidump, tests,
+     hello, then hda, and photograph each last screen; for stub also the lines with `IOMMU` and `ACPI`.
    - Expected: "ACPI: 1 AMD IOMMUs detected", "IOMMU 0x0: features 0x...",
      "IOMMU 0x0: enabling... enabled", then each task's marker as on one
      core. For hda, each controller: "both pages mapped" and "command page

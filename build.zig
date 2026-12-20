@@ -1236,24 +1236,32 @@ pub fn build(b: *std.Build) void {
 
     // ---- USB stick (M7 step 5) ---------------------------------------------
     // `zig build usb` writes the boot partition tree for the test machine to
-    // zig-out/usb: GRUB, a menu with zeL4 and each root task and the patched
-    // sel4test, all with the framebuffer console. It is copied to a FAT32
-    // stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
+    // zig-out/usb: GRUB and a menu of kernels and root tasks, all with the
+    // framebuffer console. It is copied to a FAT32 stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
     // through an optional boot/zel4/test.cfg that only the test adds.
-    // The same entries follow for the reference kernel with the
-    // framebuffer console (.ref/build-patched-fb), whose screens can then
-    // be compared with zeL4's on the test machine.
-    // The submenu "4 cores" has the same for the SMP configuration (M8 step
-    // 9), and zeL4's alone with the checks the reference fails (races). The
-    // submenu "IOMMU" has zeL4's IOMMU configuration (M9 step 6); the
-    // reference does not know the test machine's IOMMU.
+    // The menu has zeL4's IOMMU configuration (M9 step 6); the reference does
+    // not know the test machine's IOMMU. With `-Dusb-all` the entries of the
+    // runs already done follow: zeL4 and each root task and the patched
+    // sel4test, the same for the reference kernel with the framebuffer
+    // console (.ref/build-patched-fb), whose screens can then be compared
+    // with zeL4's on the test machine, and a submenu "4 cores" with the same
+    // for the SMP configuration (M8 step 9) and zeL4's alone with the checks
+    // the reference fails (races).
+    const usb_all = b.option(bool, "usb-all", "USB stick: also the entries of the single-core and 4-core hardware runs (M7, M8)") orelse false;
     const ref_fb_smp_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-fb-smp" });
     ref_fb_smp_build.has_side_effects = true;
     ref_fb_smp_build.step.dependOn(&ref_build.step);
     b.step("ref-patched-fb-smp", "Build the reference with the framebuffer console in the SMP configuration, for the test machine (M8)").dependOn(&ref_fb_smp_build.step);
     const UsbTask = struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8, ref_markers: ?[]const []const u8 };
     const sel4test_markers: []const []const u8 = &.{"Test suite "};
-    const usb_groups = [_]struct { smp: bool, iommu: bool = false, suffix: []const u8, kernel: std.Build.LazyPath, ref: ?std.Build.LazyPath, tasks: []const UsbTask }{
+    const all_usb_groups = [_]struct { smp: bool, iommu: bool = false, suffix: []const u8, kernel: std.Build.LazyPath, ref: ?std.Build.LazyPath, tasks: []const UsbTask }{
+        .{ .smp = false, .iommu = true, .suffix = "-iommu", .kernel = kernel_iommu.getEmittedBin(), .ref = null, .tasks = &.{
+            .{ .title = "stub", .rt = iommu.stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = null },
+            .{ .title = "bidump", .rt = iommu.bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = null },
+            .{ .title = "tests", .rt = iommu.tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = null },
+            .{ .title = "hello", .rt = iommu.hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = null },
+            .{ .title = "hda", .rt = iommu.hda.?.getEmittedBin(), .markers = &.{"ZEL4-HDA-OK"}, .ref_markers = null },
+        } },
         .{ .smp = false, .suffix = "", .kernel = grub.zel4_kernel, .ref = grub_fb.ref_kernel, .tasks = &.{
             .{ .title = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
             .{ .title = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
@@ -1269,32 +1277,27 @@ pub fn build(b: *std.Build) void {
             .{ .title = "sel4test", .rt = b.path(sel4test_patched_smp_image), .markers = sel4test_markers, .ref_markers = sel4test_markers },
             .{ .title = "races", .rt = smp.races.?.getEmittedBin(), .markers = &.{"ZEL4-RACES-OK"}, .ref_markers = null },
         } },
-        .{ .smp = false, .iommu = true, .suffix = "-iommu", .kernel = kernel_iommu.getEmittedBin(), .ref = null, .tasks = &.{
-            .{ .title = "stub", .rt = iommu.stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = null },
-            .{ .title = "bidump", .rt = iommu.bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = null },
-            .{ .title = "tests", .rt = iommu.tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = null },
-            .{ .title = "hello", .rt = iommu.hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = null },
-            .{ .title = "hda", .rt = iommu.hda.?.getEmittedBin(), .markers = &.{"ZEL4-HDA-OK"}, .ref_markers = null },
-        } },
     };
+    const usb_groups: []const @TypeOf(all_usb_groups[0]) = if (usb_all) &all_usb_groups else all_usb_groups[0..1];
     // `select` is the entry's GRUB menu path.
     const UsbEntry = struct { kernel: []const u8, title: []const u8, smp: bool, iommu: bool, suffix: []const u8, select: []const u8, markers: []const []const u8 };
     var usb_entries: std.ArrayList(UsbEntry) = .empty;
     const usb_tree = b.addWriteFiles();
-    for ([_]*std.Build.Step{ &build_st_patched.step, &build_st_patched_smp.step, &ref_fb_build.step, &ref_fb_smp_build.step }) |s| usb_tree.step.dependOn(s);
+    if (usb_all) for ([_]*std.Build.Step{ &build_st_patched.step, &build_st_patched_smp.step, &ref_fb_build.step, &ref_fb_smp_build.step }) |s| usb_tree.step.dependOn(s);
     _ = usb_tree.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
     {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
         var top_level: usize = 0;
         for (usb_groups) |g| {
-            const submenu_title: ?[]const u8 = if (g.smp) "4 cores" else if (g.iommu) "IOMMU" else null;
+            const submenu_title: ?[]const u8 = if (g.smp) "4 cores" else null;
             _ = usb_tree.addCopyFile(g.kernel, b.fmt("boot/zel4/kernel{s}", .{g.suffix}));
             if (g.ref) |ref| _ = usb_tree.addCopyFile(ref, b.fmt("boot/zel4/kernel-ref{s}", .{g.suffix}));
             for (g.tasks) |t| _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}{s}", .{ t.title, g.suffix }));
+            const label = if (g.smp) " 4 cores" else if (g.iommu) " IOMMU" else "";
             const submenu = top_level;
             if (submenu_title) |title| cfg.appendSlice(b.allocator, b.fmt("submenu \"{s}\" {{\n", .{title})) catch @panic("OOM");
-            var index: usize = 0;
+            var index: usize = if (submenu_title != null) 0 else top_level;
             for ([_]bool{ false, true }) |is_ref| for (g.tasks) |t| {
                 const markers = if (is_ref) t.ref_markers orelse continue else t.markers;
                 const kname = if (is_ref) "reference" else "zeL4";
@@ -1305,7 +1308,7 @@ pub fn build(b: *std.Build) void {
                     \\    boot
                     \\}}
                     \\
-                , .{ kname, if (submenu_title) |title| b.fmt(" {s}", .{title}) else "", t.title, if (is_ref) "-ref" else "", g.suffix, t.title, g.suffix })) catch @panic("OOM");
+                , .{ kname, label, t.title, if (is_ref) "-ref" else "", g.suffix, t.title, g.suffix })) catch @panic("OOM");
                 usb_entries.append(b.allocator, .{
                     .kernel = kname,
                     .title = t.title,
@@ -1318,11 +1321,11 @@ pub fn build(b: *std.Build) void {
                 index += 1;
             };
             if (submenu_title != null) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
-            top_level += if (submenu_title != null) 1 else index;
+            top_level = if (submenu_title != null) top_level + 1 else index;
         }
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
-    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4 with each root task and sel4test, framebuffer console) to zig-out/usb");
+    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4's IOMMU configuration with each root task, framebuffer console) to zig-out/usb");
     usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
 
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");

@@ -76,6 +76,7 @@ const COMPLETION_WAIT_FLUSH: u64 = 1 << 2;
 const INVALIDATE_ALL_ADDRESSES: u64 = 0x7ffffffffffff000 | 1 << 0 | 1 << 1;
 
 const EVENT_IO_PAGE_FAULT = 2;
+const EVENT_TRIES = 100000;
 /// In an event's flags: the transaction was a write.
 const EVENT_FLAG_RW = 1 << 5;
 
@@ -243,7 +244,14 @@ fn process_events(i: iommu_id_t) void {
 
     while (head != tail) {
         const slot = &evtlog[i][head / RING_ENTRY_SIZE];
+        // The tail can move before the event is in memory. An event is
+        // cleared once it is handled and no event has code 0, so this waits
+        // for it, but not for ever.
+        var tries: u32 = 0;
+        while (slot[0] >> 60 == 0 and tries < EVENT_TRIES) : (tries += 1) std.atomic.spinLoopHint();
         process_event(i, slot.*);
+        slot[0] = 0;
+        slot[1] = 0;
         head = (head + RING_ENTRY_SIZE) % RING_SIZE;
     }
     reg(i, EVT_HEAD_REG).* = head;
@@ -337,7 +345,9 @@ pub fn amdvi_init_num_iopts(num_iommus: u32) bool {
 
     var i: iommu_id_t = 0;
     while (i < num_iommus) : (i += 1) {
-        if ((reg(i, EFR_REG).* >> EFR_HATS) & EFR_HATS_MASK == EFR_HATS_MASK) {
+        const features = reg(i, EFR_REG).*;
+        io.printf("IOMMU 0x{x}: features 0x{x}\n", .{ i, features });
+        if ((features >> EFR_HATS) & EFR_HATS_MASK == EFR_HATS_MASK) {
             io.printf("IOMMU 0x{x}: no I/O page tables\n", .{i});
             return false;
         }

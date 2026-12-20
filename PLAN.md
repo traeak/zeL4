@@ -2099,13 +2099,70 @@ Steps:
    - Not tested: more than one IOMMU, the firmware's flags for the control
      register, performance counter registers, aliases (devices behind a
      PCI bridge, whose DMA comes from the bridge's ID), and an IOMMU that
-     firmware left on. For step 6: hardware may move the event log's tail
-     before the event is in memory; the kernel does not wait for it, so such
-     an event would be reported wrong.
-6. **Hardware.** The Ryzen 5 3600: enabling AMD-Vi, and mapping and
-   unmapping. It has no `edu`, so blocking a real device's DMA there
-   needs a driver for one. VT-d stays checked in QEMU only, without an
-   Intel machine.
+     firmware left on. Hardware may move the event log's tail before the
+     event is in memory; the kernel did not wait for it until step 6.
+6. **Hardware.** The Ryzen 5 3600: enabling AMD-Vi, mapping and unmapping,
+   and blocking a real device's DMA. VT-d stays checked in QEMU only,
+   without an Intel machine. *Prepared (2026-12-20); not yet run on the
+   machine.*
+   - The device is HD Audio, which PCs commonly have on the board and on the
+     graphics card, and which QEMU has too (`intel-hda`).
+     `user/tests/hda.zig`, written from Intel's specification, finds up to
+     four controllers on any PCI bus and has each read a command for its
+     codec from memory and write the answer back: with no tables, with both
+     pages mapped, at their physical addresses, with the answer's page
+     unmapped, read-only and its cap deleted, and with the command's page
+     unmapped and read-only. No sound is made. A controller without a codec,
+     or whose registers are in no untyped, is skipped with a line of output;
+     `ZEL4-HDA-OK` needs at least one that was tested. A controller or codec
+     that does not come back from a reset is a failure, not "blocked"
+     (checked by making the reset fail). A line for each controller comes
+     again at the end, since the first ones may have left the screen.
+   - It passes on the reference and on zeL4 with `intel-iommu`, with the
+     same output, and on zeL4 with `amd-iommu`. It is in `test-ref-iommu`,
+     `test-bootlog-iommu` and `test-amd-iommu`. By hand: four controllers,
+     one without a codec and one behind a PCIe root port. There QEMU's
+     `amd-iommu` reports faults without the bus number (`amd_iommu.c` passes
+     `devfn` alone, 11.1.3), so that run is not a build step.
+   - Planted, 6 of step 5's bugs, with `amd-iommu`: entries not valid, no
+     IOTLB invalidation, the wrong domain in the entry, and read and write
+     swapped fail the task; no interrupt and the wrong device reported show
+     only in the comparison of the output. On the machine, then, the fault
+     lines have to be read: the marker alone does not cover them.
+   - The kernel now waits, up to a limit, for an event that is not yet in
+     memory, and clears each event it has handled. QEMU never needs the wait.
+     At boot it prints the IOMMU's feature register.
+     The event log's overflow was checked by hand again: one line of output,
+     then 46 more reports, and `dma` passes.
+   - `test-amd-iommu` has two tables that announce performance counters, in
+     a block of type 10h and of type 11h: the registers then take 512 KiB,
+     and none of it is in the untypeds. Planted: ignoring the counters in
+     either type fails its table.
+   - The stick has a submenu "IOMMU" with five entries, `zeL4 IOMMU: ` with
+     stub, bidump, tests, hello and hda. There are none for the reference,
+     which has no AMD-Vi. `test-usb` boots them with `amd-iommu`.
+   - Running it: copy the stick again as in M7 step 6, with the firmware
+     settings used there. If the firmware has an "IOMMU" setting, set it to
+     Enabled (Auto may leave the IOMMU out of the ACPI tables). In "IOMMU",
+     run stub, bidump, tests, hello, then hda, and photograph each last
+     screen; for stub also the lines with `IOMMU` and `ACPI`.
+   - Expected: "ACPI: 1 AMD IOMMUs detected", "IOMMU 0x0: features 0x...",
+     "IOMMU 0x0: enabling... enabled", then each task's marker as on one
+     core. For hda, each controller: "both pages mapped" and "command page
+     read-only" arrived, the rest blocked, with a line "IOMMU: DMA ... page
+     fault from ..." before each "blocked" that names the controller's bus,
+     device and function and, unlike QEMU, the address and "write" where it
+     was one; at the end a line for each controller, `ZEL4-HDA-END` with
+     `failures=0` and `ZEL4-HDA-OK`. With two controllers the first one's
+     lines leave the screen: a video shows them all. Fault lines from other
+     devices, such as a USB controller the firmware left running, are not
+     failures.
+   - If the kernel says it runs without an IOMMU, the firmware's table has
+     something it refuses. The table itself, from Linux on the machine:
+     `sudo xxd /sys/firmware/acpi/tables/IVRS`.
+   - The full matrix passes (20, 19, 30, 47 min; 1061 steps each).
+   - Not tested until then: the list at the end of step 5, except the
+     counters' registers, and the wait for an event.
 
 Not planned: the IOMMU together with SMP, which would be a fourth
 configuration; interrupt remapping, which upstream does not have either.

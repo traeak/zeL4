@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.? }) |task| b.getInstallStep().dependOn(&task.step);
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.? }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -320,6 +320,7 @@ pub fn build(b: *std.Build) void {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
         };
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.hda.?, &.{"ZEL4-HDA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ hda_devices)));
     }
 
     // ---- reference comparisons (need `zig build ref`, run as a dependency) ---
@@ -516,6 +517,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dmar-shared", .task = iommu.tests, .args = vtd, .table = "shared" },
             .{ .name = "vtd", .task = iommu.dma.?, .args = vtd ++ edu_devices },
             .{ .name = "vtd-aw39", .task = iommu.dma.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ edu_devices) },
+            .{ .name = "vtd", .task = iommu.hda.?, .args = vtd ++ hda_devices },
+            .{ .name = "vtd-aw39", .task = iommu.hda.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ hda_devices) },
         }) catch @panic("OOM");
 
         for (cases.items) |c| {
@@ -579,7 +582,7 @@ pub fn build(b: *std.Build) void {
         const end = "Kernel entry via";
         const Case = struct { task: *std.Build.Step.Compile, cpu: []const u8 = "", cpu_name: []const u8 = "", table: ?[]const u8 = null };
         var cases: std.ArrayList(Case) = .empty;
-        for ([_]*std.Build.Step.Compile{ iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.? }) |task| {
+        for ([_]*std.Build.Step.Compile{ iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.? }) |task| {
             cases.append(b.allocator, .{ .task = task, .cpu = qemu_cpu }) catch @panic("OOM");
         }
         for (cpus[1..], [_][]const u8{ "rome", "skylake-client", "skylake-server" }) |cpu, name| {
@@ -601,6 +604,7 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(c.cpu, kvm));
                 run.addArgs(&edu_devices);
+                run.addArgs(&hda_devices);
                 run.addArgs(if (i == 0) &.{ "-device", "intel-iommu,intremap=off" } else amd_iommu_args);
                 if (c.table) |table| {
                     const gen = b.addRunArtifact(if (i == 0) dmar else ivrs);
@@ -627,6 +631,25 @@ pub fn build(b: *std.Build) void {
         // The IOMMU's registers (16 KiB at 0xfed80000) are not user space's:
         // the index shows that no untyped before this one has a part of them.
         test_amd_iommu.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_iommu32, iommu.bidump, &.{ "ACPI: 1 AMD IOMMUs detected", "untyped 22: paddr=0xfed84000 sizeBits=14 device", "ZEL4-BI-END" }, amd_iommu_args));
+        // With performance counters they take 512 KiB, up to the APIC's.
+        for ([_][]const u8{ "counters", "counters-11" }) |name| {
+            const gen = b.addRunArtifact(ivrs);
+            gen.addArg(name);
+            const out = gen.addOutputFileArg(b.fmt("{s}.ivrs", .{name}));
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("qemu-check ivrs {s}", .{name}));
+            run.addArgs(&.{ "--expect", "ACPI: 1 AMD IOMMUs detected", "--expect", "untyped 22: paddr=0xfee01000 sizeBits=12 device", "--expect", "ZEL4-BI-END", "--timeout", "120", "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArgs(amd_iommu_args);
+            run.addArg("-acpitable");
+            run.addPrefixedFileArg("sig=IVRS,data=", out);
+            run.addArg("-kernel");
+            run.addFileArg(kernel_iommu32);
+            run.addArg("-initrd");
+            run.addArtifactArg(iommu.bidump);
+            run.has_side_effects = true;
+            test_amd_iommu.dependOn(&run.step);
+        }
         // Tables the kernel refuses; it then runs without an IOMMU.
         for ([_][2][]const u8{
             .{ "many", "Too many IVMD entries, disabling" },
@@ -1221,14 +1244,16 @@ pub fn build(b: *std.Build) void {
     // framebuffer console (.ref/build-patched-fb), whose screens can then
     // be compared with zeL4's on the test machine.
     // The submenu "4 cores" has the same for the SMP configuration (M8 step
-    // 9), and zeL4's alone with the checks the reference fails (races).
+    // 9), and zeL4's alone with the checks the reference fails (races). The
+    // submenu "IOMMU" has zeL4's IOMMU configuration (M9 step 6); the
+    // reference does not know the test machine's IOMMU.
     const ref_fb_smp_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-fb-smp" });
     ref_fb_smp_build.has_side_effects = true;
     ref_fb_smp_build.step.dependOn(&ref_build.step);
     b.step("ref-patched-fb-smp", "Build the reference with the framebuffer console in the SMP configuration, for the test machine (M8)").dependOn(&ref_fb_smp_build.step);
     const UsbTask = struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8, ref_markers: ?[]const []const u8 };
     const sel4test_markers: []const []const u8 = &.{"Test suite "};
-    const usb_groups = [_]struct { smp: bool, suffix: []const u8, kernel: std.Build.LazyPath, ref: std.Build.LazyPath, tasks: []const UsbTask }{
+    const usb_groups = [_]struct { smp: bool, iommu: bool = false, suffix: []const u8, kernel: std.Build.LazyPath, ref: ?std.Build.LazyPath, tasks: []const UsbTask }{
         .{ .smp = false, .suffix = "", .kernel = grub.zel4_kernel, .ref = grub_fb.ref_kernel, .tasks = &.{
             .{ .title = "stub", .rt = stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = checks[0].markers },
             .{ .title = "bidump", .rt = bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = checks[1].markers },
@@ -1244,9 +1269,16 @@ pub fn build(b: *std.Build) void {
             .{ .title = "sel4test", .rt = b.path(sel4test_patched_smp_image), .markers = sel4test_markers, .ref_markers = sel4test_markers },
             .{ .title = "races", .rt = smp.races.?.getEmittedBin(), .markers = &.{"ZEL4-RACES-OK"}, .ref_markers = null },
         } },
+        .{ .smp = false, .iommu = true, .suffix = "-iommu", .kernel = kernel_iommu.getEmittedBin(), .ref = null, .tasks = &.{
+            .{ .title = "stub", .rt = iommu.stub.getEmittedBin(), .markers = checks[0].zel4_markers, .ref_markers = null },
+            .{ .title = "bidump", .rt = iommu.bidump.getEmittedBin(), .markers = checks[1].zel4_markers, .ref_markers = null },
+            .{ .title = "tests", .rt = iommu.tests.getEmittedBin(), .markers = checks[2].zel4_markers, .ref_markers = null },
+            .{ .title = "hello", .rt = iommu.hello.getEmittedBin(), .markers = checks[3].zel4_markers, .ref_markers = null },
+            .{ .title = "hda", .rt = iommu.hda.?.getEmittedBin(), .markers = &.{"ZEL4-HDA-OK"}, .ref_markers = null },
+        } },
     };
     // `select` is the entry's GRUB menu path.
-    const UsbEntry = struct { kernel: []const u8, title: []const u8, smp: bool, select: []const u8, markers: []const []const u8 };
+    const UsbEntry = struct { kernel: []const u8, title: []const u8, smp: bool, iommu: bool, suffix: []const u8, select: []const u8, markers: []const []const u8 };
     var usb_entries: std.ArrayList(UsbEntry) = .empty;
     const usb_tree = b.addWriteFiles();
     for ([_]*std.Build.Step{ &build_st_patched.step, &build_st_patched_smp.step, &ref_fb_build.step, &ref_fb_smp_build.step }) |s| usb_tree.step.dependOn(s);
@@ -1254,12 +1286,14 @@ pub fn build(b: *std.Build) void {
     {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
+        var top_level: usize = 0;
         for (usb_groups) |g| {
+            const submenu_title: ?[]const u8 = if (g.smp) "4 cores" else if (g.iommu) "IOMMU" else null;
             _ = usb_tree.addCopyFile(g.kernel, b.fmt("boot/zel4/kernel{s}", .{g.suffix}));
-            _ = usb_tree.addCopyFile(g.ref, b.fmt("boot/zel4/kernel-ref{s}", .{g.suffix}));
+            if (g.ref) |ref| _ = usb_tree.addCopyFile(ref, b.fmt("boot/zel4/kernel-ref{s}", .{g.suffix}));
             for (g.tasks) |t| _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}{s}", .{ t.title, g.suffix }));
-            const submenu = usb_entries.items.len;
-            if (g.smp) cfg.appendSlice(b.allocator, "submenu \"4 cores\" {\n") catch @panic("OOM");
+            const submenu = top_level;
+            if (submenu_title) |title| cfg.appendSlice(b.allocator, b.fmt("submenu \"{s}\" {{\n", .{title})) catch @panic("OOM");
             var index: usize = 0;
             for ([_]bool{ false, true }) |is_ref| for (g.tasks) |t| {
                 const markers = if (is_ref) t.ref_markers orelse continue else t.markers;
@@ -1271,17 +1305,20 @@ pub fn build(b: *std.Build) void {
                     \\    boot
                     \\}}
                     \\
-                , .{ kname, if (g.smp) " 4 cores" else "", t.title, if (is_ref) "-ref" else "", g.suffix, t.title, g.suffix })) catch @panic("OOM");
+                , .{ kname, if (submenu_title) |title| b.fmt(" {s}", .{title}) else "", t.title, if (is_ref) "-ref" else "", g.suffix, t.title, g.suffix })) catch @panic("OOM");
                 usb_entries.append(b.allocator, .{
                     .kernel = kname,
                     .title = t.title,
                     .smp = g.smp,
-                    .select = if (g.smp) b.fmt("{d}>{d}", .{ submenu, index }) else b.fmt("{d}", .{index}),
+                    .iommu = g.iommu,
+                    .suffix = g.suffix,
+                    .select = if (submenu_title != null) b.fmt("{d}>{d}", .{ submenu, index }) else b.fmt("{d}", .{index}),
                     .markers = markers,
                 }) catch @panic("OOM");
                 index += 1;
             };
-            if (g.smp) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+            if (submenu_title != null) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+            top_level += if (submenu_title != null) 1 else index;
         }
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
@@ -1291,7 +1328,7 @@ pub fn build(b: *std.Build) void {
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");
     for (usb_entries.items) |e| {
         const sel4test = std.mem.eql(u8, e.title, "sel4test");
-        const suffix = if (e.smp) "-smp" else "";
+        const suffix = e.suffix;
         const esp = b.addWriteFiles();
         _ = esp.addCopyDirectory(usb_tree.getDirectory(), "", .{});
         _ = esp.add("boot/zel4/test.cfg", b.fmt("set default=\"{s}\"\nset timeout=0\n", .{e.select}));
@@ -1315,6 +1352,10 @@ pub fn build(b: *std.Build) void {
         // The test machine's 12 CPUs and APIC IDs, 0 to 5 and 8 to 13; the
         // kernels take the first four.
         if (e.smp) run.addArgs(&.{ "-smp", "12,sockets=2,cores=3,threads=2" });
+        if (e.iommu) {
+            run.addArgs(amd_iommu_args);
+            run.addArgs(&hda_devices);
+        }
         run.has_side_effects = true;
         const check = b.addRunArtifact(fbcon_check);
         check.setName(b.fmt("fbcon-check usb {s} {s}{s}", .{ e.kernel, e.title, suffix }));
@@ -1649,6 +1690,7 @@ const Configured = struct {
     /// IOMMU configuration only.
     dma: ?*std.Build.Step.Compile,
     dma_clear: ?*std.Build.Step.Compile,
+    hda: ?*std.Build.Step.Compile,
 };
 
 /// Generate the code for a configuration and build its libsel4 and root
@@ -1759,6 +1801,8 @@ fn configure(
     // zeL4 passes.
     const dma = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-roottask{s}", .{suffix}), "user/tests/dma.zig", user_target, optimize);
     const dma_clear = if (!kconfig.iommu) null else userImage(b, b.fmt("dma-clear-roottask{s}", .{suffix}), "user/tests/dma_clear.zig", user_target, optimize);
+    // The checks with a device real machines have (M9 step 6).
+    const hda = if (!kconfig.iommu) null else userImage(b, b.fmt("hda-roottask{s}", .{suffix}), "user/tests/hda.zig", user_target, optimize);
     const rec_sys = b.createModule(.{
         .root_source_file = b.path("user/tests/rec_sys.zig"),
         .imports = &.{
@@ -1776,7 +1820,7 @@ fn configure(
             .{ .name = "sel4_sys", .module = rec_sys },
         },
     });
-    for ([_]?*std.Build.Step.Compile{ tests, races, dma, dma_clear }) |task| if (task) |tk| {
+    for ([_]?*std.Build.Step.Compile{ tests, races, dma, dma_clear, hda }) |task| if (task) |tk| {
         tk.root_module.addImport("api", api_module);
         tk.root_module.addImport("sel4", libsel4.sel4);
         tk.root_module.addImport("rt", rt_module);
@@ -1801,6 +1845,7 @@ fn configure(
         .races = races,
         .dma = dma,
         .dma_clear = dma_clear,
+        .hda = hda,
     };
 }
 
@@ -1842,6 +1887,11 @@ fn zel4Kernel(b: *std.Build, name: []const u8, optimize: std.builtin.OptimizeMod
 const edu_devices = [_][]const u8{
     "-device", "edu,addr=5.0,dma_mask=0xffffffffffff",
     "-device", "edu,addr=6.0,dma_mask=0xffffffffffff",
+};
+const hda_devices = [_][]const u8{
+    "-audiodev", "none,id=silent",
+    "-device",   "intel-hda,addr=7.0",
+    "-device",   "hda-output,audiodev=silent",
 };
 
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {

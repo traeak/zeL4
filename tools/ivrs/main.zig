@@ -17,7 +17,7 @@ const std = @import("std");
 const Device = struct { bus: u16 = 0, dev: u16, fun: u16 = 0 };
 const Entry = union(enum) {
     ivmd: struct { type: u8 = 0x21, flags: u8 = unity_rw, device: Device = .{ .dev = 2 }, start: u64 = usb_start, length: u64 = usb_length },
-    ivhd: struct { base: u64, segment: u16 = 0 },
+    ivhd: struct { base: u64, segment: u16 = 0, type: u8 = 0x10, features: u32 = 0, efr: u64 = 0 },
     /// Type, and the length it gives; eight bytes long.
     other: struct { type: u8, length: u16 = 8 },
 };
@@ -48,6 +48,11 @@ const tables = [_]Table{
     .{ .name = "segment", .entries = &.{.{ .ivhd = .{ .base = 0xfed00000, .segment = 1 } }} },
     .{ .name = "iommu-above", .entries = &.{.{ .ivhd = .{ .base = 0x1fed80000 } }} },
     .{ .name = "iommus", .entries = &iommus },
+    // QEMU's IOMMU again, now with performance counters (PNCounters and
+    // PNBanks): its registers then take 512 KiB.
+    .{ .name = "counters", .entries = &.{.{ .ivhd = .{ .base = 0xfed80000, .features = 2 << 17 | 4 << 13 } }} },
+    // The same in a block of type 11h, which has the feature register (PCSup).
+    .{ .name = "counters-11", .entries = &.{.{ .ivhd = .{ .base = 0xfed80000, .type = 0x11, .efr = 1 << 9 } }} },
     .{ .name = "empty-block", .entries = &.{.{ .other = .{ .type = 0x10, .length = 0 } }} },
     .{ .name = "long-block", .entries = &.{.{ .other = .{ .type = 0x10, .length = 64 } }} },
     .{ .name = "short-ivhd", .entries = &.{.{ .other = .{ .type = 0x10 } }} },
@@ -85,15 +90,19 @@ fn body(arena: std.mem.Allocator, table: Table) ![]const u8 {
             try int(&out, arena, u64, r.length);
         },
         .ivhd => |h| {
-            try int(&out, arena, u8, 0x10);
+            try int(&out, arena, u8, h.type);
             try int(&out, arena, u8, 0); // flags
-            try int(&out, arena, u16, 24);
+            try int(&out, arena, u16, if (h.type == 0x10) 24 else 40);
             try int(&out, arena, u16, 0); // the IOMMU's own device
             try int(&out, arena, u16, 0x40); // capability offset
             try int(&out, arena, u64, h.base);
             try int(&out, arena, u16, h.segment);
             try int(&out, arena, u16, 0);
-            try int(&out, arena, u32, 0);
+            try int(&out, arena, u32, h.features);
+            if (h.type != 0x10) {
+                try int(&out, arena, u64, h.efr);
+                try int(&out, arena, u64, 0);
+            }
         },
         .other => |o| {
             try int(&out, arena, u8, o.type);

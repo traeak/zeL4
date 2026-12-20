@@ -38,7 +38,7 @@ pub const rt_stack_size: usize = 1024 * 1024;
 
 const vs = sel4.CapInitThreadVSpace;
 const w_only: Word = 1;
-const r_only: Word = 2;
+pub const r_only: Word = 2;
 pub const rw: Word = 3;
 
 /// I/O addresses. The stage is in another last-level table than base.
@@ -58,12 +58,13 @@ fn configAddress(dev: Word, reg: Word) void {
     check("config address", sel4.invoke(pci_ports, .X86IOPortOut32, &.{ 0xcf8, 0x80000000 | dev << 11 | reg }, &.{}));
 }
 
-fn configRead(dev: Word, reg: Word) Word {
+/// `dev` is bus << 5 | device, `reg` function << 8 | register.
+pub fn configRead(dev: Word, reg: Word) Word {
     configAddress(dev, reg);
     return sel4.invoke(pci_ports, .X86IOPortIn32, &.{0xcfc}, &.{}).mr[0];
 }
 
-fn configWrite(dev: Word, reg: Word, v: Word) void {
+pub fn configWrite(dev: Word, reg: Word, v: Word) void {
     configAddress(dev, reg);
     check("config write", sel4.invoke(pci_ports, .X86IOPortOut32, &.{ 0xcfc, v }, &.{}));
 }
@@ -79,7 +80,7 @@ pub const Page = struct {
 var pages: Word = 0;
 
 /// Map a frame cap for the CPU, at the next address.
-fn mapCPU(frame: Word, attr: Word) [*]volatile Word {
+pub fn mapCPU(frame: Word, attr: Word) [*]volatile Word {
     const at = vaddr + pages * 0x1000;
     pages += 1;
     check("map for the cpu", sel4.invoke(frame, .X86PageMap, &.{ at, rw, attr }, &.{vs}));
@@ -87,10 +88,15 @@ fn mapCPU(frame: Word, attr: Word) [*]volatile Word {
 }
 
 pub fn pageFrom(ut: Word) Page {
+    return pageWith(ut, 0);
+}
+
+/// `attr` is how the CPU maps it: 3 for uncached.
+pub fn pageWith(ut: Word, attr: Word) Page {
     const io = slot(200 + 2 * pages);
     check("retype page", sel4.untypedRetype(ut, sel4.X86_4K, 0, root, 0, 0, io, 1));
     check("copy page", sel4.cnodeCopy(root, io + 1, depth, root, io, depth, sel4.AllRights));
-    return .{ .io = io, .mem = mapCPU(io + 1, 0) };
+    return .{ .io = io, .mem = mapCPU(io + 1, attr) };
 }
 
 pub fn newPage() Page {
@@ -99,9 +105,10 @@ pub fn newPage() Page {
 
 /// Device untypeds that deviceFrame has split off and not used.
 const Piece = struct { cap: Word, paddr: Word, bits: u6 };
-var pieces: [64]Piece = undefined;
+var pieces: [256]Piece = undefined;
 var n_pieces: usize = 0;
-var next_piece: Word = slot(100);
+/// Splitting takes two slots for each bit of the untyped's size above 12.
+var next_piece: Word = slot(720);
 
 fn within(paddr: Word, start: Word, bits: u6) bool {
     return start <= paddr and paddr - start < @as(Word, 1) << bits;
@@ -125,7 +132,7 @@ fn deviceUntyped(paddr: Word) Piece {
 }
 
 /// A frame of device memory: split the untyped it is in until it is a page.
-fn deviceFrame(paddr: Word) Word {
+pub fn deviceFrame(paddr: Word) Word {
     var p = deviceUntyped(paddr);
     while (12 < p.bits) {
         const bits = p.bits - 1;
@@ -155,7 +162,9 @@ fn newValue() Word {
 
 pub const Edu = struct {
     regs: [*]volatile u8,
+    /// Bus << 5 | device.
     dev: Word,
+    fun: Word = 0,
     space: Word,
     /// This device's first slot for I/O page tables.
     tables: Word,
@@ -253,7 +262,7 @@ fn result(name: []const u8, way: []const u8, now: Word, value: Word, before: Wor
 // ---- I/O mappings ----
 
 pub fn mint(d: *Edu, domain: Word) void {
-    check("mint iospace", sel4.cnodeMint(root, d.space, depth, root, sel4.CapIOSpace, depth, sel4.AllRights, domain << 16 | d.dev << 3));
+    check("mint iospace", sel4.cnodeMint(root, d.space, depth, root, sel4.CapIOSpace, depth, sel4.AllRights, domain << 16 | d.dev << 3 | d.fun));
 }
 
 pub fn delete(s: Word) void {
@@ -319,20 +328,7 @@ var edus: [2]Edu = undefined;
 
 /// Find the devices and map their registers.
 pub fn setUp(bi: *const c.BootInfo) ?*[2]Edu {
-    c.bi = bi;
-    c.findUntyped();
-    if (sel4.capIdentify(sel4.CapIOSpace) == 0) {
-        // The devices would reach all of memory.
-        print("no IOMMU\n", .{});
-        return null;
-    }
-
-    check("pci ports", sel4.invoke(sel4.CapIOPortControl, .X86IOPortControlIssue, &.{ 0xcf8, 0xcff, pci_ports, depth }, &.{root}));
-    inline for (.{ sel4.X86_PDPTObject, sel4.X86_PageDirectoryObject, sel4.X86_PageTableObject }, .{ .X86PDPTMap, .X86PageDirectoryMap, .X86PageTableMap }, 1..) |ty, label, i| {
-        check("retype cpu table", c.retypeAt(ty, 0, slot(i)));
-        check("map cpu table", sel4.invoke(slot(i), label, &.{ vaddr, 0 }, &.{vs}));
-    }
-
+    if (!setUpCpu(bi)) return null;
     var found: usize = 0;
     for (0..32) |dev| {
         if (found == edus.len or configRead(dev, 0) != 0x11e81234) continue;
@@ -346,6 +342,25 @@ pub fn setUp(bi: *const c.BootInfo) ?*[2]Edu {
     }
     if (found != edus.len) @panic("two edu devices needed");
     return &edus;
+}
+
+/// What any device needs: the test untyped, the PCI ports, and tables for the
+/// CPU's mappings. False without an IOMMU.
+pub fn setUpCpu(bi: *const c.BootInfo) bool {
+    c.bi = bi;
+    c.findUntyped();
+    if (sel4.capIdentify(sel4.CapIOSpace) == 0) {
+        // The devices would reach all of memory.
+        print("no IOMMU\n", .{});
+        return false;
+    }
+
+    check("pci ports", sel4.invoke(sel4.CapIOPortControl, .X86IOPortControlIssue, &.{ 0xcf8, 0xcff, pci_ports, depth }, &.{root}));
+    inline for (.{ sel4.X86_PDPTObject, sel4.X86_PageDirectoryObject, sel4.X86_PageTableObject }, .{ .X86PDPTMap, .X86PageDirectoryMap, .X86PageTableMap }, 1..) |ty, label, i| {
+        check("retype cpu table", c.retypeAt(ty, 0, slot(i)));
+        check("map cpu table", sel4.invoke(slot(i), label, &.{ vaddr, 0 }, &.{vs}));
+    }
+    return true;
 }
 
 /// Before the device has any table, and then the stage. The address is the

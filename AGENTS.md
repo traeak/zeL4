@@ -47,7 +47,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests (and races, dma, dma_clear), rt, hello, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, dma, dma_clear, hda), rt, hello, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -73,7 +73,7 @@ user/                         root tasks: stub, bidump, tests (and races, dma, d
 | `zig build test-sel4test-smp` | M8: `test-sel4test` for the SMP configuration on four cores |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe, ReleaseFast) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
-| `zig build usb` | writes the USB stick's boot partition tree (GRUB, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test; a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`; framebuffer console) to `zig-out/usb`; build it with `--release=safe` |
+| `zig build usb` | writes the USB stick's boot partition tree (GRUB, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test; a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and one with zeL4's IOMMU configuration and `hda`; framebuffer console) to `zig-out/usb`; build it with `--release=safe` |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and the USB stick tree (`test-usb`: each menu entry), and the SMP configuration (`test-bootlog-smp-grub`, `test-sel4test-smp-grub`, and on the PIT `test-sel4test-smp-pit-grub`, against `.ref/build-patched-smp`); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
 A change is done when all of these pass under KVM and under the emulator
@@ -126,7 +126,8 @@ demand.
   `config.iommu`; the files in `kernel.zig`'s `iommu_files` are compiled for
   it alone. The kernel supports Intel VT-d (a port) and AMD-Vi (new code,
   `kernel/plat/pc99/amd-vi.zig`, which the reference lacks: it is compared
-  with zeL4 on VT-d); `user/tests/dma.zig` has QEMU's `edu` devices do DMA.
+  with zeL4 on VT-d); `user/tests/dma.zig` has QEMU's `edu` devices do DMA,
+  and `user/tests/hda.zig` the HD Audio controllers real machines have.
   QEMU's `amd-iommu` blocks nothing without `dma-remap=on`.
 - **Not ported** (fail loudly where reachable): MCS, VT-x, capDL
   snapshots, benchmarks, hardware breakpoints, the fastpath.

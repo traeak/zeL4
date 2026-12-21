@@ -2372,6 +2372,20 @@ zeL4 ReleaseFast, no debug      223.7   1189.5   1207.2   1554.0
   (ReleaseSafe 5.1%). `seL4_Yield` is 4% faster on zeL4 (223.7 against
   233.1), 10 words 1.8% slower (1554.0 against 1526.6). So on hardware a
   gap of about 3% remains on the fastpath, which KVM's spread hid.
+- **After the fix, on the Ryzen** (2026-12-20, the stick's two entries, one
+  run each): the fault report ends as the reference's, without the
+  `in thread` line. Medians, ticks:
+```
+kernel                          yield    call0    call4   call10
+zeL4 ReleaseSafe, no debug      241.7   1214.1   1224.9   1579.7
+zeL4 ReleaseFast, no debug      226.3   1219.7   1231.7   1566.2
+```
+  ReleaseSafe repeats the run before the fix within 0.3%. ReleaseFast's
+  short round trip took 30 ticks (2.5%) more than before (1189.5), although
+  the fix only leaves out a print the benchmark never reaches before its
+  end; the change moved code in both images. Likely code layout, not
+  checked further: differences of a few percent between zeL4 builds can
+  come from it, about the size of the 2.9% gap to the reference's fastpath.
 - **Kernel output in the release configuration** (fixed 2026-12-20). After
   the benchmark, `seL4_DebugHalt` is an unknown system call there and the
   root task has no fault handler. Upstream prints `in thread %p "%s"` in

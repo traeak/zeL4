@@ -14,6 +14,7 @@
 //          --sel4-arch-invocations <object-api-sel4-arch.xml>
 //          --arch-invocations <object-api-arch.xml>
 //          -o <out.zig> [--difftest <out_test.zig>] [--stubs <client.zig>]
+//          [--typed <caps.zig>]
 //
 // Semantics follow the Python generators exactly:
 //   - Syscalls: the api-master (or api-mcs, if CONFIG_KERNEL_MCS) list, then
@@ -31,6 +32,7 @@
 const std = @import("std");
 const xml = @import("xml.zig");
 const stubs = @import("stubs.zig");
+const typed = @import("typed.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
@@ -218,7 +220,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(arena);
 
     var defined: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var paths: struct { syscalls: ?[]const u8 = null, generic: ?[]const u8 = null, sel4_arch: ?[]const u8 = null, arch: ?[]const u8 = null, out: ?[]const u8 = null, difftest: ?[]const u8 = null, stubs: ?[]const u8 = null } = .{};
+    var paths: struct { syscalls: ?[]const u8 = null, generic: ?[]const u8 = null, sel4_arch: ?[]const u8 = null, arch: ?[]const u8 = null, out: ?[]const u8 = null, difftest: ?[]const u8 = null, stubs: ?[]const u8 = null, typed: ?[]const u8 = null } = .{};
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -232,6 +234,7 @@ pub fn main(init: std.process.Init) !u8 {
             .{ .flag = "-o", .slot = &paths.out },
             .{ .flag = "--difftest", .slot = &paths.difftest },
             .{ .flag = "--stubs", .slot = &paths.stubs },
+            .{ .flag = "--typed", .slot = &paths.typed },
         };
         var handled = false;
         for (opts) |o| {
@@ -277,6 +280,15 @@ pub fn main(init: std.process.Init) !u8 {
             else => return err,
         };
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sp, .data = sw.written() });
+    }
+    if (paths.typed) |tp| {
+        var tw: std.Io.Writer.Allocating = .init(arena);
+        const list = stubList(&c, result) catch |err| switch (err) {
+            error.IdlFailed => return die(c.msg.?),
+            else => return err,
+        };
+        try typed.emit(&tw.writer, list);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tp, .data = tw.written() });
     }
     if (paths.difftest) |dt| {
         var dw: std.Io.Writer.Allocating = .init(arena);
@@ -344,6 +356,12 @@ fn emitStubs(c: *Ctx, w: *Writer, r: Result) !void {
     var names: std.ArrayList([]const u8) = .empty;
     for (stubs.types_x86_64) |t| try names.append(c.arena, t.name);
     try stubs.emitTypeAliases(w, names.items);
+    for (try stubList(c, r)) |s| try stubs.emitStub(c.arena, w, s, r.structs);
+}
+
+/// The stubs of every method whose condition holds, in label order.
+fn stubList(c: *Ctx, r: Result) ![]const stubs.Stub {
+    var out: std.ArrayList(stubs.Stub) = .empty;
     for (r.layers) |layer| for (layer) |m| {
         if (!m.cond.eval(r.defined)) continue;
         var ins: std.ArrayList(stubs.Param) = .empty;
@@ -355,8 +373,9 @@ fn emitStubs(c: *Ctx, w: *Writer, r: Result) !void {
             const list = if (std.mem.eql(u8, p.dir, "in")) &ins else if (std.mem.eql(u8, p.dir, "out")) &outs else return c.fail(0, "bad dir '{s}'", .{p.dir});
             try list.append(c.arena, .{ .name = p.name, .type = t });
         }
-        try stubs.emitStub(c.arena, w, .{ .interface = m.interface, .method = m.name, .id = m.id, .inputs = ins.items, .outputs = outs.items }, r.structs);
+        try out.append(c.arena, .{ .interface = m.interface, .method = m.name, .id = m.id, .inputs = ins.items, .outputs = outs.items });
     };
+    return out.items;
 }
 
 fn emit(w: *Writer, r: Result) Writer.Error!void {
@@ -475,6 +494,7 @@ fn die(msg: []const u8) u8 {
 
 test {
     _ = xml;
+    _ = typed;
 }
 
 test "conditions" {

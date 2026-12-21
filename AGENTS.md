@@ -32,7 +32,7 @@ must match line for line.
 ```
 build.zig, build/config.zig   build and kernel configuration
 spec/                         .bf and .xml inputs copied from upstream
-tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs)
+tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs, the typed layer's methods)
 tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's (--iommus: with zeL4's on another kind of IOMMU)
 tools/fbcon-check             decodes a screenshot of zeL4's framebuffer console against the serial log
@@ -46,8 +46,8 @@ tools/ref                     reference kernel and sel4test fetch and build scri
                               sel4test-patches/ for the patched sel4test (BSD-2-Clause)
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
-libsel4/                      Zig libsel4 (BSD-2-Clause)
-user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, ipcbench (BSD-2-Clause)
+libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates
+user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -58,7 +58,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
 | `zig build test` | host unit tests (tools), and `check-style` |
 | `zig build check-style` | the comparison rule, in sources and generated code (`tools/cmpcheck`) |
-| `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config) |
+| `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config), and the typed libsel4 layer against the stubs |
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-ref-smp` | M8: each root task of the SMP configuration on the SMP reference kernel (`.ref/build-smp`, `zig build ref-smp`), four CPU models, `-smp` 2, 4 and 8 |

@@ -148,7 +148,8 @@ pub fn build(b: *std.Build) void {
     const bidump = up.bidump;
     const hello = up.hello;
     const tests = up.tests;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs }) |task| b.getInstallStep().dependOn(&task.step);
+    const caps_task = up.caps;
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -297,6 +298,8 @@ pub fn build(b: *std.Build) void {
         .{ .task = bidump, .markers = &.{"ZEL4-PREEMPT-OK"}, .zel4_markers = &.{ "ZEL4-PREEMPT-OK", "ZEL4-USER-TICKS-OK" } },
         .{ .task = tests, .markers = &.{"ZEL4-TESTS-OK"}, .zel4_markers = &.{ "ZEL4-TESTS-OK", "ZEL4-FASTPATH-OK" } },
         .{ .task = hello, .markers = &.{"ZEL4-HELLO-OK"}, .zel4_markers = &.{"ZEL4-HELLO-OK"} },
+        // M10: the typed libsel4 layer.
+        .{ .task = caps_task, .markers = &.{"ZEL4-CAPS-OK"}, .zel4_markers = &.{"ZEL4-CAPS-OK"} },
     };
 
     const test_kernel = b.step("test-kernel", "Boot zeL4 headless with each root task on each baseline CPU model");
@@ -316,7 +319,7 @@ pub fn build(b: *std.Build) void {
     // cores, and with two and eight (below and above its node limit).
     const test_ref_smp = b.step("test-ref-smp", "Boot the SMP reference kernel with each SMP root task on each baseline CPU model, -smp 2, 4 and 8 (M8)");
     {
-        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello };
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps };
         for (cpus) |cpu| for (checks, smp_tasks) |c, task| for ([_][]const u8{ "2", "4", "8" }) |n| {
             test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, task, c.markers, &.{ "-smp", n }));
         };
@@ -327,7 +330,7 @@ pub fn build(b: *std.Build) void {
     // does not use).
     const test_ref_iommu = b.step("test-ref-iommu", "Boot the IOMMU reference kernel with each IOMMU-configuration root task on each baseline CPU model, with and without QEMU's intel-iommu (M9)");
     {
-        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello };
+        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps };
         for (cpus) |cpu| for (checks, iommu_tasks) |c, task| {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
@@ -456,7 +459,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
     test_bootlog_smp.dependOn(test_bootlog_smp1);
     for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
@@ -512,7 +515,7 @@ pub fn build(b: *std.Build) void {
             end: []const u8 = halt,
         };
         var cases: std.ArrayList(Case) = .empty;
-        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello }) |task| {
+        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps }) |task| {
             cases.append(b.allocator, .{ .name = "none", .task = task }) catch @panic("OOM");
             cases.append(b.allocator, .{ .name = "vtd", .task = task, .args = vtd }) catch @panic("OOM");
         }
@@ -1045,7 +1048,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp_grub = b.step("test-bootlog-smp-grub", "Compare zeL4's SMP kernel with the patched SMP reference through GRUB/UEFI, boot log to halt, -smp 4 and 8 (M8)");
     for ([_][]const u8{ "4", "8" }) |n| {
         grub_smp.qemu_extra = b.allocator.dupe([]const u8, &.{ "-smp", n }) catch @panic("OOM");
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]bool{ true, false }, 0..) |is_ref, i| {
@@ -1580,6 +1583,35 @@ pub fn build(b: *std.Build) void {
             \\export const libsel4_types_fns = table(sel4.types);
             \\export const libsel4_sys_fns = table(sel4.sys);
             \\export const libsel4_client_fns = table(sel4.client);
+            \\fn capsCount() usize {
+            \\    var n: usize = 0;
+            \\    for (@typeInfo(sel4.caps).@"struct".decl_names) |name| {
+            \\        const v = @field(sel4.caps, name);
+            \\        if (@TypeOf(v) != type or @typeInfo(v) != .@"enum") continue;
+            \\        for (@typeInfo(v).@"enum".decl_names) |m| {
+            \\            if (isCode(v, m)) n += 1;
+            \\        }
+            \\    }
+            \\    return n;
+            \\}
+            \\fn capsTable() [capsCount()]*const anyopaque {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var out: [capsCount()]*const anyopaque = undefined;
+            \\    var i: usize = 0;
+            \\    for (@typeInfo(sel4.caps).@"struct".decl_names) |name| {
+            \\        const v = @field(sel4.caps, name);
+            \\        if (@TypeOf(v) != type or @typeInfo(v) != .@"enum") continue;
+            \\        for (@typeInfo(v).@"enum".decl_names) |m| {
+            \\            if (isCode(v, m)) {
+            \\                out[i] = @ptrCast(&@field(v, m));
+            \\                i += 1;
+            \\            }
+            \\        }
+            \\    }
+            \\    return out;
+            \\}
+            \\export const libsel4_caps_methods = capsTable();
+            \\export const libsel4_caps_fns = table(sel4.caps);
             \\
         );
         const obj = b.addObject(.{
@@ -1656,6 +1688,42 @@ pub fn build(b: *std.Build) void {
         t.root_module.addAnonymousImport("sel4_client_h", .{ .root_source_file = b.path(b.fmt("{s}/libsel4/include/interfaces/sel4_client.h", .{gk.ref})) });
         t.step.dependOn(gk.ref_step);
         test_stubs.dependOn(&b.addRunArtifact(t).step);
+
+        // The typed layer's methods against these stubs (M10).
+        const typed_run = idlgenRun(b, idlgen, gk.c.defines);
+        _ = typed_run.addPrefixedOutputFileArg("-o", "api.zig");
+        const typed_zig = typed_run.addPrefixedOutputFileArg("--typed=", "sel4_caps.zig");
+        const core_mod = b.createModule(.{
+            .root_source_file = b.path("libsel4/caps.zig"),
+            .imports = &.{
+                .{ .name = "sel4_types", .module = types_mod },
+                .{ .name = "sel4_sys", .module = mock_mod },
+            },
+        });
+        const typed_mod = b.createModule(.{
+            .root_source_file = typed_zig,
+            .imports = &.{
+                .{ .name = "sel4_types", .module = types_mod },
+                .{ .name = "sel4_client", .module = stubs_mod },
+                .{ .name = "sel4_caps_core", .module = core_mod },
+            },
+        });
+        const tt = b.addTest(.{
+            .name = b.fmt("typed{s}", .{gk.suffix}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/idlgen/typed_test.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "stubs", .module = stubs_mod },
+                    .{ .name = "typed", .module = typed_mod },
+                    .{ .name = "core", .module = core_mod },
+                    .{ .name = "sel4_sys", .module = mock_mod },
+                    .{ .name = "sel4_types", .module = types_mod },
+                },
+            }),
+        });
+        test_stubs.dependOn(&b.addRunArtifact(tt).step);
     }
 
     const test_gen = b.step("test-gen", "Check all generators and the config against the reference build");
@@ -1804,6 +1872,8 @@ const Configured = struct {
     bidump: *std.Build.Step.Compile,
     hello: *std.Build.Step.Compile,
     tests: *std.Build.Step.Compile,
+    /// M10: the typed libsel4 layer's root task.
+    caps: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
     /// SMP configuration only.
     races: ?*std.Build.Step.Compile,
@@ -1824,6 +1894,8 @@ const Generated = struct {
     api_zig: std.Build.LazyPath,
     api: *std.Build.Module,
     client_zig: std.Build.LazyPath,
+    /// The typed layer's invocations (M10), over the stubs.
+    typed_zig: std.Build.LazyPath,
 };
 
 fn generate(b: *std.Build, bfgen: *std.Build.Step.Compile, idlgen: *std.Build.Step.Compile, kconfig: zconfig.Config) Generated {
@@ -1843,6 +1915,7 @@ fn generate(b: *std.Build, bfgen: *std.Build.Step.Compile, idlgen: *std.Build.St
     g.api = b.createModule(.{ .root_source_file = g.api_zig });
     // libsel4 client stubs (sel4_client.h in Zig), from the same XML.
     g.client_zig = idl_run.addPrefixedOutputFileArg("--stubs=", "sel4_client.zig");
+    g.typed_zig = idl_run.addPrefixedOutputFileArg("--typed=", "sel4_caps.zig");
     return g;
 }
 
@@ -1904,12 +1977,30 @@ fn configure(
             .{ .name = "sel4_sys", .module = sys_m },
         },
     });
+    // The typed layer (M10): the hand-written core and the generated
+    // invocations, which re-export the core (sel4.caps).
+    const caps_core_m = b.createModule(.{
+        .root_source_file = b.path("libsel4/caps.zig"),
+        .imports = &.{
+            .{ .name = "sel4_types", .module = types_m },
+            .{ .name = "sel4_sys", .module = sys_m },
+        },
+    });
+    const caps_m = b.createModule(.{
+        .root_source_file = gen.typed_zig,
+        .imports = &.{
+            .{ .name = "sel4_types", .module = types_m },
+            .{ .name = "sel4_client", .module = client_m },
+            .{ .name = "sel4_caps_core", .module = caps_core_m },
+        },
+    });
     const sel4_m = b.createModule(.{
         .root_source_file = b.path("libsel4/sel4.zig"),
         .imports = &.{
             .{ .name = "sel4_types", .module = types_m },
             .{ .name = "sel4_sys", .module = sys_m },
             .{ .name = "sel4_client", .module = client_m },
+            .{ .name = "sel4_caps", .module = caps_m },
             .{ .name = "api", .module = api_module },
         },
     });
@@ -1930,6 +2021,10 @@ fn configure(
     const hello = userImage(b, b.fmt("hello-roottask{s}", .{suffix}), "user/hello/main.zig", user_target, optimize);
     hello.root_module.addImport("sel4", libsel4.sel4);
     hello.root_module.addImport("rt", rt_module);
+    // caps: M10 step 1, a root task on the typed layer (sel4.caps).
+    const caps_task = userImage(b, b.fmt("caps-roottask{s}", .{suffix}), "user/caps/main.zig", user_target, optimize);
+    caps_task.root_module.addImport("sel4", libsel4.sel4);
+    caps_task.root_module.addImport("rt", rt_module);
     // tests: the system call and invocation tests (M4, on libsel4 since M5),
     // compared between the kernels by test-bootlog. They use their own
     // instance of the generated stubs over rec_sys.zig, which records each
@@ -1984,6 +2079,7 @@ fn configure(
         .bidump = bidump,
         .hello = hello,
         .tests = tests,
+        .caps = caps_task,
         .races = races,
         .dma = dma,
         .regs = regs,

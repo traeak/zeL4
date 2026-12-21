@@ -4,6 +4,7 @@
 // include/kernel/faulthandler.h (non-MCS):
 //   Copyright 2014, General Dynamics C4 Systems
 
+const config = @import("config");
 const s = @import("structures");
 const t = @import("../types.zig");
 const f = @import("../api/failures.zig");
@@ -109,9 +110,11 @@ pub fn handleDoubleFault(tptr: *tcb_t, ex1: s.seL4_Fault_t) void {
     print_fault(ex2);
     io.printf("\nwhile trying to handle:\n", .{});
     print_fault(ex1);
-    io.printf("\nin thread ", .{});
-    printPtr(@intFromPtr(tptr));
-    io.printf(" \"{s}\" ", .{tcbo.threadName(tptr)});
+    if (config.debug_build) {
+        io.printf("\nin thread ", .{});
+        printPtr(@intFromPtr(tptr));
+        io.printf(" \"{s}\" ", .{tcbo.threadName(tptr)});
+    }
 
     io.printf("at address ", .{});
     printPtr(athread.getRestartPC(tptr));

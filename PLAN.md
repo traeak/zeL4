@@ -2349,6 +2349,38 @@ zeL4 ReleaseFast, no debug       192.2 (190.4)   1061.3 (1046.5)   1066.2 (1054.
   release build with the fastpath: the same within the runs' spread.
   `seL4_Yield` took 192-194 against 198-207, and 10 words (the slow path)
   1236-1254 against 1238-1331. ReleaseSafe's checks cost about 1.5%.
+- **The release configuration on the Ryzen 5 3600** (2026-12-20, the
+  stick, all eight entries in one session; medians, TSC ticks):
+```
+kernel                          yield    call0    call4   call10
+reference debug                 266.6   1231.7   1244.6   1668.0
+reference release               230.6   1474.3   1489.7   1515.4
+reference release+fastpath      233.1   1156.3   1170.9   1526.6
+zeL4 ReleaseSafe, no fastpath    274.3   1588.3   1602.0   1645.3
+zeL4 ReleaseSafe                273.4   1271.1   1283.5   1630.0
+zeL4 ReleaseFast                248.6   1236.4   1251.4   1634.3
+zeL4 ReleaseSafe, no debug      241.7   1215.4   1226.3   1575.9
+zeL4 ReleaseFast, no debug      223.7   1189.5   1207.2   1554.0
+```
+  The six kernels of the earlier session repeat it within 0.4%. Without the
+  debug build a short round trip on zeL4 ReleaseFast takes 47 ticks fewer,
+  1189.5 against the reference's 1156.3 with the fastpath: 2.9% more
+  (ReleaseSafe 5.1%). `seL4_Yield` is 4% faster on zeL4 (223.7 against
+  233.1), 10 words 1.8% slower (1554.0 against 1526.6). So on hardware a
+  gap of about 3% remains on the fastpath, which KVM's spread hid.
+- **Kernel output in the release configuration** (fixed 2026-12-20). After
+  the benchmark, `seL4_DebugHalt` is an unknown system call there and the
+  root task has no fault handler. Upstream prints `in thread %p "%s"` in
+  `handleDoubleFault` only under `CONFIG_DEBUG_BUILD`; zeL4 printed it
+  always (with an empty name), seen on the stick. Now it does as upstream,
+  and `userError` prints the thread name only in debug builds
+  (`THREAD_NAME`). The other prints upstream keeps to debug builds were
+  already gated. Checked once by hand (QEMU, KVM): from `ZEL4-IPCBENCH-OK`
+  to the end, both no-debug kernels' output equals
+  `.ref/build-bench-fastpath`'s (21 lines), where the kernel before the
+  fix printed the extra line. No check compares output in this
+  configuration. Kernels of the other configurations: ReleaseSafe images
+  unchanged; Debug changed, all steps pass under KVM and the emulator.
 - Not tested in the release configuration: anything but the benchmark
   (the root tasks of the comparisons use debug system calls, so they
   cannot run on it), and the fastpath's own checks there.

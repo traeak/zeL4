@@ -98,7 +98,7 @@ be compared; the boot-time selection in the right-hand column comes after.
 | FPU state | `KernelFPU`, `KernelXSave` | XSAVE area with x87+SSE+AVX state; XSAVEC, falling back to XSAVEOPT when absent (QEMU's emulator lacks XSAVEC) |
 | PCID | `KernelSupportPCID` | detected at boot: Intel Skylake+ and AMD Zen 3+ have it, Zen 1/2 do not |
 | x2APIC | `KernelLAPICMode` | xAPIC first, x2APIC detected later (firmware on many-core machines may already enable it) |
-| Meltdown mitigation | `KernelSkimWindow` | detected at boot: needed on Intel parts up to about Coffee Lake, never on AMD |
+| Meltdown mitigation | `KernelSkimWindow` | a build-time configuration (`-skim`), as upstream: needed on Intel parts up to about Coffee Lake, never on AMD. The kernels without it stop on a CPU that reports the vulnerability, as upstream's do (see "SKIM window" below) |
 | 1 GiB pages | `KernelHugePage` | required |
 
 Test machines: Ryzen 5 3600 (Zen 2, real hardware) and the Ryzen 7 5700X
@@ -106,15 +106,74 @@ development host (Zen 3, KVM). Intel is covered by QEMU models until an Intel
 machine is available.
 
 On an Intel i5-6300U (Skylake, Dell Latitude E5470, 2026-12-20), zeL4
-stops at boot as upstream does without the SKIM window: "CPU reports
+stopped at boot as upstream does without the SKIM window: "CPU reports
 vulnerable to Rogue Data Cache Load (aka Meltdown ...) yet SKIM window is
-*not* enabled", then `boot_sys failed`. The detection at boot in the table
-above was planned but not done: `kernel_skim_window` is a build option,
-false, and the SKIM window is not ported (traps, fastpath and vspace refuse
-it at compile time). QEMU's models do not report the vulnerability, so no
-test met it. Until it is ported, zeL4 boots only on Intel parts that report
-`RDCL_NO` (about Coffee Lake refresh and later) and on AMD. The reference
-is built with `KernelSkimWindow=OFF` and stops the same way.
+*not* enabled", then `boot_sys failed`. The table had planned detection at
+boot; the window was not ported, and QEMU's CPU models (as the tests used
+them) do not report the vulnerability, so no test met it. The reference,
+built with `KernelSkimWindow=OFF`, stops the same way.
+
+**SKIM window** (2026-12-21). Ported as upstream has it: a build-time
+option, here a fourth configuration (`-skim`: one core, `build/config.zig`
+`skim`), not chosen at boot, so the reference can check it
+(`.ref/build-skim`, `tools/ref/build.sh skim`). The kernels of the other
+configurations are unchanged (built from the same sources: the option is
+false), and keep stopping on a vulnerable CPU.
+- What it does: user address spaces copy their kernel half from
+  `x64KSSKIMPML4` (`X86_GLOBAL_VSPACE_ROOT`), which maps only the window,
+  ki_skim_start to ki_skim_end on 2 MiB pages: the kernel's text and
+  read-only data and the `.skim` sections (the IRQ stack and the
+  descriptor tables, `x64KSIRQStack` and `x86KSGlobalState`). Kernel
+  mappings are not global. Each entry from user mode first loads the
+  kernel's CR3 (`LOAD_KERNEL_AS` in the interrupt stubs and
+  `handle_fastsyscall`); `restore_user_context` and the fastpath load
+  `x64KSCurrentUserCR3` last, after reading the TCB, and clear the IRQ
+  stack (a storage channel between threads). `setVMRoot` and the
+  fastpath only record the user's CR3. Files: `traps.zig`, `c_traps.zig`,
+  `fastpath.zig`, `vspace.zig` (`map_skim_window`, the CR3 helpers of
+  upstream's `machine.h`), `statedata.zig`, `boot_sys.zig` (the call, and
+  upstream's two messages for a kernel with the window: on a CPU reporting
+  `RDCL_NO`, and on AMD), `linker.ld` (build.zig makes the window's
+  variant: two alignments become 2 MiB).
+- Not ported: SMP with the window (`nodeSkimScratch`, the CR3 carried in a
+  register through the per-node exit), PCID with it (the CR3 values with
+  the no-flush bit, `movabs`); both refused at compile time. Without PCID
+  every kernel entry and exit flushes the TLB.
+- Layout: zeL4's window is 0xffffffff80200000 to 0xffffffff80400000 (the
+  boot sections are small); the reference's starts at 0xffffffff80800000
+  (its 6 MiB of boot BSS come first). The image still ends below 16 MiB.
+- Checks: `test-ref-skim` and `test-kernel-skim` (every root task on the
+  four CPU models, and on QEMU's Skylake with IA32_ARCH_CAPABILITIES and
+  `RDCL_NO` clear, `-cpu Skylake-Client,+pdpe1gb,+arch-capabilities,-rdctl-no,vendor=GenuineIntel`,
+  KVM only since the emulator does not offer the MSR: that CPU reproduces
+  the laptop's stop, which `test-kernel-skim` checks on both kernels
+  without the window), `test-bootlog-skim` (every root task, and under
+  KVM `stub` on the Meltdown CPU and on the same CPU with `RDCL_NO` set,
+  where both kernels print upstream's "Performance is needlessly being
+  impacted" line; a doubled space planted in zeL4's copy fails it),
+  `test-sel4test-skim` (the
+  same sel4test image: 127 tests agree), `test-fastpath` (regs on the
+  SKIM kernel), `test-config` (`.ref/build-skim`'s config).
+  `user/kwindow`, a new root task in every configuration, has threads read
+  the physical-memory window, the kernel image's start and the IDT (from
+  `sidt`) and reports each fault's error code: present everywhere without
+  the window, only the IDT present with it; the same on zeL4 and the
+  reference in each configuration, and each configuration's steps look for
+  its lines. Planted (each run directly on the SKIM kernel, EPYC under
+  KVM, with `kwindow` and `tests`): user address spaces copying the
+  kernel's PML4 (kwindow), `LOAD_KERNEL_AS` left out on syscall entry and on interrupt
+  entry, the IRQ stack outside the window (all three: no boot), the
+  fastpath returning without loading the user's CR3 (`tests` faults).
+  Not checked: that the IRQ stack is cleared (nothing observes it without a
+  side channel), Meltdown itself.
+- USB stick: the default menu is now the SKIM kernel (debug build) with
+  `tests`, `kwindow` and sel4test, and the IPC benchmark on two SKIM
+  kernels without the debug build (ReleaseFast, ReleaseSafe); `-Dusb-all`
+  has them first, then the rest. `test-usb` compares the SKIM entry's
+  sel4test with the patched reference's GRUB run without the window (the
+  suite's results do not depend on it, as `test-sel4test-skim` shows).
+- On the laptop only this configuration boots: the SMP and IOMMU kernels
+  have no window and stop there, so its VT-d cannot be tried yet.
 
 Two gaps in upstream matter for this target:
 

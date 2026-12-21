@@ -55,6 +55,8 @@ const smp_sys = @import("smp_sys.zig");
 
 extern const _start: u8;
 extern const ki_end: u8;
+extern const ki_skim_start: u8;
+extern const ki_skim_end: u8;
 
 const HIGHMEM_PADDR = 0x100000;
 const MULTIBOOT_MAGIC = 0x2BADB002;
@@ -255,6 +257,9 @@ fn try_boot_sys_node(cpu_id: t.cpu_id_t) bool {
     asm volatile ("" ::: .{ .memory = true });
     // zeL4: a framebuffer console with its own mapping starts now (fbcon.zig).
     fbcon.windowActive();
+    if (config.kernel_skim_window) {
+        if (!vspace.map_skim_window(@intFromPtr(&ki_skim_start), @intFromPtr(&ki_skim_end))) return false;
+    }
     if (!boot.init_cpu(config.irq_ioapic)) return false;
     // initialise NDKS and kernel heap
     return boot.init_sys_state(
@@ -283,16 +288,29 @@ fn try_boot_sys() bool {
     // (which only knows Intel model numbers) does not apply.
 
     const edx: s.cpuid_007h_edx_t = .{ .words = .{m.x86_cpuid_edx(0x7, 0)} };
+    // see if we can definitively say whether or not we need the skim window by
+    // checking whether the CPU is vulnerable to rogue data cache loads (rdcl)
     if (edx.get_ia32_arch_cap_msr() != 0) {
         const cap_msr: s.ia32_arch_capabilities_msr_t = .{ .words = .{@truncate(m.x86_rdmsr(m.IA32_ARCH_CAPABILITIES_MSR))} };
-        if (cap_msr.get_rdcl_no() == 0 and !config.kernel_skim_window) {
+        if (cap_msr.get_rdcl_no() != 0 and config.kernel_skim_window) {
+            io.printf("CPU reports not vulnerable to Rogue Data Cache Load (aka Meltdown https://meltdownattack.com) " ++
+                "yet SKIM window is enabled. Performance is needlessly being impacted, consider disabling.\n", .{});
+        } else if (cap_msr.get_rdcl_no() == 0 and !config.kernel_skim_window) {
             io.printf("CPU reports vulnerable to Rogue Data Cache Load (aka Meltdown https://meltdownattack.com) " ++
                 "yet SKIM window is *not* enabled. Please re-build with SKIM window enabled.", .{});
             return false;
         }
-    } else if (!config.kernel_skim_window and cpuid.x86_cpuid_get_identity().vendor == .intel) {
-        io.printf("***WARNING*** SKIM window not enabled, this machine is probably vulnerable " ++
-            "to Meltdown (https://www.meltdownattack.com), consider enabling\n", .{});
+    } else {
+        // hardware doesn't tell us directly so guess based on CPU vendor
+        if (config.kernel_skim_window and cpuid.x86_cpuid_get_identity().vendor == .amd) {
+            io.printf("SKIM window for mitigating Meltdown (https://www.meltdownattack.com) " ++
+                "not necessary for AMD and performance is being needlessly affected, " ++
+                "consider disabling\n", .{});
+        }
+        if (!config.kernel_skim_window and cpuid.x86_cpuid_get_identity().vendor == .intel) {
+            io.printf("***WARNING*** SKIM window not enabled, this machine is probably vulnerable " ++
+                "to Meltdown (https://www.meltdownattack.com), consider enabling\n", .{});
+        }
     }
 
     if (config.enable_smp_support) {

@@ -41,16 +41,33 @@ const mode_ipi = @import("../64/smp/ipi.zig");
 
 comptime {
     if (!config.huge_page) @compileError("only the 1 GiB kernel window (CONFIG_HUGE_PAGE) is ported");
-    if (config.kernel_skim_window) @compileError("the SKIM window is not ported");
+    if (config.kernel_skim_window and config.enable_smp_support) @compileError("the SKIM window with SMP is not ported");
     if (config.support_pcid) @compileError("PCID is not ported");
 }
 
-/// Kernel mappings are global unless the SKIM window hides them.
+// When using the SKIM window to isolate the kernel from the user we also need
+// to not use global mappings as having global mappings and entries in the TLB
+// is equivalent, for the purpose of exploitation, to having the mappings in
+// the kernel window.
 const KERNEL_IS_GLOBAL: u64 = if (config.kernel_skim_window) 0 else 1;
+
+/// The top level whose kernel half every user address space copies, and
+/// that a thread without a valid address space runs on: the SKIM window's
+/// with it, the kernel's own without (upstream's X86_GLOBAL_VSPACE_ROOT).
+pub fn X86_GLOBAL_VSPACE_ROOT() *[512]s.pml4e_t {
+    return if (config.kernel_skim_window) &sd.x64KSSKIMPML4 else &sd.x64KSKernelPML4;
+}
 
 pub fn setCurrentCR3(cr3: s.cr3_t, preserve_translation: t.word_t) void {
     _ = preserve_translation; // only meaningful with PCID
-    sd.MODE_NODE_STATE().x64KSCurrentCR3 = cr3;
+    if (config.kernel_skim_window) {
+        // we should only ever be enabling the kernel window, as the bulk of the
+        // cr3 loading when using the SKIM window will happen on kernel
+        // entry/exit in assembly stubs
+        std.debug.assert(cr3.get_pml4_base_address() == hw.kpptr_to_paddr(&sd.x64KSKernelPML4));
+    } else {
+        sd.MODE_NODE_STATE().x64KSCurrentCR3 = cr3;
+    }
     std.debug.assert(cr3.get_pcid() == 0);
     m.write_cr3(cr3.words[0]);
 }
@@ -178,6 +195,59 @@ pub fn map_kernel_window(num_ioapic: u32, ioapic_paddrs: []const t.paddr_t, drhu
     // In boot code, so fine to just trash everything here.
     m.invalidateLocalTranslationAll();
     io.printf("Mapping kernel window is done\n", .{});
+    return true;
+}
+
+/// The SKIM window: the part of the kernel image between skim_start and
+/// skim_end (the trap entry and exit code, and the data they touch before
+/// and after the switch of address space) in its own top-level table, which
+/// user address spaces copy instead of the whole kernel window.
+pub fn map_skim_window(skim_start: t.vptr_t, skim_end: t.vptr_t) bool {
+    // Without the SKIM window its tables are empty arrays.
+    if (!config.kernel_skim_window) unreachable;
+    // place the PDPT into the PML4
+    sd.x64KSSKIMPML4[t.GET_PML4_INDEX(hw.PPTR_BASE)] = s.pml4e_t.new(
+        0, // xd
+        hw.kpptr_to_paddr(&sd.x64KSSKIMPDPT),
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        0, // super_user
+        1, // read_write
+        1, // present
+    );
+    // place the PD into the kernel_base slot of the PDPT
+    sd.x64KSSKIMPDPT[t.GET_PDPT_INDEX(hw.KERNEL_ELF_BASE)] = s.pdpte_t.pdpte_pd_new(
+        0, // xd
+        hw.kpptr_to_paddr(&sd.x64KSSKIMPD),
+        0, // accessed
+        0, // cache_disabled
+        0, // write_through
+        0, // super_user
+        1, // read_write
+        1, // present
+    );
+    // map the skim portion into the PD. we expect it to be 2M aligned
+    std.debug.assert(skim_start % t.BIT(t.seL4_LargePageBits) == 0);
+    std.debug.assert(skim_end % t.BIT(t.seL4_LargePageBits) == 0);
+    var paddr: u64 = hw.kpptr_to_paddr(@as(*const u8, @ptrFromInt(skim_start)));
+    var i = t.GET_PD_INDEX(skim_start);
+    while (i < t.GET_PD_INDEX(skim_end)) : (i += 1) {
+        sd.x64KSSKIMPD[i] = s.pde_t.pde_large_new(
+            0, // xd
+            paddr,
+            0, // pat
+            KERNEL_IS_GLOBAL, // global
+            0, // dirty
+            0, // accessed
+            0, // cache_disabled
+            0, // write_through
+            0, // super_user
+            1, // read_write
+            1, // present
+        );
+        paddr += t.BIT(t.seL4_LargePageBits);
+    }
     return true;
 }
 
@@ -632,7 +702,7 @@ pub fn copyGlobalMappings(new_vspace: *[512]s.pml4e_t) void {
     // will be equivalent to copying from PPTR_BASE
     var i = t.GET_PML4_INDEX(hw.TLBBITMAP_PPTR);
     while (i < t.BIT(t.PML4_INDEX_BITS)) : (i += 1) {
-        new_vspace[i] = sd.x64KSKernelPML4[i];
+        new_vspace[i] = X86_GLOBAL_VSPACE_ROOT()[i];
     }
 }
 
@@ -688,29 +758,47 @@ pub fn findVSpaceForASID(asid: st.asid_t) findVSpaceForASID_ret_t {
 }
 
 pub fn getCurrentUserCR3() s.cr3_t {
-    return sd.MODE_NODE_STATE().x64KSCurrentCR3;
+    if (config.kernel_skim_window) {
+        // Construct a cr3_t from the state word, dropping any command
+        // information if needed (only PCID adds any).
+        return .{ .words = .{sd.x64KSCurrentUserCR3} };
+    }
+    return getCurrentCR3();
 }
 
+/// there is no option for preservation translation when setting the user cr3
+/// as it is assumed you want it preserved as you are doing a context switch.
+/// If translation needs to be flushed then setCurrentCR3 should be used instead
 pub fn setCurrentUserCR3(cr3: s.cr3_t) void {
-    setCurrentCR3(cr3, 1);
+    if (config.kernel_skim_window) {
+        // The restore stubs load it into CR3 on the way out (without PCID
+        // there is no preserve-translation bit to add).
+        sd.x64KSCurrentUserCR3 = cr3.words[0];
+    } else {
+        setCurrentCR3(cr3, 1);
+    }
 }
 
 pub fn setCurrentUserVSpaceRoot(addr: t.paddr_t, pcid: t.word_t) void {
-    setCurrentVSpaceRoot(addr, pcid);
+    if (config.kernel_skim_window) {
+        setCurrentUserCR3(makeCR3(addr, pcid));
+    } else {
+        setCurrentVSpaceRoot(addr, pcid);
+    }
 }
 
 /// Switch to `tcb`'s address space, or to the kernel's if it has no valid one.
 pub fn setVMRoot(tcb: *st.tcb_t) void {
     const threadRoot = st.TCB_PTR_CTE_PTR(tcb, st.tcbVTable).cap;
     if (threadRoot.get_capType() != .pml4_cap or threadRoot.pml4_cap_get_capPML4IsMapped() == 0) {
-        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(&sd.x64KSKernelPML4), 0);
+        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(X86_GLOBAL_VSPACE_ROOT()), 0);
         return;
     }
     const pml4: *[512]s.pml4e_t = @ptrFromInt(threadRoot.pml4_cap_get_capPML4BasePtr());
     const asid = threadRoot.pml4_cap_get_capPML4MappedASID();
     const find_ret = findVSpaceForASID(asid);
     if (find_ret.status != .EXCEPTION_NONE or find_ret.vspace_root != pml4) {
-        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(&sd.x64KSKernelPML4), 0);
+        setCurrentUserVSpaceRoot(hw.kpptr_to_paddr(X86_GLOBAL_VSPACE_ROOT()), 0);
         return;
     }
     const cr3 = makeCR3(hw.pptr_to_paddr(@intFromPtr(pml4)), asid);
@@ -768,6 +856,11 @@ pub const INVPCID_TYPE_ALL_GLOBAL: t.word_t = 2; // also invalidate global
 pub const INVPCID_TYPE_ALL: t.word_t = 3;
 
 pub fn getCurrentCR3() s.cr3_t {
+    if (config.kernel_skim_window) {
+        // If we're running in the kernel to call this function, then by
+        // definition this must be the current cr3
+        return s.cr3_t.new(hw.kpptr_to_paddr(&sd.x64KSKernelPML4), 0);
+    }
     return sd.MODE_NODE_STATE().x64KSCurrentCR3;
 }
 

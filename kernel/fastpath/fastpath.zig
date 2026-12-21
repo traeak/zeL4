@@ -9,7 +9,8 @@
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
 // Configuration: no MCS, no signal or exception fastpath (upstream has them
-// for AArch64 only), syscall (not sysenter), no SKIM window, no IBRS.
+// for AArch64 only), syscall (not sysenter), the SKIM window on one core
+// only, no IBRS.
 //
 // Differences from upstream:
 // - Upstream forms the pointers `dest` and `cap_pd` before it checks that
@@ -48,7 +49,7 @@ const wordBits = t.seL4_WordBits;
 comptime {
     if (config.kernel_mcs) @compileError("the MCS fastpath is not ported");
     if (config.hardware_debug_api) @compileError("the fastpath does not restore debug registers");
-    if (config.kernel_skim_window) @compileError("the fastpath with the SKIM window is not ported");
+    if (config.kernel_skim_window and config.enable_smp_support) @compileError("the fastpath with the SKIM window and SMP is not ported");
     if (!config.syscall) @compileError("the fastpath with sysenter is not ported");
     if (!config.kernel_x86_ibrs_none) @compileError("only KERNEL_X86_IBRS=ibrs_none is ported");
 }
@@ -223,6 +224,17 @@ inline fn fastpath_restore(badge: word_t, msgInfo: word_t, cur_thread: *tcb_t) n
 
     lock.NODE_UNLOCK();
 
+    if (config.kernel_skim_window) {
+        // see restore_user_context for a full explanation of why we do this
+        const irqstack = &sd.x64KSIRQStack[ks.CURRENT_CPU_INDEX()];
+        irqstack[0] = 0;
+        irqstack[1] = 0;
+        irqstack[2] = 0;
+        irqstack[3] = 0;
+        irqstack[4] = 0;
+        irqstack[5] = 0;
+    }
+
     if (config.enable_smp_support) m.swapgs();
 
     asm volatile (
@@ -243,6 +255,8 @@ inline fn fastpath_restore(badge: word_t, msgInfo: word_t, cur_thread: *tcb_t) n
         \\popq %%r11
         \\# Restore NextIP
         \\popq %%rcx
+        \\
+    ++ c_traps.load_user_cr3 ++
         \\# clear RSP to not leak information to the user
         \\xor %%rsp, %%rsp
         \\sysretq

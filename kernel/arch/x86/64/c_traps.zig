@@ -217,6 +217,20 @@ export fn handleKernelException(
 /// GS base is already active (swapgs above), so swap twice to read
 /// node_info: swapping gs twice here is worth it as it allows us to
 /// efficiently set the user gs base previously.
+/// With the SKIM window, load the user's address space as the last step
+/// before returning: after it only the window is mapped, so the TCB must
+/// already have been read. rsp is free here (one core: upstream's
+/// "movq (x64KSCurrentUserCR3), %rsp; movq %rsp, %cr3").
+pub const load_user_cr3 = if (config.kernel_skim_window)
+    "movq (x64KSCurrentUserCR3), %%rsp\n" ++
+        "movq %%rsp, %%cr3\n"
+else
+    "";
+
+comptime {
+    if (config.kernel_skim_window and config.enable_smp_support) @compileError("restore_user_context with the SKIM window and SMP is not ported");
+}
+
 const iret_stack = if (config.enable_smp_support)
     "swapgs\n" ++
         std.fmt.comptimePrint("movq %%gs:{d}, %%rsp\n", .{@offsetOf(smp.nodeInfo_t, "irqStack")}) ++
@@ -253,6 +267,24 @@ pub export fn restore_user_context() callconv(.c) noreturn {
     if (config.enable_smp_support) m.swapgs();
 
     if (sd.getRegister(cur, sd.Error) == @as(t.word_t, @bitCast(@as(i64, -1)))) {
+        if (config.kernel_skim_window) {
+            // if we are using the SKIM window then we are trying to hide kernel
+            // state from the user in the case of Meltdown where the kernel
+            // region is effectively readable by the user. To prevent a storage
+            // channel across threads through the irq stack, which is
+            // indirectly controlled by the user, we need to clear the stack. We
+            // perform this here since when we return *from* an interrupt we
+            // must use this stack and cannot clear it. This means if we restore
+            // from interrupt, then enter from a syscall and switch to a
+            // different thread we must either on syscall entry, or before
+            // leaving the kernel, clear the irq stack.
+            irqstack[0] = 0;
+            irqstack[1] = 0;
+            irqstack[2] = 0;
+            irqstack[3] = 0;
+            irqstack[4] = 0;
+            irqstack[5] = 0;
+        }
         // Return from a syscall entry via sysret.
         asm volatile (
             \\movq %[regs], %%rsp
@@ -273,6 +305,8 @@ pub export fn restore_user_context() callconv(.c) noreturn {
             \\popq %%r11
             \\# restore NextIP
             \\popq %%rcx
+            \\
+        ++ load_user_cr3 ++
             \\# clear RSP so as not to leak information to the user
             \\xor %%rsp, %%rsp
             \\sysretq
@@ -283,6 +317,8 @@ pub export fn restore_user_context() callconv(.c) noreturn {
     }
 
     // Return via iretq: build the interrupt frame on the IRQ stack.
+    // Have to zero this to prevent storage channel
+    if (config.kernel_skim_window) irqstack[0] = 0;
     irqstack[1] = sd.getRegister(cur, sd.NextIP);
     irqstack[2] = sd.getRegister(cur, sd.CS);
     irqstack[3] = sd.getRegister(cur, sd.FLAGS);
@@ -307,7 +343,7 @@ pub export fn restore_user_context() callconv(.c) noreturn {
         \\popq %%r11
         \\popq %%rcx
         \\
-    ++ iret_stack ++
+    ++ load_user_cr3 ++ iret_stack ++
         \\iretq
         :
         : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),

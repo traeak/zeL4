@@ -130,7 +130,7 @@ comptime {
     std.debug.assert(@sizeOf(x86_arch_global_state_t) == 12480);
 }
 
-pub var x86KSGlobalState: [config.max_num_nodes]x86_arch_global_state_t align(config.cache_ln_sz) = std.mem.zeroes([config.max_num_nodes]x86_arch_global_state_t);
+pub var x86KSGlobalState: [config.max_num_nodes]x86_arch_global_state_t align(config.cache_ln_sz) linksection(SKIM_BSS) = std.mem.zeroes([config.max_num_nodes]x86_arch_global_state_t);
 
 // ---- kernel page tables ----
 //
@@ -142,10 +142,34 @@ pub var x64KSKernelPDPT: [t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t align(4096) = std.m
 pub var x64KSKernelPD: [t.BIT(t.PD_INDEX_BITS)]s.pde_t align(4096) = std.mem.zeroes([t.BIT(t.PD_INDEX_BITS)]s.pde_t);
 pub var x64KSKernelPT: [t.BIT(t.PT_INDEX_BITS)]s.pte_t align(4096) = std.mem.zeroes([t.BIT(t.PT_INDEX_BITS)]s.pte_t);
 
+// The SKIM window's tables: the top level every user address space copies
+// its kernel half from, mapping only the part of the kernel between
+// ki_skim_start and ki_skim_end. Empty arrays without the SKIM window.
+const skim_n = if (config.kernel_skim_window) 1 else 0;
+pub var x64KSSKIMPML4: [skim_n * t.BIT(t.PML4_INDEX_BITS)]s.pml4e_t align(4096) = std.mem.zeroes([skim_n * t.BIT(t.PML4_INDEX_BITS)]s.pml4e_t);
+pub var x64KSSKIMPDPT: [skim_n * t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t align(4096) = std.mem.zeroes([skim_n * t.BIT(t.PDPT_INDEX_BITS)]s.pdpte_t);
+// we only need a single PD regardless of huge pages or not as the skim window
+// just has a few 2M entries out of the 1gb region of the kernel image
+pub var x64KSSKIMPD: [skim_n * t.BIT(t.PD_INDEX_BITS)]s.pde_t align(4096) = std.mem.zeroes([skim_n * t.BIT(t.PD_INDEX_BITS)]s.pde_t);
+
+/// With the SKIM window, the user address space restore_user_context and the
+/// fastpath load into CR3 on the way out (they read it by name, so it is a
+/// plain global for one core; upstream's UP_STATE x64KSCurrentUserCR3). We
+/// declare this as a word_t and not a cr3_t as we cache both state and
+/// potentially command information (state being pml4 base and pcid) and
+/// command being whether or not to flush translation. the formal cr3_t type
+/// only talks about the state.
+pub export var x64KSCurrentUserCR3: t.word_t = 0;
+
+/// The section for data the trap entry and exit touch while CR3 holds a user
+/// address space (upstream's SKIM_BSS): mapped by the SKIM window. Without it,
+/// ordinary BSS.
+pub const SKIM_BSS = if (config.kernel_skim_window) ".skim.bss" else ".bss";
+
 /// Where the CPU pushes the interrupt frame (TSS IST1 points at index
 /// IRQ_STACK_SIZE); the trap stubs and restore_user_context address it by name.
 pub const IRQ_STACK_SIZE = 6;
-pub export var x64KSIRQStack: [config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t align(64) = undefined;
+pub export var x64KSIRQStack: [config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t align(64) linksection(SKIM_BSS) = std.mem.zeroes([config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t);
 
 // ---- per-node state (ARCH_NODE_STATE, MODE_NODE_STATE) ----
 //

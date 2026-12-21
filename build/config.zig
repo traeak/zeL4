@@ -154,6 +154,13 @@ pub const iommu: Config = .{
     .max_rmrr_entries = 32,
 };
 
+/// One core with the SKIM window (CONFIG_KERNEL_SKIM_WINDOW), upstream's
+/// Meltdown mitigation, for Intel parts that do not report RDCL_NO.
+/// Checked against .ref/build-skim (tools/ref/build.sh skim).
+pub const skim: Config = .{
+    .kernel_skim_window = true,
+};
+
 /// The one-core configuration without CONFIG_DEBUG_BUILD (printing kept),
 /// for the IPC benchmark: no debug system calls, thread names or kernel
 /// entry records. Checked against .ref/build-bench-fastpath

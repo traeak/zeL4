@@ -23,7 +23,9 @@
 # IPC benchmark on the test machine.
 # With "iommu", the unpatched source with VT-d (CONFIG_IOMMU) in
 # <out-dir>/build-iommu, its generator oracles in <out-dir>/oracle-iommu
-# (PLAN.md, M9);
+# (PLAN.md, M9). With "skim", the unpatched source with the SKIM window
+# (CONFIG_KERNEL_SKIM_WINDOW, the Meltdown mitigation) in <out-dir>/build-skim,
+# its generator oracles in <out-dir>/oracle-skim;
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, IPC fastpath, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -37,6 +39,7 @@ fastpath=ON
 nodes=1
 domains=16
 iommu=OFF
+skim=OFF
 oracle="$out/oracle"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -85,6 +88,10 @@ elif [ "$variant" = iommu ]; then
     iommu=ON
     build="$out/build-iommu"
     oracle="$out/oracle-iommu"
+elif [ "$variant" = skim ]; then
+    skim=ON
+    build="$out/build-skim"
+    oracle="$out/oracle-skim"
 elif [ -n "$variant" ]; then
     echo "build.sh: unknown variant '$variant'" >&2
     exit 2
@@ -109,7 +116,7 @@ cmake -S "$src" -B "$build" -G Ninja \
         -DKernelFastpath=$fastpath \
         -DKernelFSGSBase=inst \
         -DKernelSupportPCID=OFF \
-        -DKernelSkimWindow=OFF \
+        -DKernelSkimWindow=$skim \
         -DKernelIOMMU=$iommu \
         -DKernelMaxNumNodes=$nodes \
         -DKernelNumDomains=$domains \
@@ -132,7 +139,7 @@ ninja -C "$build" kernel.elf \
     libsel4/include/interfaces/sel4_client.h >/dev/null
 
 # The generator oracles come from the unpatched build only.
-[ -n "$variant" ] && [ "$variant" != smp ] && [ "$variant" != iommu ] && exit 0
+[ -n "$variant" ] && [ "$variant" != smp ] && [ "$variant" != iommu ] && [ "$variant" != skim ] && exit 0
 
 # Oracles for zeL4's generators, in <out-dir>/oracle: unpruned bitfield headers
 # (the kernel build prunes unused accessors), the preprocessed .bf inputs, and

@@ -150,7 +150,10 @@ pub fn build(b: *std.Build) void {
     const tests = up.tests;
     const caps_task = up.caps;
     const alloc_task = up.alloc;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc }) |task| b.getInstallStep().dependOn(&task.step);
+    const kwindow_task = up.kwindow;
+    const kwin_present = "read physical memory window: fault at 0xffffff8000100000, fsr 0x5: present";
+    const kwin_absent = "read physical memory window: fault at 0xffffff8000100000, fsr 0x4: not present";
+    const kwin_idt = "read the IDT (sidt): fault, fsr 0x5: present";    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc, smp.kwindow, iommu.kwindow }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -212,6 +215,26 @@ pub fn build(b: *std.Build) void {
     kiommu32.addArtifactArg(kernel_iommu);
     const kernel_iommu32 = kiommu32.addOutputFileArg("zel4-kernel-iommu32.elf");
 
+    // The SKIM window's kernel: the one-core configuration with the Meltdown
+    // mitigation (build/config.zig skim), which Intel parts that do not
+    // report RDCL_NO need. Its root tasks are the one-core ones.
+    const kernel_skim_options = b.addOptions();
+    zconfig.skim.addOptions(kernel_skim_options);
+    const kernel_skim = zel4Kernel(b, "zel4-kernel-skim", optimize, .{
+        .skim = true,
+        .target = kernel_target,
+        .options = kernel_skim_options,
+        .api = api_module,
+        .bitfields = &bitfield_modules,
+    });
+    const kernel_skim_step = b.step("kernel-skim", "Build the zeL4 kernel with the SKIM window");
+    kernel_skim_step.dependOn(&b.addInstallArtifact(kernel_skim, .{}).step);
+    b.getInstallStep().dependOn(kernel_skim_step);
+    const kskim32 = b.addRunArtifact(elf32);
+    kskim32.addArtifactArg(kernel_skim);
+    const kernel_skim32 = kskim32.addOutputFileArg("zel4-kernel-skim32.elf");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(kernel_skim32, "zel4-kernel-skim32.elf").step);
+
     // Multiboot 1 loaders take an ELF32 image.
     const k32 = b.addRunArtifact(elf32);
     k32.addArtifactArg(kernel);
@@ -249,6 +272,16 @@ pub fn build(b: *std.Build) void {
     ref_iommu_k32.step.dependOn(&ref_iommu_build.step);
     ref_iommu_k32.addFileArg(b.path(".ref/build-iommu/kernel.elf"));
     const ref_iommu_kernel32 = ref_iommu_k32.addOutputFileArg("ref-iommu-kernel32.elf");
+
+    // The SKIM window's reference: .ref/build-skim, with its generator
+    // oracles in .ref/oracle-skim.
+    const ref_skim_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "skim" });
+    ref_skim_build.has_side_effects = true;
+    b.step("ref-skim", "Build the upstream C seL4 kernel with the SKIM window").dependOn(&ref_skim_build.step);
+    const ref_skim_k32 = b.addRunArtifact(elf32);
+    ref_skim_k32.step.dependOn(&ref_skim_build.step);
+    ref_skim_k32.addFileArg(b.path(".ref/build-skim/kernel.elf"));
+    const ref_skim_kernel32 = ref_skim_k32.addOutputFileArg("ref-skim-kernel32.elf");
 
     // The reference without CONFIG_DEBUG_BUILD, with the fastpath off and on
     // (.ref/build-bench, .ref/build-bench-fastpath): the IPC benchmark's, and
@@ -303,6 +336,10 @@ pub fn build(b: *std.Build) void {
         .{ .task = caps_task, .markers = &.{"ZEL4-CAPS-OK"}, .zel4_markers = &.{"ZEL4-CAPS-OK"} },
         // M10: the allocators (user/mem).
         .{ .task = alloc_task, .markers = &.{"ZEL4-ALLOC-OK"}, .zel4_markers = &.{"ZEL4-ALLOC-OK"} },
+        // What of the kernel a user address space maps: all of it (present,
+        // supervisor-only) without the SKIM window; the SKIM steps look for
+        // what is missing with it.
+        .{ .task = kwindow_task, .markers = &.{ "ZEL4-KWIN-OK", kwin_present }, .zel4_markers = &.{ "ZEL4-KWIN-OK", kwin_present } },
     };
 
     const test_kernel = b.step("test-kernel", "Boot zeL4 headless with each root task on each baseline CPU model");
@@ -322,7 +359,7 @@ pub fn build(b: *std.Build) void {
     // cores, and with two and eight (below and above its node limit).
     const test_ref_smp = b.step("test-ref-smp", "Boot the SMP reference kernel with each SMP root task on each baseline CPU model, -smp 2, 4 and 8 (M8)");
     {
-        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc };
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.kwindow };
         for (cpus) |cpu| for (checks, smp_tasks) |c, task| for ([_][]const u8{ "2", "4", "8" }) |n| {
             test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, task, c.markers, &.{ "-smp", n }));
         };
@@ -333,7 +370,7 @@ pub fn build(b: *std.Build) void {
     // does not use).
     const test_ref_iommu = b.step("test-ref-iommu", "Boot the IOMMU reference kernel with each IOMMU-configuration root task on each baseline CPU model, with and without QEMU's intel-iommu (M9)");
     {
-        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc };
+        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.kwindow };
         for (cpus) |cpu| for (checks, iommu_tasks) |c, task| {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
@@ -383,9 +420,10 @@ pub fn build(b: *std.Build) void {
     // The release configuration has no bitfield oracles (the build is not
     // the unpatched one's), only its generated headers and its config.
     const IdlCheck = struct { tag: []const u8, suffix: []const u8, defines: []const []const u8, kconfig: zconfig.Config, ref: []const u8, ref_step: *std.Build.Step };
-    var idl_checks: [gen_checks.len + 1]IdlCheck = undefined;
+    var idl_checks: [gen_checks.len + 2]IdlCheck = undefined;
     for (gen_checks, 0..) |gk, i| idl_checks[i] = .{ .tag = gk.tag, .suffix = gk.suffix, .defines = gk.c.defines, .kconfig = gk.c.kconfig, .ref = gk.ref, .ref_step = gk.ref_step };
     idl_checks[gen_checks.len] = .{ .tag = " release", .suffix = "-release", .defines = release.defines, .kconfig = zconfig.release, .ref = ".ref/build-bench-fastpath", .ref_step = &ref_bench_builds[1].step };
+    idl_checks[gen_checks.len + 1] = .{ .tag = " skim", .suffix = "-skim", .defines = zconfig.skim.defines(b.allocator) catch @panic("OOM"), .kconfig = zconfig.skim, .ref = ".ref/build-skim", .ref_step = &ref_skim_build.step };
     const test_idlgen = b.step("test-idlgen", "Check idlgen against upstream's generated syscall and invocation headers");
     for (idl_checks) |gk| {
         const run = idlgenRun(b, idlgen, gk.defines);
@@ -455,6 +493,86 @@ pub fn build(b: *std.Build) void {
         test_bootlog.dependOn(&diff.step);
     }
 
+    // The SKIM window (one core): the root tasks on its reference and on
+    // zeL4's SKIM kernel, on each CPU model, and the two compared boot to
+    // halt. And the Intel parts that need it: QEMU's Skylake with
+    // IA32_ARCH_CAPABILITIES and RDCL_NO clear, as the i5-6300U (KVM only:
+    // the emulator does not offer the MSR). The kernels without the window
+    // must stop there, as upstream does; with it they must run.
+    const test_ref_skim = b.step("test-ref-skim", "Boot the SKIM-window reference kernel with each root task on each baseline CPU model");
+    const test_kernel_skim = b.step("test-kernel-skim", "Boot zeL4's SKIM-window kernel with each root task on each baseline CPU model");
+    const kwin_skim_markers: []const []const u8 = &.{ "ZEL4-KWIN-OK", kwin_absent, kwin_idt };
+    for (cpus) |cpu| for (checks) |c| {
+        const is_kwin = c.task == kwindow_task;
+        test_ref_skim.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_skim_kernel32, c.task, if (is_kwin) kwin_skim_markers else c.markers, &.{}));
+        test_kernel_skim.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_skim32, c.task, if (is_kwin) kwin_skim_markers else c.zel4_markers, &.{}));
+    };
+    const test_bootlog_skim = b.step("test-bootlog-skim", "Compare zeL4's SKIM-window kernel with the SKIM-window reference, boot log to halt");
+    for (checks) |c| {
+        const end_marker = "Kernel entry via";
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_skim_kernel32, kernel_skim32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("{s} skim log {s}", .{ c.task.name, if (i == 0) "reference" else "zeL4" }));
+            run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-skim-{s}.log", .{ c.task.name, if (i == 0) "ref" else "zel4" }));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArg("-initrd");
+            run.addArtifactArg(c.task);
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff skim {s}", .{c.task.name}));
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_bootlog_skim.dependOn(&diff.step);
+    }
+    // KVM only (the emulator does not offer IA32_ARCH_CAPABILITIES): on
+    // QEMU's Skylake reporting Meltdown, and on it reporting RDCL_NO, where
+    // a kernel with the window says it is not needed.
+    if (kvm) for ([_]struct { name: []const u8, cpu: []const u8, marker: []const u8 }{
+        .{ .name = "meltdown", .cpu = "Skylake-Client,+pdpe1gb,+arch-capabilities,-rdctl-no,vendor=GenuineIntel", .marker = "Kernel entry via" },
+        .{ .name = "rdcl-no", .cpu = "Skylake-Client,+pdpe1gb,+arch-capabilities,+rdctl-no,vendor=GenuineIntel", .marker = "Performance is needlessly being impacted, consider disabling." },
+    }) |v| {
+        const end_marker = "Kernel entry via";
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_skim_kernel32, kernel_skim32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("stub skim {s} log {s}", .{ v.name, if (i == 0) "reference" else "zeL4" }));
+            run.addArgs(&.{ "--expect", v.marker, "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("stub-skim-{s}-{s}.log", .{ v.name, if (i == 0) "ref" else "zel4" }));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(v.cpu, kvm));
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArg("-initrd");
+            run.addArtifactArg(stub);
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff skim {s} stub", .{v.name}));
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_bootlog_skim.dependOn(&diff.step);
+    };
+    if (kvm) {
+        const meltdown_cpu = "Skylake-Client,+pdpe1gb,+arch-capabilities,-rdctl-no,vendor=GenuineIntel";
+        const stop = "yet SKIM window is *not* enabled. Please re-build with SKIM window enabled.";
+        for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }) |k| test_kernel_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, k, stub, &.{stop}, &.{}));
+        for (checks) |c| {
+            const is_kwin = c.task == kwindow_task;
+            test_ref_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, ref_skim_kernel32, c.task, if (is_kwin) kwin_skim_markers else c.markers, &.{}));
+            test_kernel_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, kernel_skim32, c.task, if (is_kwin) kwin_skim_markers else c.zel4_markers, &.{}));
+        }
+    }
+
     // M8: the SMP configuration, zeL4 against the SMP reference, boot to
     // halt: on one CPU, and on two, four and eight (below, at and above the
     // node limit).
@@ -462,7 +580,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
     test_bootlog_smp.dependOn(test_bootlog_smp1);
     for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.kwindow }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
@@ -518,7 +636,7 @@ pub fn build(b: *std.Build) void {
             end: []const u8 = halt,
         };
         var cases: std.ArrayList(Case) = .empty;
-        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc }) |task| {
+        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.kwindow }) |task| {
             cases.append(b.allocator, .{ .name = "none", .task = task }) catch @panic("OOM");
             cases.append(b.allocator, .{ .name = "vtd", .task = task, .args = vtd }) catch @panic("OOM");
         }
@@ -735,6 +853,7 @@ pub fn build(b: *std.Build) void {
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel32, up.regs, &.{"ZEL4-REGS-OK"}, &.{}));
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_smp32, smp.regs, &.{"ZEL4-REGS-OK"}, &.{ "-smp", "4" }));
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.regs, &.{"ZEL4-REGS-OK"}, &.{}));
+        test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_skim32, up.regs, &.{"ZEL4-REGS-OK"}, &.{}));
     }
 
     // ---- IPC benchmark ------------------------------------------------------
@@ -879,6 +998,35 @@ pub fn build(b: *std.Build) void {
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
         test_sel4test.dependOn(&diff.step);
+    }
+
+    // The SKIM window: the same sel4test image (its user code does not
+    // depend on the option) on the SKIM-window reference and zeL4's
+    // SKIM-window kernel.
+    const test_sel4test_skim = b.step("test-sel4test-skim", "Run sel4test on the SKIM-window reference and zeL4's SKIM-window kernel and compare the results");
+    {
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_skim_kernel32, kernel_skim32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("sel4test skim {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.step.dependOn(&build_st.step);
+            run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-skim-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            var args = qemuArgs(qemu_cpu, kvm);
+            args[1] = "pc";
+            args[5] = "3G";
+            run.addArgs(&args);
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArgs(&.{ "-initrd", sel4test_image });
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_skim.dependOn(&diff.step);
     }
 
     // The same for the SMP configuration on four cores (M8).
@@ -1051,7 +1199,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp_grub = b.step("test-bootlog-smp-grub", "Compare zeL4's SMP kernel with the patched SMP reference through GRUB/UEFI, boot log to halt, -smp 4 and 8 (M8)");
     for ([_][]const u8{ "4", "8" }) |n| {
         grub_smp.qemu_extra = b.allocator.dupe([]const u8, &.{ "-smp", n }) catch @panic("OOM");
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.kwindow }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]bool{ true, false }, 0..) |is_ref, i| {
@@ -1297,9 +1445,11 @@ pub fn build(b: *std.Build) void {
     // zig-out/usb: GRUB and a menu of kernels and root tasks, all with the
     // framebuffer console. It is copied to a FAT32 stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
     // through an optional boot/zel4/test.cfg that only the test adds.
-    // The menu has only zeL4's IPC benchmark kernels without the debug build
-    // (zconfig.release), at the top level. With `-Dusb-all` the entries of
-    // the runs already done come instead: zeL4's IOMMU configuration with each
+    // The menu has zeL4's SKIM-window kernel (for Intel parts that report
+    // Meltdown) with tests, kwindow and the patched sel4test (built on first
+    // use, which fetches it), and the IPC benchmark on two SKIM-window kernels
+    // without the debug build, at the top level. With `-Dusb-all` the
+    // entries of the runs already done come after them: zeL4's IOMMU configuration with each
     // root task (M9 step 6; the reference does not know the test machine's
     // IOMMU), zeL4 and each root task and the patched
     // sel4test, the same for the reference kernel with the framebuffer
@@ -1351,6 +1501,27 @@ pub fn build(b: *std.Build) void {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
         var top_level: usize = 0;
+        // The SKIM window's kernel (Intel parts that report Meltdown, such
+        // as the i5-6300U): first, at the top level, in both menus.
+        _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
+        usb_tree.step.dependOn(&build_st_patched.step);
+        for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
+            .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
+            .{ .title = "kwindow", .rt = kwindow_task.getEmittedBin(), .markers = kwin_skim_markers },
+            .{ .title = "sel4test", .rt = b.path(sel4test_patched_image), .markers = sel4test_markers },
+        }) |t| {
+            _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}-skim", .{t.title}));
+            cfg.appendSlice(b.allocator, b.fmt(
+                \\menuentry "zeL4 SKIM: {s}" {{
+                \\    multiboot2 /boot/zel4/kernel-skim console_port=0x3f8 debug_port=0x3f8 fb_console
+                \\    module2 /boot/zel4/{s}-skim
+                \\    boot
+                \\}}
+                \\
+            , .{ t.title, t.title })) catch @panic("OOM");
+            usb_entries.append(b.allocator, .{ .kernel = "zeL4", .title = t.title, .smp = false, .iommu = false, .suffix = "-skim", .select = b.fmt("{d}", .{top_level}), .markers = t.markers }) catch @panic("OOM");
+            top_level += 1;
+        }
         for (usb_groups) |g| {
             const submenu_title: ?[]const u8 = if (g.smp) "4 cores" else null;
             _ = usb_tree.addCopyFile(g.kernel, b.fmt("boot/zel4/kernel{s}", .{g.suffix}));
@@ -1387,8 +1558,35 @@ pub fn build(b: *std.Build) void {
         }
         // The IPC benchmark: one root task, several kernels.
         _ = usb_tree.addCopyFile(ipcbench.getEmittedBin(), "boot/zel4/ipcbench");
-        // Without -Dusb-all only zeL4's kernels without the debug build, at
-        // the top level; with it all the kernels of bench-ipc, in a submenu.
+        // The SKIM window's kernels without the debug build, at the top
+        // level; with -Dusb-all also all the kernels of bench-ipc, in a
+        // submenu.
+        for ([_]struct { mode: std.builtin.OptimizeMode, name: []const u8 }{ .{ .mode = .ReleaseFast, .name = "ReleaseFast" }, .{ .mode = .ReleaseSafe, .name = "ReleaseSafe" } }) |bm| {
+            const mode = bm.mode;
+            var skim_release = zconfig.release;
+            skim_release.kernel_skim_window = true;
+            const opts = b.addOptions();
+            skim_release.addOptions(opts);
+            const file = b.fmt("zel4-skim-nodebug-{s}", .{bm.name});
+            const k = zel4Kernel(b, b.fmt("{s}-kernel", .{file}), mode, .{
+                .skim = true,
+                .target = kernel_target,
+                .options = opts,
+                .api = release.api,
+                .bitfields = &release.bitfields,
+            });
+            _ = usb_tree.addCopyFile(k.getEmittedBin(), b.fmt("boot/zel4/bench-{s}", .{file}));
+            cfg.appendSlice(b.allocator, b.fmt(
+                \\menuentry "zeL4 SKIM {s}, no debug: IPC benchmark" {{
+                \\    multiboot2 /boot/zel4/bench-{s} console_port=0x3f8 debug_port=0x3f8 fb_console
+                \\    module2 /boot/zel4/ipcbench
+                \\    boot
+                \\}}
+                \\
+            , .{ bm.name, file })) catch @panic("OOM");
+            usb_entries.append(b.allocator, .{ .kernel = file, .title = "ipcbench", .smp = false, .iommu = false, .suffix = "", .select = b.fmt("{d}", .{top_level}), .markers = &.{"ZEL4-IPCBENCH-OK"} }) catch @panic("OOM");
+            top_level += 1;
+        }
         if (usb_all) cfg.appendSlice(b.allocator, "submenu \"IPC benchmark\" {\n") catch @panic("OOM");
         const BenchEntry = struct { label: []const u8, file: []const u8, kernel: std.Build.LazyPath, markers: []const []const u8 };
         var bench_buf: [8]BenchEntry = undefined;
@@ -1396,7 +1594,7 @@ pub fn build(b: *std.Build) void {
         const bench_markers: []const []const u8 = &.{"ZEL4-IPCBENCH-OK"};
         // With the fastpath first; the debug builds' halt report shows it
         // was taken (the others have no halt report).
-        const zel4_order: []const usize = if (usb_all) &.{ 1, 2, 4, 3, 0 } else &.{ 4, 3 };
+        const zel4_order: []const usize = if (usb_all) &.{ 1, 2, 4, 3, 0 } else &.{};
         for (zel4_order) |from| {
             const zk = zel4_bench[from];
             bench_buf[bench_n] = .{
@@ -1446,7 +1644,7 @@ pub fn build(b: *std.Build) void {
         if (usb_all) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
-    const usb = b.step("usb", "Write the USB stick's boot partition tree (the IPC benchmark on zeL4 without the debug build; framebuffer console) to zig-out/usb");
+    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4's SKIM-window kernel with tests, kwindow and sel4test, and the IPC benchmark on it without the debug build; framebuffer console) to zig-out/usb");
     usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
 
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");
@@ -1885,6 +2083,8 @@ const Configured = struct {
     caps: *std.Build.Step.Compile,
     /// M10: the allocators' root task.
     alloc: *std.Build.Step.Compile,
+    /// What of the kernel a user address space maps (the SKIM window).
+    kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
     /// SMP configuration only.
     races: ?*std.Build.Step.Compile,
@@ -2045,6 +2245,9 @@ fn configure(
     alloc_task.root_module.addImport("sel4", libsel4.sel4);
     alloc_task.root_module.addImport("rt", rt_module);
     alloc_task.root_module.addImport("mem", mem_module);
+    const kwindow = userImage(b, b.fmt("kwindow-roottask{s}", .{suffix}), "user/kwindow/main.zig", user_target, optimize);
+    kwindow.root_module.addImport("sel4", libsel4.sel4);
+    kwindow.root_module.addImport("rt", rt_module);
     // tests: the system call and invocation tests (M4, on libsel4 since M5),
     // compared between the kernels by test-bootlog. They use their own
     // instance of the generated stubs over rec_sys.zig, which records each
@@ -2101,6 +2304,7 @@ fn configure(
         .tests = tests,
         .caps = caps_task,
         .alloc = alloc_task,
+        .kwindow = kwindow,
         .races = races,
         .dma = dma,
         .regs = regs,
@@ -2111,6 +2315,8 @@ fn configure(
 
 /// What the zeL4 kernel image is built from.
 const KernelParts = struct {
+    /// The SKIM window's linker layout (config.kernel_skim_window).
+    skim: bool = false,
     target: std.Build.ResolvedTarget,
     options: *std.Build.Step.Options,
     api: *std.Build.Module,
@@ -2138,7 +2344,18 @@ fn zel4Kernel(b: *std.Build, name: []const u8, optimize: std.builtin.OptimizeMod
         .use_llvm = true,
     });
     kernel.entry = .{ .symbol_name = "_start" };
-    kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
+    if (parts.skim) {
+        // The SKIM window's variant of the linker script: the window starts
+        // and ends on 2 MiB boundaries (upstream's #ifdef
+        // CONFIG_KERNEL_SKIM_WINDOW in linker.lds).
+        const base = @embedFile("kernel/plat/pc99/linker.ld");
+        const marked = "ALIGN(8K); /* SKIM: 2M */";
+        const marked_end = "ALIGN(64); /* SKIM: 2M */";
+        if (std.mem.count(u8, base, marked) != 1 or std.mem.count(u8, base, marked_end) != 1) @panic("linker.ld: SKIM markers");
+        const s1 = std.mem.replaceOwned(u8, b.allocator, base, marked, "ALIGN(2M);") catch @panic("OOM");
+        const s2 = std.mem.replaceOwned(u8, b.allocator, s1, marked_end, "ALIGN(2M);") catch @panic("OOM");
+        kernel.setLinkerScript(b.addWriteFiles().add("linker-skim.ld", s2));
+    } else kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
     return kernel;
 }
 

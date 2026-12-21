@@ -5,8 +5,9 @@
 //   Copyright 2020, Data61, CSIRO (ABN 41 687 119 230)
 //
 // Configuration (checked at comptime): one core or SMP (swapgs and the
-// per-node stacks of node_info, model/smp.zig), no SKIM window (no CR3 switch
-// on entry), syscall (not sysenter), no hardware debug API.
+// per-node stacks of node_info, model/smp.zig), the SKIM window on one core
+// only (the kernel's address space loaded first on entry from user mode),
+// syscall (not sysenter), no hardware debug API, no PCID.
 //
 // On entry the CPU has pushed (from IST1, x64KSIRQStack[node][6] downwards)
 // SS, RSP, RFLAGS, CS, RIP and, for some vectors, an error code. Each stub
@@ -24,12 +25,14 @@ const sd = @import("../model/statedata.zig");
 const stack = @import("../../../machine/stack.zig");
 const ks = @import("../../../model/statedata.zig");
 const smp = @import("model/smp.zig");
+const hw = @import("../../../plat/pc99/hardware.zig");
 
 /// ksCurThread's offset in ksSMP (NODE_STATE(ksCurThread) on node 0).
 const cur_thread_offset = @offsetOf(ks.smpStatedata_t, "system") + @offsetOf(ks.nodeState_t, "ksCurThread");
 
 comptime {
-    if (config.kernel_skim_window) @compileError("SKIM window trap entry is not ported");
+    if (config.kernel_skim_window and config.enable_smp_support) @compileError("SKIM window trap entry with SMP is not ported");
+    if (config.kernel_skim_window and config.support_pcid) @compileError("SKIM window trap entry with PCID is not ported");
     if (config.hardware_debug_api) @compileError("hardware debug API trap handling is not ported");
     if (!config.syscall) @compileError("only syscall entry is ported (not sysenter)");
 }
@@ -56,6 +59,15 @@ fn userContextOffset(comptime x: usize) usize {
 // FaultIP, and RSP) and are ready to push Error.
 
 const MAYBE_SWAPGS = if (config.enable_smp_support) "    swapgs\n" else "";
+
+// With the SKIM window, switch to the kernel's address space: until then
+// only the window is mapped (the entry code, the IRQ stack, the descriptor
+// tables). Without PCID the physical address of x64KSKernelPML4 is a valid
+// 32-bit relocation, so lea, as upstream, rather than movabs.
+fn LOAD_KERNEL_AS(comptime reg: []const u8) []const u8 {
+    if (!config.kernel_skim_window) return "";
+    return std.fmt.comptimePrint("    lea x64KSKernelPML4 - {d}, %{s}\n    movq %{s}, %cr3\n", .{ hw.KERNEL_ELF_BASE_OFFSET, reg, reg });
+}
 
 fn gsOffset(comptime field: []const u8) usize {
     return @offsetOf(smp.nodeInfo_t, field);
@@ -135,6 +147,7 @@ fn stub(comptime v: usize) []const u8 {
         "    testq $3, 16(%rsp)\n" ++
         "    jz 1f\n" ++
         "2:\n" ++
+        LOAD_KERNEL_AS("rsp") ++
         // we need to not skip RSP, FaultIP, R11 and RCX for now
         MAYBE_SWAPGS ++
         "    " ++ LOAD_USER_CONTEXT_OFFSET(4) ++
@@ -239,7 +252,7 @@ comptime {
             \\.global handle_fastsyscall
             \\handle_fastsyscall:
             \\
-        ++ MAYBE_SWAPGS ++ LOAD_USER_CONTEXT_OFFSET(0) ++
+        ++ LOAD_KERNEL_AS("rsp") ++ MAYBE_SWAPGS ++ LOAD_USER_CONTEXT_OFFSET(0) ++
             \\    pushq $-1             # Error -1 means entry via syscall
             \\    push %rcx             # NextIP
             \\    push %r11             # RFLAGS

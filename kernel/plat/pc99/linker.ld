@@ -9,7 +9,10 @@
  * Differences from upstream: section patterns use wildcards (LLVM emits
  * .text.*, .data.*, .bss.* names); section addresses are aligned explicitly,
  * since LLD (unlike GNU ld here) uses an explicit address as given, which
- * left page tables misaligned; and there is no SKIM window.
+ * left page tables misaligned. With the SKIM window (build.zig makes that
+ * variant of this script: the two ALIGN(8K) and ALIGN(64) marked below become
+ * ALIGN(2M)), the window is ki_skim_start to ki_skim_end: the text, read-only
+ * data and the .skim sections, on 2 MiB pages of their own.
  */
 
 ENTRY(_start)
@@ -61,8 +64,9 @@ SECTIONS
         *(.boot.bss)
     } :boot
 
-    . = ALIGN(8K);
+    . = ALIGN(8K); /* SKIM: 2M */
     ki_boot_end = .;
+    ki_skim_start = .;
 
     . = . + (ABSOLUTE(ADDR(.boot) + SIZEOF(.boot)) & (8K - 1));
 
@@ -75,6 +79,19 @@ SECTIONS
     {
         *(.rodata .rodata.*)
     } :virt
+
+    .skim_data ALIGN(64) : AT(ADDR(.skim_data) - KERNEL_OFFSET)
+    {
+        *(.skim.data .skim.data.*)
+    } :virt
+
+    .skim_bss ALIGN(64) (NOLOAD) : AT(ADDR(.skim_bss) - KERNEL_OFFSET)
+    {
+        *(.skim.bss .skim.bss.*)
+    } :virt
+
+    . = ALIGN(64); /* SKIM: 2M */
+    ki_skim_end = .;
 
     .data ALIGN(64) : AT(ADDR(.data) - KERNEL_OFFSET)
     {

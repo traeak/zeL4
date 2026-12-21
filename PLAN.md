@@ -105,6 +105,17 @@ Test machines: Ryzen 5 3600 (Zen 2, real hardware) and the Ryzen 7 5700X
 development host (Zen 3, KVM). Intel is covered by QEMU models until an Intel
 machine is available.
 
+On an Intel i5-6300U (Skylake, Dell Latitude E5470, 2026-12-20), zeL4
+stops at boot as upstream does without the SKIM window: "CPU reports
+vulnerable to Rogue Data Cache Load (aka Meltdown ...) yet SKIM window is
+*not* enabled", then `boot_sys failed`. The detection at boot in the table
+above was planned but not done: `kernel_skim_window` is a build option,
+false, and the SKIM window is not ported (traps, fastpath and vspace refuse
+it at compile time). QEMU's models do not report the vulnerability, so no
+test met it. Until it is ported, zeL4 boots only on Intel parts that report
+`RDCL_NO` (about Coffee Lake refresh and later) and on AMD. The reference
+is built with `KernelSkimWindow=OFF` and stops the same way.
+
 Two gaps in upstream matter for this target:
 
 - **IOMMU.** Upstream supports Intel VT-d only. Userspace drivers for
@@ -2240,7 +2251,7 @@ tests, and its planted bug goes in the library.
 
 Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
 
-*Status: step 1 done (2026-12-20).*
+*Status: steps 1 and 2 done (2026-12-20).*
 - Step 1, the typed libsel4: `sel4.caps`. `tools/idlgen --typed`
   (`tools/idlgen/typed.zig`) writes `sel4_caps.zig`: for each capability
   kind of the stubs (CNode, TCB, Untyped, IRQHandler, X86_Page, X86_PDPT,
@@ -2284,6 +2295,43 @@ Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
     the root tasks (it is the fifth entry of `checks` in build.zig).
   - Not changed: the raw stubs, `user/tests` (they keep the raw path), and
     rt, which still starts threads with the stubs.
+- Step 2, the allocators: `user/mem` (module `mem`, on `sel4.caps`).
+  Single-threaded, as the file says.
+  - `Slots`: a bitmap over a range of slots of a CNode, in memory the
+    caller gives. `Untyped` (place.zig): the kernel's watermark for an
+    untyped mirrored, so the allocator knows before the call whether an
+    object fits (rounded up to its size, never reusing memory below the
+    watermark). `Objects`: objects of any type from a list of untypeds
+    into free slots, the first untyped with room. `VSpace`: maps a
+    frame, making the PDPT, page directory or page table the kernel
+    reports missing (the lookup level in the message register), and
+    deleting one it could not map. `Heap` (pages.zig): a
+    `std.mem.Allocator` of whole pages over a window of the address
+    space, mapping frames as it grows; growing in place at the window's
+    top, freed frames unmapped and kept for reuse, the top lowered past
+    freed pages. For small objects, an allocator from std on top of it.
+  - Memory is never returned to an untyped (the kernel reuses an
+    untyped's memory only after a revoke); freed slots and frames are
+    reused.
+  - Checks: host tests of slots.zig, place.zig and pages.zig in `zig
+    build test` (pages through a recording backend over real memory).
+    `user/alloc`: a root task giving `Objects` the RAM untypeds from
+    16 MiB up. It makes 20 objects of each kind and checks each slot is
+    filled; fills a 16 KiB untyped exactly (an endpoint, then three
+    frames) and checks that the allocator then refuses even an endpoint
+    without asking, and that the kernel refuses one too; runs out of
+    slots; puts a heap window across a 1 GiB boundary and fills 2 MiB of
+    it (one PDPT, two page directories, two page tables, 512 frames made,
+    contents checked), frees it and allocates again with no new frames;
+    grows a list by appends in place; runs an `ArenaAllocator` on the
+    heap. Marker `ZEL4-ALLOC-OK`, in all three configurations
+    (the sixth entry of `checks`). Planted, in the library: the
+    placement ignoring alignment (host test, and the root task's
+    endpoint-after-frames check, added for it: the frame count alone did
+    not catch it); a slot handed out twice (host test; the kernel's
+    `DeleteFirst`, then an assertion); the heap's top not lowered (host
+    test and root task); `VSpace` making a page table where a page
+    directory is missing (root task; it has no host test).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

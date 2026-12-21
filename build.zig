@@ -149,7 +149,8 @@ pub fn build(b: *std.Build) void {
     const hello = up.hello;
     const tests = up.tests;
     const caps_task = up.caps;
-    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps }) |task| b.getInstallStep().dependOn(&task.step);
+    const alloc_task = up.alloc;
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -300,6 +301,8 @@ pub fn build(b: *std.Build) void {
         .{ .task = hello, .markers = &.{"ZEL4-HELLO-OK"}, .zel4_markers = &.{"ZEL4-HELLO-OK"} },
         // M10: the typed libsel4 layer.
         .{ .task = caps_task, .markers = &.{"ZEL4-CAPS-OK"}, .zel4_markers = &.{"ZEL4-CAPS-OK"} },
+        // M10: the allocators (user/mem).
+        .{ .task = alloc_task, .markers = &.{"ZEL4-ALLOC-OK"}, .zel4_markers = &.{"ZEL4-ALLOC-OK"} },
     };
 
     const test_kernel = b.step("test-kernel", "Boot zeL4 headless with each root task on each baseline CPU model");
@@ -319,7 +322,7 @@ pub fn build(b: *std.Build) void {
     // cores, and with two and eight (below and above its node limit).
     const test_ref_smp = b.step("test-ref-smp", "Boot the SMP reference kernel with each SMP root task on each baseline CPU model, -smp 2, 4 and 8 (M8)");
     {
-        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps };
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc };
         for (cpus) |cpu| for (checks, smp_tasks) |c, task| for ([_][]const u8{ "2", "4", "8" }) |n| {
             test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, task, c.markers, &.{ "-smp", n }));
         };
@@ -330,7 +333,7 @@ pub fn build(b: *std.Build) void {
     // does not use).
     const test_ref_iommu = b.step("test-ref-iommu", "Boot the IOMMU reference kernel with each IOMMU-configuration root task on each baseline CPU model, with and without QEMU's intel-iommu (M9)");
     {
-        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps };
+        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc };
         for (cpus) |cpu| for (checks, iommu_tasks) |c, task| {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
@@ -459,7 +462,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
     test_bootlog_smp.dependOn(test_bootlog_smp1);
     for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
@@ -515,7 +518,7 @@ pub fn build(b: *std.Build) void {
             end: []const u8 = halt,
         };
         var cases: std.ArrayList(Case) = .empty;
-        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps }) |task| {
+        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc }) |task| {
             cases.append(b.allocator, .{ .name = "none", .task = task }) catch @panic("OOM");
             cases.append(b.allocator, .{ .name = "vtd", .task = task, .args = vtd }) catch @panic("OOM");
         }
@@ -1048,7 +1051,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp_grub = b.step("test-bootlog-smp-grub", "Compare zeL4's SMP kernel with the patched SMP reference through GRUB/UEFI, boot log to halt, -smp 4 and 8 (M8)");
     for ([_][]const u8{ "4", "8" }) |n| {
         grub_smp.qemu_extra = b.allocator.dupe([]const u8, &.{ "-smp", n }) catch @panic("OOM");
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]bool{ true, false }, 0..) |is_ref, i| {
@@ -1745,6 +1748,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
+    // M10: the bookkeeping of user/mem.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/mem/host_test.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
 
     // Generated code is only analysed when referenced, so reference all of it.
     var check_src: std.ArrayList(u8) = .empty;
@@ -1874,6 +1883,8 @@ const Configured = struct {
     tests: *std.Build.Step.Compile,
     /// M10: the typed libsel4 layer's root task.
     caps: *std.Build.Step.Compile,
+    /// M10: the allocators' root task.
+    alloc: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
     /// SMP configuration only.
     races: ?*std.Build.Step.Compile,
@@ -2025,6 +2036,15 @@ fn configure(
     const caps_task = userImage(b, b.fmt("caps-roottask{s}", .{suffix}), "user/caps/main.zig", user_target, optimize);
     caps_task.root_module.addImport("sel4", libsel4.sel4);
     caps_task.root_module.addImport("rt", rt_module);
+    // alloc: M10 step 2, the allocators of user/mem on both kernels.
+    const mem_module = b.createModule(.{
+        .root_source_file = b.path("user/mem/mem.zig"),
+        .imports = &.{.{ .name = "sel4", .module = libsel4.sel4 }},
+    });
+    const alloc_task = userImage(b, b.fmt("alloc-roottask{s}", .{suffix}), "user/alloc/main.zig", user_target, optimize);
+    alloc_task.root_module.addImport("sel4", libsel4.sel4);
+    alloc_task.root_module.addImport("rt", rt_module);
+    alloc_task.root_module.addImport("mem", mem_module);
     // tests: the system call and invocation tests (M4, on libsel4 since M5),
     // compared between the kernels by test-bootlog. They use their own
     // instance of the generated stubs over rec_sys.zig, which records each
@@ -2080,6 +2100,7 @@ fn configure(
         .hello = hello,
         .tests = tests,
         .caps = caps_task,
+        .alloc = alloc_task,
         .races = races,
         .dma = dma,
         .regs = regs,

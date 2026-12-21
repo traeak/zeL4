@@ -2144,7 +2144,8 @@ Steps:
      hello and hda. There are none for the reference, which has no AMD-Vi.
      `test-usb` boots them with `amd-iommu`. The entries of M7 and M8 are
      left out since 2026-12-20; `-Dusb-all` puts them after these, for
-     `usb` and `test-usb`. Without it nothing checks the console's screen
+     `usb` and `test-usb`. Since the IPC benchmark's release kernels (later
+     on 2026-12-20) these five are `-Dusb-all` entries too. Without it nothing checks the console's screen
      with several cores. Both menus pass `test-usb` (Debug, KVM).
    - A real table (2026-12-20, 208 bytes, from a machine with AMD's
      Starship/Matisse IOMMU): one IOMMU at 0xfd500000, in a block of type
@@ -2279,7 +2280,10 @@ zeL4 fast                        221.9 (221.9)   1350.2 (1334.8)   1364.8 (1342.
   photo of the screen is enough. `test-usb` boots every entry (markers and
   screen only; under `test-usb` the runs go in parallel, so their numbers
   mean nothing), and zeL4's two kernels with the fastpath must report
-  having taken it.
+  having taken it. Since the Ryzen run of the release configuration (below)
+  the stick has by default only zeL4's two kernels without the debug
+  build, at the top level of the menu; `-Dusb-all` brings back the
+  submenu with all eight and every other entry.
 - On the Ryzen 5 3600 (2026-12-20, from the stick, one run each; photos of
   the screen). TSC 3593 MHz; medians, ticks (ns):
 ```

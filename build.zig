@@ -1291,17 +1291,19 @@ pub fn build(b: *std.Build) void {
     // zig-out/usb: GRUB and a menu of kernels and root tasks, all with the
     // framebuffer console. It is copied to a FAT32 stick by hand. `test-usb` boots that tree in QEMU, choosing each entry
     // through an optional boot/zel4/test.cfg that only the test adds.
-    // The menu has zeL4's IOMMU configuration (M9 step 6); the reference does
-    // not know the test machine's IOMMU. With `-Dusb-all` the entries of the
-    // runs already done follow: zeL4 and each root task and the patched
+    // The menu has only zeL4's IPC benchmark kernels without the debug build
+    // (zconfig.release), at the top level. With `-Dusb-all` the entries of
+    // the runs already done come instead: zeL4's IOMMU configuration with each
+    // root task (M9 step 6; the reference does not know the test machine's
+    // IOMMU), zeL4 and each root task and the patched
     // sel4test, the same for the reference kernel with the framebuffer
     // console (.ref/build-patched-fb), whose screens can then be compared
     // with zeL4's on the test machine, and a submenu "4 cores" with the same
     // for the SMP configuration (M8 step 9) and zeL4's alone with the checks
-    // the reference fails (races). Last, in both menus, comes a submenu with
-    // the IPC benchmark on the kernels of bench-ipc; the reference's have the
+    // the reference fails (races). Last comes a submenu with the IPC
+    // benchmark on all the kernels of bench-ipc; the reference's have the
     // framebuffer console.
-    const usb_all = b.option(bool, "usb-all", "USB stick: also the entries of the single-core and 4-core hardware runs (M7, M8)") orelse false;
+    const usb_all = b.option(bool, "usb-all", "USB stick: the entries of the hardware runs (M7, M8, M9) and the whole IPC benchmark, not only zeL4 without the debug build") orelse false;
     const ref_fb_smp_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "patched-fb-smp" });
     ref_fb_smp_build.has_side_effects = true;
     ref_fb_smp_build.step.dependOn(&ref_build.step);
@@ -1332,7 +1334,7 @@ pub fn build(b: *std.Build) void {
             .{ .title = "races", .rt = smp.races.?.getEmittedBin(), .markers = &.{"ZEL4-RACES-OK"}, .ref_markers = null },
         } },
     };
-    const usb_groups: []const @TypeOf(all_usb_groups[0]) = if (usb_all) &all_usb_groups else all_usb_groups[0..1];
+    const usb_groups: []const @TypeOf(all_usb_groups[0]) = if (usb_all) &all_usb_groups else all_usb_groups[0..0];
     // `select` is the entry's GRUB menu path.
     const UsbEntry = struct { kernel: []const u8, title: []const u8, smp: bool, iommu: bool, suffix: []const u8, select: []const u8, markers: []const []const u8 };
     var usb_entries: std.ArrayList(UsbEntry) = .empty;
@@ -1379,26 +1381,31 @@ pub fn build(b: *std.Build) void {
         }
         // The IPC benchmark: one root task, several kernels.
         _ = usb_tree.addCopyFile(ipcbench.getEmittedBin(), "boot/zel4/ipcbench");
-        cfg.appendSlice(b.allocator, "submenu \"IPC benchmark\" {\n") catch @panic("OOM");
+        // Without -Dusb-all only zeL4's kernels without the debug build, at
+        // the top level; with it all the kernels of bench-ipc, in a submenu.
+        if (usb_all) cfg.appendSlice(b.allocator, "submenu \"IPC benchmark\" {\n") catch @panic("OOM");
         const BenchEntry = struct { label: []const u8, file: []const u8, kernel: std.Build.LazyPath, markers: []const []const u8 };
-        var bench_entries: [8]BenchEntry = undefined;
+        var bench_buf: [8]BenchEntry = undefined;
+        var bench_n: usize = 0;
         const bench_markers: []const []const u8 = &.{"ZEL4-IPCBENCH-OK"};
         // With the fastpath first; the debug builds' halt report shows it
         // was taken (the others have no halt report).
-        for ([_]usize{ 1, 2, 4, 3, 0 }, 0..) |from, i| {
+        const zel4_order: []const usize = if (usb_all) &.{ 1, 2, 4, 3, 0 } else &.{ 4, 3 };
+        for (zel4_order) |from| {
             const zk = zel4_bench[from];
-            bench_entries[i] = .{
+            bench_buf[bench_n] = .{
                 .label = zk.label,
                 .file = zk.file,
                 .kernel = zk.kernel.getEmittedBin(),
                 .markers = if (from == 0 or 3 <= from) bench_markers else &.{ "ZEL4-IPCBENCH-OK", "ZEL4-FASTPATH-OK" },
             };
+            bench_n += 1;
         }
-        for ([_]struct { label: []const u8, file: []const u8, variant: []const u8 }{
+        if (usb_all) for ([_]struct { label: []const u8, file: []const u8, variant: []const u8 }{
             .{ .label = "reference release+fastpath", .file = "ref-bench-fastpath", .variant = "patched-fb-bench-fastpath" },
             .{ .label = "reference release", .file = "ref-bench", .variant = "patched-fb-bench" },
             .{ .label = "reference debug", .file = "ref-debug", .variant = "patched-fb" },
-        }, 5..) |r, i| {
+        }) |r| {
             if (std.mem.eql(u8, r.variant, "patched-fb")) {
                 usb_tree.step.dependOn(&ref_fb_build.step);
             } else {
@@ -1407,9 +1414,10 @@ pub fn build(b: *std.Build) void {
                 rb.step.dependOn(&ref_build.step); // which makes the Python venv
                 usb_tree.step.dependOn(&rb.step);
             }
-            bench_entries[i] = .{ .label = r.label, .file = r.file, .kernel = b.path(b.fmt(".ref/build-{s}/kernel.elf", .{r.variant})), .markers = bench_markers };
-        }
-        for (bench_entries, 0..) |e, i| {
+            bench_buf[bench_n] = .{ .label = r.label, .file = r.file, .kernel = b.path(b.fmt(".ref/build-{s}/kernel.elf", .{r.variant})), .markers = bench_markers };
+            bench_n += 1;
+        };
+        for (bench_buf[0..bench_n], 0..) |e, i| {
             _ = usb_tree.addCopyFile(e.kernel, b.fmt("boot/zel4/bench-{s}", .{e.file}));
             cfg.appendSlice(b.allocator, b.fmt(
                 \\menuentry "{s}" {{
@@ -1425,14 +1433,14 @@ pub fn build(b: *std.Build) void {
                 .smp = false,
                 .iommu = false,
                 .suffix = "",
-                .select = b.fmt("{d}>{d}", .{ top_level, i }),
+                .select = if (usb_all) b.fmt("{d}>{d}", .{ top_level, i }) else b.fmt("{d}", .{top_level + i}),
                 .markers = e.markers,
             }) catch @panic("OOM");
         }
-        cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
+        if (usb_all) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
-    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4's IOMMU configuration with each root task, and the IPC benchmark; framebuffer console) to zig-out/usb");
+    const usb = b.step("usb", "Write the USB stick's boot partition tree (the IPC benchmark on zeL4 without the debug build; framebuffer console) to zig-out/usb");
     usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
 
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");

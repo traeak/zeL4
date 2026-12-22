@@ -12,7 +12,9 @@
  * left page tables misaligned. With the SKIM window (build.zig makes that
  * variant of this script: the two ALIGN(8K) and ALIGN(64) marked below become
  * ALIGN(2M)), the window is ki_skim_start to ki_skim_end: the text, read-only
- * data and the .skim sections, on 2 MiB pages of their own.
+ * data and the .skim sections, on 2 MiB pages of their own; with SMP too,
+ * the SKIM-SMP marker becomes upstream's nodeSkimScratchOffset, the
+ * distance from node_info to nodeSkimScratch.
  */
 
 ENTRY(_start)
@@ -20,6 +22,7 @@ ENTRY(_start)
 KLOAD_PADDR = 0x00100000;
 KLOAD_VADDR = 0xffffffff80100000;
 KERNEL_OFFSET = KLOAD_VADDR - KLOAD_PADDR;
+/* SKIM-SMP: nodeSkimScratchOffset */
 
 PHDRS {
     phys PT_LOAD FILEHDR PHDRS ;

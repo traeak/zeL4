@@ -154,12 +154,16 @@ pub var x64KSSKIMPD: [skim_n * t.BIT(t.PD_INDEX_BITS)]s.pde_t align(4096) = std.
 
 /// With the SKIM window, the user address space restore_user_context and the
 /// fastpath load into CR3 on the way out (they read it by name, so it is a
-/// plain global for one core; upstream's UP_STATE x64KSCurrentUserCR3). We
+/// plain global for one core; upstream's UP_STATE x64KSCurrentUserCR3; with
+/// SMP it is per node, in modeNodeState_t, and this one is void). We
 /// declare this as a word_t and not a cr3_t as we cache both state and
 /// potentially command information (state being pml4 base and pcid) and
 /// command being whether or not to flush translation. the formal cr3_t type
 /// only talks about the state.
-pub export var x64KSCurrentUserCR3: t.word_t = 0;
+pub var x64KSCurrentUserCR3: if (config.enable_smp_support) void else t.word_t = if (config.enable_smp_support) {} else 0;
+comptime {
+    if (!config.enable_smp_support) @export(&x64KSCurrentUserCR3, .{ .name = "x64KSCurrentUserCR3" });
+}
 
 /// The section for data the trap entry and exit touch while CR3 holds a user
 /// address space (upstream's SKIM_BSS): mapped by the SKIM window. Without it,
@@ -178,6 +182,9 @@ pub export var x64KSIRQStack: [config.max_num_nodes][IRQ_STACK_SIZE + 2]t.word_t
 
 pub const modeNodeState_t = extern struct {
     x64KSCurrentCR3: s.cr3_t,
+    /// With the SKIM window and SMP: this node's x64KSCurrentUserCR3 (see
+    /// the one-core global above).
+    x64KSCurrentUserCR3: if (config.kernel_skim_window and config.enable_smp_support) t.word_t else [0]t.word_t,
 };
 
 pub const archNodeState_t = extern struct {
@@ -201,7 +208,10 @@ pub const archNodeState_init: archNodeState_t = .{
     .x86KSCurrentFSBase = 0,
     .x86KSCurrentGSBase = 0,
     .x86KSGPExceptReturnTo = 0,
-    .mode = .{ .x64KSCurrentCR3 = .{ .words = .{0} } },
+    .mode = .{
+        .x64KSCurrentCR3 = .{ .words = .{0} },
+        .x64KSCurrentUserCR3 = if (config.kernel_skim_window and config.enable_smp_support) 0 else .{},
+    },
 };
 
 pub inline fn ARCH_NODE_STATE_ON_CORE(core: usize) *archNodeState_t {

@@ -41,7 +41,6 @@ const mode_ipi = @import("../64/smp/ipi.zig");
 
 comptime {
     if (!config.huge_page) @compileError("only the 1 GiB kernel window (CONFIG_HUGE_PAGE) is ported");
-    if (config.kernel_skim_window and config.enable_smp_support) @compileError("the SKIM window with SMP is not ported");
     if (config.support_pcid) @compileError("PCID is not ported");
 }
 
@@ -761,7 +760,8 @@ pub fn getCurrentUserCR3() s.cr3_t {
     if (config.kernel_skim_window) {
         // Construct a cr3_t from the state word, dropping any command
         // information if needed (only PCID adds any).
-        return .{ .words = .{sd.x64KSCurrentUserCR3} };
+        const cr3_word = if (config.enable_smp_support) sd.MODE_NODE_STATE().x64KSCurrentUserCR3 else sd.x64KSCurrentUserCR3;
+        return .{ .words = .{cr3_word} };
     }
     return getCurrentCR3();
 }
@@ -773,7 +773,11 @@ pub fn setCurrentUserCR3(cr3: s.cr3_t) void {
     if (config.kernel_skim_window) {
         // The restore stubs load it into CR3 on the way out (without PCID
         // there is no preserve-translation bit to add).
-        sd.x64KSCurrentUserCR3 = cr3.words[0];
+        if (config.enable_smp_support) {
+            sd.MODE_NODE_STATE().x64KSCurrentUserCR3 = cr3.words[0];
+        } else {
+            sd.x64KSCurrentUserCR3 = cr3.words[0];
+        }
     } else {
         setCurrentCR3(cr3, 1);
     }

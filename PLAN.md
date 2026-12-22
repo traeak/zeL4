@@ -135,10 +135,20 @@ false), and keep stopping on a vulnerable CPU.
   upstream's two messages for a kernel with the window: on a CPU reporting
   `RDCL_NO`, and on AMD), `linker.ld` (build.zig makes the window's
   variant: two alignments become 2 MiB).
-- Not ported: SMP with the window (`nodeSkimScratch`, the CR3 carried in a
-  register through the per-node exit), PCID with it (the CR3 values with
-  the no-flush bit, `movabs`); both refused at compile time. Without PCID
-  every kernel entry and exit flushes the TLB.
+- SMP with the window (2026-12-21): a fifth configuration (`smp_skim`,
+  `-smp-skim` names; four cores; `.ref/build-smp-skim`, `tools/ref/build.sh
+  smp-skim`), as upstream: each node's user CR3 is in its mode node state;
+  the exits read it before `swapgs` and carry it in rcx, popping NextIP
+  through rsp; the return by iretq keeps rcx in the node's word of
+  `nodeSkimScratch` (in the window, the same size as `node_info`, which is
+  not) while it reads the IRQ stack's address from `node_info` and loads
+  CR3, addressing it through GS at `nodeSkimScratchOffset`, a symbol of the
+  linker script's SMP variant (the assembler cannot subtract symbols of two
+  sections). An empty asm keeps the node-state read ahead of `swapgs`. The
+  one-core global is void with SMP, so a use of it does not compile.
+- Not ported: PCID with the window (the CR3 values with the no-flush bit,
+  `movabs`); refused at compile time. Without PCID every kernel entry and
+  exit flushes the TLB.
 - Layout: zeL4's window is 0xffffffff80200000 to 0xffffffff80400000 (the
   boot sections are small); the reference's starts at 0xffffffff80800000
   (its 6 MiB of boot BSS come first). The image still ends below 16 MiB.
@@ -166,14 +176,29 @@ false), and keep stopping on a vulnerable CPU.
   fastpath returning without loading the user's CR3 (`tests` faults).
   Not checked: that the IRQ stack is cleared (nothing observes it without a
   side channel), Meltdown itself.
+  SMP: the same steps also run each SMP root task on the SMP kernels with
+  the window at `-smp` 2, 4 and 8 (and on the Meltdown CPU at 4, where
+  the SMP kernels without it stop), compare the boot logs at 1, 2, 4 and
+  8, and run the SMP sel4test image at four cores (130 tests agree, the
+  multicore ones included); `test-races-smp` and `test-fastpath` also run
+  `races` and `regs` on it. Layout checked with `nm`/`objdump`: the
+  descriptor tables, IRQ stacks and scratch of all four nodes in the
+  window, `node_info` outside, and the GS displacement equal to
+  `nodeSkimScratch - node_info`. Planted (direct runs at `-smp 4`, EPYC
+  under KVM: `tests`, `races`, `kwindow`, sel4test): every node loading
+  node 0's user CR3, the scratch outside the window, and sysret leaving
+  the kernel's CR3 (all fail everything); the iretq exit not restoring rcx
+  from the scratch (only sel4test fails, timing out).
 - USB stick: the default menu is now the SKIM kernel (debug build) with
   `tests`, `kwindow` and sel4test, and the IPC benchmark on two SKIM
-  kernels without the debug build (ReleaseFast, ReleaseSafe); `-Dusb-all`
+  kernels without the debug build (ReleaseFast, ReleaseSafe), and between
+  them the SMP kernel with the window (four cores) with `tests`, `kwindow`,
+  `races` and the patched SMP sel4test; `-Dusb-all`
   has them first, then the rest. `test-usb` compares the SKIM entry's
   sel4test with the patched reference's GRUB run without the window (the
   suite's results do not depend on it, as `test-sel4test-skim` shows).
-- On the laptop only this configuration boots: the SMP and IOMMU kernels
-  have no window and stop there, so its VT-d cannot be tried yet.
+- On the laptop only the SKIM configurations boot: the IOMMU kernel has no
+  window and stops there, so its VT-d cannot be tried yet.
 
 Two gaps in upstream matter for this target:
 

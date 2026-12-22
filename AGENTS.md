@@ -68,17 +68,17 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-amd-iommu` | M9: zeL4's output with QEMU's `amd-iommu` equals its output with `intel-iommu`, end of boot to halt, and IVRS tables (`tools/ivrs`) the kernel must refuse |
 | `zig build test-clear-iommu` | M9: a device reaches nothing through I/O page tables unmapped and mapped again, where the reference leaves entries (`user/tests/dma_clear.zig`), on zeL4 only |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
-| `zig build test-ref-skim` | each root task on the SKIM-window reference (`.ref/build-skim`, `zig build ref-skim`), four CPU models, and (KVM) on QEMU's Skylake reporting Meltdown |
-| `zig build test-kernel-skim` | the same on zeL4's SKIM-window kernel; and (KVM) both kernels without the window stop on that CPU, as upstream's do |
-| `zig build test-bootlog-skim` | the SKIM-window kernel's output equals the SKIM-window reference's, boot to halt |
-| `zig build test-sel4test-skim` | `test-sel4test` on the SKIM-window kernels |
+| `zig build test-ref-skim` | each root task on the SKIM-window references (`.ref/build-skim`, `zig build ref-skim`; SMP: `.ref/build-smp-skim`, `zig build ref-smp-skim`, `-smp` 2, 4 and 8), four CPU models, and (KVM) on QEMU's Skylake reporting Meltdown |
+| `zig build test-kernel-skim` | the same on zeL4's SKIM-window kernels; and (KVM) the kernels without the window stop on that CPU, as upstream's do |
+| `zig build test-bootlog-skim` | the SKIM-window kernels' output equals the SKIM-window references', boot to halt (SMP: `-smp` 1, 2, 4 and 8) |
+| `zig build test-sel4test-skim` | `test-sel4test` and `test-sel4test-smp` on the SKIM-window kernels |
 | `zig build test-bootlog-smp` | M8: the SMP kernel's output equals the SMP reference's, boot to halt, at `-smp` 1 (alone: `test-bootlog-smp1`), 2, 4 and 8 |
 | `zig build test-races-smp` | M8: races between cores that zeL4 fixes and the reference has (`user/tests/races.zig`), on zeL4 only, at `-smp` 2, 4 and 8 |
 | `zig build test-fastpath` | an IPC keeps the registers written to a waiting thread, where the reference's fastpath loses some (`user/tests/regs.zig`), on zeL4 only, all four configurations (PLAN.md, "IPC fastpath") |
 | `zig build test-sel4test-smp` | M8: `test-sel4test` for the SMP configuration on four cores |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast, and ReleaseSafe and ReleaseFast in the release configuration, without `CONFIG_DEBUG_BUILD`) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
-| `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's SKIM-window kernel with `tests`, `kwindow` and the patched sel4test, and the IPC benchmark on its two kernels without `CONFIG_DEBUG_BUILD`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`, after removing `zig-out/usb` (installing leaves old files). `-Dusb-all` (also for `test-usb`) has those first, then zeL4's IOMMU configuration with each root task and `hda`, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and a submenu with the IPC benchmark on all the kernels of `bench-ipc` (the reference's with the console: `.ref/build-patched-fb-bench*`); use it when a change touches the console, SMP or the IOMMU |
+| `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's SKIM-window kernel with `tests`, `kwindow` and the patched sel4test, its SMP one with those and `races`, and the IPC benchmark on its two kernels without `CONFIG_DEBUG_BUILD`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`, after removing `zig-out/usb` (installing leaves old files). `-Dusb-all` (also for `test-usb`) has those first, then zeL4's IOMMU configuration with each root task and `hda`, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and a submenu with the IPC benchmark on all the kernels of `bench-ipc` (the reference's with the console: `.ref/build-patched-fb-bench*`); use it when a change touches the console, SMP or the IOMMU |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and the USB stick tree (`test-usb`: each menu entry), and the SMP configuration (`test-bootlog-smp-grub`, `test-sel4test-smp-grub`, and on the PIT `test-sel4test-smp-pit-grub`, against `.ref/build-patched-smp`); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
 A change is done when all of these pass under KVM and under the emulator
@@ -138,8 +138,10 @@ demand.
   (`-skim` names; one core, `CONFIG_KERNEL_SKIM_WINDOW`; its root tasks
   are the one-core ones). Code only it uses sits behind
   `config.kernel_skim_window`; data the trap entry and exit touch under a
-  user's CR3 goes in `statedata.SKIM_BSS`, which the window maps. SMP and
-  PCID with it are not ported (compile errors). Intel parts that do not
+  user's CR3 goes in `statedata.SKIM_BSS`, which the window maps. With SMP
+  it is a fifth configuration (`smp_skim`, `-smp-skim` names; four cores),
+  in the same steps as the one-core one. PCID with it is not ported
+  (compile errors). Intel parts that do not
   report `RDCL_NO` (Skylake and the like) need it: the other kernels stop
   there, as upstream's do. `user/kwindow` shows what a user address space
   maps.

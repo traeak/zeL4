@@ -161,6 +161,16 @@ pub const skim: Config = .{
     .kernel_skim_window = true,
 };
 
+/// The SMP configuration with the SKIM window: four cores, for Intel parts
+/// that do not report RDCL_NO. Checked against .ref/build-smp-skim
+/// (tools/ref/build.sh smp-skim).
+pub const smp_skim: Config = .{
+    .max_num_nodes = 4,
+    .num_domains = 1,
+    .num_domain_schedules = 2,
+    .kernel_skim_window = true,
+};
+
 /// The one-core configuration without CONFIG_DEBUG_BUILD (printing kept),
 /// for the IPC benchmark: no debug system calls, thread names or kernel
 /// entry records. Checked against .ref/build-bench-fastpath

@@ -25,7 +25,8 @@
 # <out-dir>/build-iommu, its generator oracles in <out-dir>/oracle-iommu
 # (PLAN.md, M9). With "skim", the unpatched source with the SKIM window
 # (CONFIG_KERNEL_SKIM_WINDOW, the Meltdown mitigation) in <out-dir>/build-skim,
-# its generator oracles in <out-dir>/oracle-skim;
+# its generator oracles in <out-dir>/oracle-skim; with "smp-skim", "smp" and
+# "skim" together in <out-dir>/build-smp-skim, oracles in <out-dir>/oracle-smp-skim;
 # the upstream source is never modified. The config matches zeL4's v1 baseline:
 # classic scheduler, IPC fastpath, single core, printing on, and the hardware baseline
 # (AMD Zen 1 / Intel Skylake and later): fsgsbase instructions, XSAVEOPT (QEMU TCG lacks XSAVEC) with
@@ -88,6 +89,12 @@ elif [ "$variant" = iommu ]; then
     iommu=ON
     build="$out/build-iommu"
     oracle="$out/oracle-iommu"
+elif [ "$variant" = smp-skim ]; then
+    nodes=4
+    domains=1
+    skim=ON
+    build="$out/build-smp-skim"
+    oracle="$out/oracle-smp-skim"
 elif [ "$variant" = skim ]; then
     skim=ON
     build="$out/build-skim"

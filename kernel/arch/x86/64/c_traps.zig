@@ -221,17 +221,57 @@ export fn handleKernelException(
 /// before returning: after it only the window is mapped, so the TCB must
 /// already have been read. rsp is free here (one core: upstream's
 /// "movq (x64KSCurrentUserCR3), %rsp; movq %rsp, %cr3").
-pub const load_user_cr3 = if (config.kernel_skim_window)
+pub const load_user_cr3 = if (config.kernel_skim_window and !config.enable_smp_support)
     "movq (x64KSCurrentUserCR3), %%rsp\n" ++
         "movq %%rsp, %%cr3\n"
 else
     "";
 
-comptime {
-    if (config.kernel_skim_window and config.enable_smp_support) @compileError("restore_user_context with the SKIM window and SMP is not ported");
+/// With the SKIM window and SMP, the node's x64KSCurrentUserCR3 comes in rcx
+/// (read before swapgs, while GS still finds the node), and the last pop,
+/// of NextIP, goes through rsp: pop into rsp as we're done with the stack
+/// for now and we need to preserve our rcx value as it has our next cr3 value.
+pub const skim_smp = config.kernel_skim_window and config.enable_smp_support;
+
+/// The end of a sysret: restore NextIP to rcx, and with the SKIM window load
+/// the user's address space.
+pub const pop_rcx_load_user_cr3 = if (skim_smp)
+    "popq %%rsp\n" ++
+        "movq %%rcx, %%cr3\n" ++
+        "movq %%rsp, %%rcx\n"
+else
+    "popq %%rcx\n" ++ load_user_cr3;
+
+/// The node's user CR3, for skim_smp, read while GS is the kernel's. The
+/// empty asm keeps the read ahead of the swapgs that follows.
+pub inline fn userCR3BeforeSwapgs() t.word_t {
+    if (!skim_smp) return 0;
+    const cr3 = sd.MODE_NODE_STATE().x64KSCurrentUserCR3;
+    asm volatile (""
+        :
+        : [cr3] "r" (cr3),
+    );
+    return cr3;
 }
 
-const iret_stack = if (config.enable_smp_support)
+const scratch = "%%gs:nodeSkimScratchOffset";
+
+const iret_stack = if (skim_smp)
+    // Swapping gs twice here is worth it as it allows us to efficiently set
+    // the user gs base previously
+    "swapgs\n" ++
+        // now we stash rcx in the scratch space that we can access once we've
+        // loaded the user cr3
+        "movq %%rsp, " ++ scratch ++ "\n" ++
+        std.fmt.comptimePrint("movq %%gs:{d}, %%rsp\n", .{@offsetOf(smp.nodeInfo_t, "irqStack")}) ++
+        // change to the user address space and then load the value of rcx
+        // that we stashed
+        "movq %%rcx, %%cr3\n" ++
+        "movq " ++ scratch ++ ", %%rcx\n" ++
+        "addq $8, %%rsp\n" ++
+        // Switch to the user GS value
+        "swapgs\n"
+else if (config.enable_smp_support)
     "swapgs\n" ++
         std.fmt.comptimePrint("movq %%gs:{d}, %%rsp\n", .{@offsetOf(smp.nodeInfo_t, "irqStack")}) ++
         "addq $8, %%rsp\n" ++
@@ -264,6 +304,7 @@ pub export fn restore_user_context() callconv(.c) noreturn {
     const cur = ks.NODE_STATE().ksCurThread;
     const irqstack = &sd.x64KSIRQStack[ks.CURRENT_CPU_INDEX()];
 
+    const user_cr3 = userCR3BeforeSwapgs();
     if (config.enable_smp_support) m.swapgs();
 
     if (sd.getRegister(cur, sd.Error) == @as(t.word_t, @bitCast(@as(i64, -1)))) {
@@ -286,7 +327,7 @@ pub export fn restore_user_context() callconv(.c) noreturn {
             irqstack[5] = 0;
         }
         // Return from a syscall entry via sysret.
-        asm volatile (
+        const sysret_asm =
             \\movq %[regs], %%rsp
             \\popq %%rdi
             \\popq %%rsi
@@ -304,12 +345,17 @@ pub export fn restore_user_context() callconv(.c) noreturn {
             \\# restore RFLAGS
             \\popq %%r11
             \\# restore NextIP
-            \\popq %%rcx
             \\
-        ++ load_user_cr3 ++
+        ++ pop_rcx_load_user_cr3 ++
             \\# clear RSP so as not to leak information to the user
             \\xor %%rsp, %%rsp
             \\sysretq
+        ;
+        if (skim_smp) asm volatile (sysret_asm
+            :
+            : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),
+              [cr3] "{rcx}" (user_cr3),
+            : .{ .memory = true }) else asm volatile (sysret_asm
             :
             : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),
             : .{ .memory = true });
@@ -324,7 +370,7 @@ pub export fn restore_user_context() callconv(.c) noreturn {
     irqstack[3] = sd.getRegister(cur, sd.FLAGS);
     irqstack[4] = sd.getRegister(cur, sd.RSP);
     irqstack[5] = sd.getRegister(cur, sd.SS);
-    asm volatile (
+    const iret_asm =
         \\movq %[regs], %%rsp
         \\popq %%rdi
         \\popq %%rsi
@@ -339,12 +385,18 @@ pub export fn restore_user_context() callconv(.c) noreturn {
         \\popq %%r8
         \\popq %%r9
         \\popq %%r15
+        \\# skip RFLAGS, Error, NextIP, RSP, and FaultIP
         \\addq $40, %%rsp
         \\popq %%r11
-        \\popq %%rcx
         \\
-    ++ load_user_cr3 ++ iret_stack ++
+    ++ (if (skim_smp) "popq %%rsp\n" else "popq %%rcx\n") ++ load_user_cr3 ++ iret_stack ++
         \\iretq
+    ;
+    if (skim_smp) asm volatile (iret_asm
+        :
+        : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),
+          [cr3] "{rcx}" (user_cr3),
+        : .{ .memory = true }) else asm volatile (iret_asm
         :
         : [regs] "r" (&cur.tcbArch.tcbContext.registers[sd.RDI]),
         : .{ .memory = true });

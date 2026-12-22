@@ -31,7 +31,6 @@ const hw = @import("../../../plat/pc99/hardware.zig");
 const cur_thread_offset = @offsetOf(ks.smpStatedata_t, "system") + @offsetOf(ks.nodeState_t, "ksCurThread");
 
 comptime {
-    if (config.kernel_skim_window and config.enable_smp_support) @compileError("SKIM window trap entry with SMP is not ported");
     if (config.kernel_skim_window and config.support_pcid) @compileError("SKIM window trap entry with PCID is not ported");
     if (config.hardware_debug_api) @compileError("hardware debug API trap handling is not ported");
     if (!config.syscall) @compileError("only syscall entry is ported (not sysenter)");

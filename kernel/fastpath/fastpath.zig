@@ -49,7 +49,6 @@ const wordBits = t.seL4_WordBits;
 comptime {
     if (config.kernel_mcs) @compileError("the MCS fastpath is not ported");
     if (config.hardware_debug_api) @compileError("the fastpath does not restore debug registers");
-    if (config.kernel_skim_window and config.enable_smp_support) @compileError("the fastpath with the SKIM window and SMP is not ported");
     if (!config.syscall) @compileError("the fastpath with sysenter is not ported");
     if (!config.kernel_x86_ibrs_none) @compileError("only KERNEL_X86_IBRS=ibrs_none is ported");
 }
@@ -235,9 +234,10 @@ inline fn fastpath_restore(badge: word_t, msgInfo: word_t, cur_thread: *tcb_t) n
         irqstack[5] = 0;
     }
 
+    const next_cr3 = c_traps.userCR3BeforeSwapgs();
     if (config.enable_smp_support) m.swapgs();
 
-    asm volatile (
+    const sysret_asm =
         \\# Set our stack pointer to the top of the tcb so we can efficiently pop
         \\movq %[regs], %%rsp
         \\popq %%rax
@@ -254,12 +254,19 @@ inline fn fastpath_restore(badge: word_t, msgInfo: word_t, cur_thread: *tcb_t) n
         \\# restore RFLAGS
         \\popq %%r11
         \\# Restore NextIP
-        \\popq %%rcx
         \\
-    ++ c_traps.load_user_cr3 ++
+    ++ c_traps.pop_rcx_load_user_cr3 ++
         \\# clear RSP to not leak information to the user
         \\xor %%rsp, %%rsp
         \\sysretq
+    ;
+    if (c_traps.skim_smp) asm volatile (sysret_asm
+        :
+        : [regs] "r" (&cur_thread.tcbArch.tcbContext.registers[sd.RAX]),
+          [badge] "{rdi}" (badge),
+          [info] "{rsi}" (msgInfo),
+          [cr3] "{rcx}" (next_cr3),
+        : .{ .memory = true }) else asm volatile (sysret_asm
         :
         : [regs] "r" (&cur_thread.tcbArch.tcbContext.registers[sd.RAX]),
           [badge] "{rdi}" (badge),

@@ -235,6 +235,26 @@ pub fn build(b: *std.Build) void {
     const kernel_skim32 = kskim32.addOutputFileArg("zel4-kernel-skim32.elf");
     b.getInstallStep().dependOn(&b.addInstallBinFile(kernel_skim32, "zel4-kernel-skim32.elf").step);
 
+    // And the SMP configuration with the SKIM window (build/config.zig
+    // smp_skim). Its root tasks are the SMP ones.
+    const kernel_smp_skim_options = b.addOptions();
+    zconfig.smp_skim.addOptions(kernel_smp_skim_options);
+    const kernel_smp_skim = zel4Kernel(b, "zel4-kernel-smp-skim", optimize, .{
+        .skim = true,
+        .skim_smp = true,
+        .target = kernel_target,
+        .options = kernel_smp_skim_options,
+        .api = smp.api,
+        .bitfields = &smp.bitfields,
+    });
+    const kernel_smp_skim_step = b.step("kernel-smp-skim", "Build the zeL4 kernel of the SMP configuration with the SKIM window");
+    kernel_smp_skim_step.dependOn(&b.addInstallArtifact(kernel_smp_skim, .{}).step);
+    b.getInstallStep().dependOn(kernel_smp_skim_step);
+    const ksmpskim32 = b.addRunArtifact(elf32);
+    ksmpskim32.addArtifactArg(kernel_smp_skim);
+    const kernel_smp_skim32 = ksmpskim32.addOutputFileArg("zel4-kernel-smp-skim32.elf");
+    b.getInstallStep().dependOn(&b.addInstallBinFile(kernel_smp_skim32, "zel4-kernel-smp-skim32.elf").step);
+
     // Multiboot 1 loaders take an ELF32 image.
     const k32 = b.addRunArtifact(elf32);
     k32.addArtifactArg(kernel);
@@ -282,6 +302,17 @@ pub fn build(b: *std.Build) void {
     ref_skim_k32.step.dependOn(&ref_skim_build.step);
     ref_skim_k32.addFileArg(b.path(".ref/build-skim/kernel.elf"));
     const ref_skim_kernel32 = ref_skim_k32.addOutputFileArg("ref-skim-kernel32.elf");
+    // And the SMP configuration's with the SKIM window: .ref/build-smp-skim,
+    // oracles in .ref/oracle-smp-skim.
+    const ref_smp_skim_build = b.addSystemCommand(&.{ "sh", "tools/ref/build.sh", sel4_src, ".ref", "smp-skim" });
+    ref_smp_skim_build.has_side_effects = true;
+    // Both write the Python venv the first time.
+    ref_smp_skim_build.step.dependOn(&ref_skim_build.step);
+    b.step("ref-smp-skim", "Build the upstream C seL4 kernel in the SMP configuration with the SKIM window").dependOn(&ref_smp_skim_build.step);
+    const ref_smp_skim_k32 = b.addRunArtifact(elf32);
+    ref_smp_skim_k32.step.dependOn(&ref_smp_skim_build.step);
+    ref_smp_skim_k32.addFileArg(b.path(".ref/build-smp-skim/kernel.elf"));
+    const ref_smp_skim_kernel32 = ref_smp_skim_k32.addOutputFileArg("ref-smp-skim-kernel32.elf");
 
     // The reference without CONFIG_DEBUG_BUILD, with the fastpath off and on
     // (.ref/build-bench, .ref/build-bench-fastpath): the IPC benchmark's, and
@@ -420,10 +451,11 @@ pub fn build(b: *std.Build) void {
     // The release configuration has no bitfield oracles (the build is not
     // the unpatched one's), only its generated headers and its config.
     const IdlCheck = struct { tag: []const u8, suffix: []const u8, defines: []const []const u8, kconfig: zconfig.Config, ref: []const u8, ref_step: *std.Build.Step };
-    var idl_checks: [gen_checks.len + 2]IdlCheck = undefined;
+    var idl_checks: [gen_checks.len + 3]IdlCheck = undefined;
     for (gen_checks, 0..) |gk, i| idl_checks[i] = .{ .tag = gk.tag, .suffix = gk.suffix, .defines = gk.c.defines, .kconfig = gk.c.kconfig, .ref = gk.ref, .ref_step = gk.ref_step };
     idl_checks[gen_checks.len] = .{ .tag = " release", .suffix = "-release", .defines = release.defines, .kconfig = zconfig.release, .ref = ".ref/build-bench-fastpath", .ref_step = &ref_bench_builds[1].step };
     idl_checks[gen_checks.len + 1] = .{ .tag = " skim", .suffix = "-skim", .defines = zconfig.skim.defines(b.allocator) catch @panic("OOM"), .kconfig = zconfig.skim, .ref = ".ref/build-skim", .ref_step = &ref_skim_build.step };
+    idl_checks[gen_checks.len + 2] = .{ .tag = " smp-skim", .suffix = "-smp-skim", .defines = zconfig.smp_skim.defines(b.allocator) catch @panic("OOM"), .kconfig = zconfig.smp_skim, .ref = ".ref/build-smp-skim", .ref_step = &ref_smp_skim_build.step };
     const test_idlgen = b.step("test-idlgen", "Check idlgen against upstream's generated syscall and invocation headers");
     for (idl_checks) |gk| {
         const run = idlgenRun(b, idlgen, gk.defines);
@@ -571,6 +603,52 @@ pub fn build(b: *std.Build) void {
             test_ref_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, ref_skim_kernel32, c.task, if (is_kwin) kwin_skim_markers else c.markers, &.{}));
             test_kernel_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, kernel_skim32, c.task, if (is_kwin) kwin_skim_markers else c.zel4_markers, &.{}));
         }
+    }
+
+    // The SMP configuration with the SKIM window, in the same steps: each SMP
+    // root task on both kernels at -smp 2, 4 and 8, and (KVM) on the Meltdown
+    // CPU at -smp 4, where the SMP kernels without the window stop; and the
+    // boot logs compared at -smp 1, 2, 4 and 8.
+    {
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.kwindow };
+        const meltdown_cpu = "Skylake-Client,+pdpe1gb,+arch-capabilities,-rdctl-no,vendor=GenuineIntel";
+        for (checks, smp_tasks) |c, task| {
+            const is_kwin = c.task == kwindow_task;
+            for (cpus) |cpu| for ([_][]const u8{ "2", "4", "8" }) |n| {
+                test_ref_skim.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_skim_kernel32, task, if (is_kwin) kwin_skim_markers else c.markers, &.{ "-smp", n }));
+                test_kernel_skim.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_smp_skim32, task, if (is_kwin) kwin_skim_markers else c.zel4_markers, &.{ "-smp", n }));
+            };
+            if (kvm) {
+                test_ref_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, ref_smp_skim_kernel32, task, if (is_kwin) kwin_skim_markers else c.markers, &.{ "-smp", "4" }));
+                test_kernel_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, kernel_smp_skim32, task, if (is_kwin) kwin_skim_markers else c.zel4_markers, &.{ "-smp", "4" }));
+            }
+        }
+        if (kvm) for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }) |k| test_kernel_skim.dependOn(qemuCheck(b, qemu_check, meltdown_cpu, kvm, k, smp.stub, &.{"yet SKIM window is *not* enabled. Please re-build with SKIM window enabled."}, &.{ "-smp", "4" }));
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| for (smp_tasks) |task| {
+            const end_marker = "Kernel entry via";
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ ref_smp_skim_kernel32, kernel_smp_skim32 }, 0..) |k, i| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("{s} smp{s} skim log {s}", .{ task.name, n, if (i == 0) "reference" else "zeL4" }));
+                run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-smp{s}-skim-{s}.log", .{ task.name, n, if (i == 0) "ref" else "zel4" }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(qemu_cpu, kvm));
+                run.addArgs(&.{ "-smp", n });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(task);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff smp{s} skim {s}", .{ n, task.name }));
+            diff.addArg(end_marker);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_bootlog_skim.dependOn(&diff.step);
+        };
     }
 
     // M8: the SMP configuration, zeL4 against the SMP reference, boot to
@@ -844,6 +922,7 @@ pub fn build(b: *std.Build) void {
     const test_races_smp = b.step("test-races-smp", "zeL4's SMP kernel: races between cores that the reference has, -smp 2, 4 and 8 (M8)");
     for ([_][]const u8{ "2", "4", "8" }) |n| {
         test_races_smp.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_smp32, smp.races.?, &.{"ZEL4-RACES-OK"}, &.{ "-smp", n }));
+        test_races_smp.dependOn(qemuCheck(b, qemu_check, qemu_cpu, kvm, kernel_smp_skim32, smp.races.?, &.{"ZEL4-RACES-OK"}, &.{ "-smp", n }));
     }
 
     // The IPC fastpath check that the reference fails, on zeL4 alone (PLAN.md,
@@ -854,6 +933,7 @@ pub fn build(b: *std.Build) void {
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_smp32, smp.regs, &.{"ZEL4-REGS-OK"}, &.{ "-smp", "4" }));
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.regs, &.{"ZEL4-REGS-OK"}, &.{}));
         test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_skim32, up.regs, &.{"ZEL4-REGS-OK"}, &.{}));
+        test_fastpath.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_smp_skim32, smp.regs, &.{"ZEL4-REGS-OK"}, &.{ "-smp", "4" }));
     }
 
     // ---- IPC benchmark ------------------------------------------------------
@@ -1060,6 +1140,33 @@ pub fn build(b: *std.Build) void {
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
         test_sel4test_smp.dependOn(&diff.step);
+    }
+    // test-sel4test-skim also has the SMP configuration's sel4test image on
+    // the SMP kernels with the SKIM window, four cores.
+    {
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_smp_skim_kernel32, kernel_smp_skim32 }, 0..) |k, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("sel4test smp skim {s}", .{if (i == 0) "reference" else "zeL4"}));
+            run.step.dependOn(&build_st_smp.step);
+            run.addArgs(&.{ "--expect", "Test suite ", "--timeout", if (kvm) "300" else "1800", "--linger-ms", "1000" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("sel4test-smp-skim-{s}.log", .{if (i == 0) "ref" else "zel4"}));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            var args = qemuArgs(qemu_cpu, kvm);
+            args[1] = "pc";
+            args[5] = "3G";
+            run.addArgs(&args);
+            run.addArgs(&.{ "-smp", "4", "-kernel" });
+            run.addFileArg(k);
+            run.addArgs(&.{ "-initrd", ".ref/sel4test/build-smp/images/sel4test-driver-image-x86_64-pc99" });
+            run.has_side_effects = true;
+        }
+        const diff = b.addRunArtifact(sel4test_diff);
+        diff.setName("sel4test-diff smp skim");
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_sel4test_skim.dependOn(&diff.step);
     }
 
     // The same for the IOMMU configuration, with QEMU's intel-iommu (M9): the
@@ -1520,6 +1627,27 @@ pub fn build(b: *std.Build) void {
                 \\
             , .{ t.title, t.title })) catch @panic("OOM");
             usb_entries.append(b.allocator, .{ .kernel = "zeL4", .title = t.title, .smp = false, .iommu = false, .suffix = "-skim", .select = b.fmt("{d}", .{top_level}), .markers = t.markers }) catch @panic("OOM");
+            top_level += 1;
+        }
+        // And the SMP configuration's, four cores, with races too.
+        _ = usb_tree.addCopyFile(kernel_smp_skim.getEmittedBin(), "boot/zel4/kernel-smp-skim");
+        usb_tree.step.dependOn(&build_st_patched_smp.step);
+        for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
+            .{ .title = "tests", .rt = smp.tests.getEmittedBin(), .markers = checks[2].zel4_markers },
+            .{ .title = "kwindow", .rt = smp.kwindow.getEmittedBin(), .markers = kwin_skim_markers },
+            .{ .title = "races", .rt = smp.races.?.getEmittedBin(), .markers = &.{"ZEL4-RACES-OK"} },
+            .{ .title = "sel4test", .rt = b.path(sel4test_patched_smp_image), .markers = sel4test_markers },
+        }) |t| {
+            _ = usb_tree.addCopyFile(t.rt, b.fmt("boot/zel4/{s}-smp-skim", .{t.title}));
+            cfg.appendSlice(b.allocator, b.fmt(
+                \\menuentry "zeL4 SKIM 4 cores: {s}" {{
+                \\    multiboot2 /boot/zel4/kernel-smp-skim console_port=0x3f8 debug_port=0x3f8 fb_console
+                \\    module2 /boot/zel4/{s}-smp-skim
+                \\    boot
+                \\}}
+                \\
+            , .{ t.title, t.title })) catch @panic("OOM");
+            usb_entries.append(b.allocator, .{ .kernel = "zeL4", .title = t.title, .smp = true, .iommu = false, .suffix = "-smp-skim", .select = b.fmt("{d}", .{top_level}), .markers = t.markers }) catch @panic("OOM");
             top_level += 1;
         }
         for (usb_groups) |g| {
@@ -2317,6 +2445,8 @@ fn configure(
 const KernelParts = struct {
     /// The SKIM window's linker layout (config.kernel_skim_window).
     skim: bool = false,
+    /// With skim: SMP too (nodeSkimScratchOffset).
+    skim_smp: bool = false,
     target: std.Build.ResolvedTarget,
     options: *std.Build.Step.Options,
     api: *std.Build.Module,
@@ -2354,7 +2484,12 @@ fn zel4Kernel(b: *std.Build, name: []const u8, optimize: std.builtin.OptimizeMod
         if (std.mem.count(u8, base, marked) != 1 or std.mem.count(u8, base, marked_end) != 1) @panic("linker.ld: SKIM markers");
         const s1 = std.mem.replaceOwned(u8, b.allocator, base, marked, "ALIGN(2M);") catch @panic("OOM");
         const s2 = std.mem.replaceOwned(u8, b.allocator, s1, marked_end, "ALIGN(2M);") catch @panic("OOM");
-        kernel.setLinkerScript(b.addWriteFiles().add("linker-skim.ld", s2));
+        // With SMP, upstream's offset from node_info to nodeSkimScratch,
+        // which the return to user mode addresses through GS.
+        const marked_smp = "/* SKIM-SMP: nodeSkimScratchOffset */";
+        if (std.mem.count(u8, s2, marked_smp) != 1) @panic("linker.ld: SKIM-SMP marker");
+        const s3 = if (parts.skim_smp) std.mem.replaceOwned(u8, b.allocator, s2, marked_smp, "nodeSkimScratchOffset = nodeSkimScratch - node_info;") catch @panic("OOM") else s2;
+        kernel.setLinkerScript(b.addWriteFiles().add(if (parts.skim_smp) "linker-smp-skim.ld" else "linker-skim.ld", s3));
     } else kernel.setLinkerScript(b.path("kernel/plat/pc99/linker.ld"));
     return kernel;
 }

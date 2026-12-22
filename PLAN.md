@@ -2340,7 +2340,7 @@ or float. Out-of-range values panic in the safe modes, as the builtins do.
 Its tests run in `zig build test`. It is for user code; the kernel does
 not import libsel4. Every `@intCast` in libsel4 and `user/` uses it.
 
-Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
+Not in M10: ACPI and PCIe (M11), MSI-X, DMA, drivers (later milestones).
 
 *Status: steps 1 and 2 done (2026-12-20), step 3 done (2026-12-21).*
 - Step 1, the typed libsel4: `sel4.caps`. `tools/idlgen --typed`
@@ -2481,6 +2481,98 @@ Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
     `_start`, an empty image (LLD only warns). In Debug the panic
     handler pulled it in. The loader refused the image, and the host
     test of the child's image fails on it too.
+
+**M11. ACPI and PCIe** (planned 2026-12-22, not started). A root task finds
+the machine's PCI functions and their registers, and hands one device's
+registers to a process. This is the first half of layer 4 in "Userspace,
+drivers and the GPU" below. It needs no kernel change.
+
+What it starts from, looked at in QEMU (`q35`, 512 MiB, `edu`, a root port
+with a `virtio-net-pci` behind it) on both kernels (2026-12-22):
+
+- The bootinfo has the RSDP (`SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP`). The
+  tables it leads to are in reserved memory, 0x1ffdf000 to 0x20000000, which
+  the root task gets as device untypeds. The RSDT is at 0x1ffe2455: tables
+  are not aligned, and may cross pages.
+- The MCFG table (60 bytes) names one ECAM window: 0xb0000000, segment 0,
+  buses 0 to 255. It too is in a device untyped (1 GiB from 0x80000000), and
+  so are all the memory BARs.
+- The device untypeds (66 of 96) are the same on both kernels, so physical
+  addresses and the PCI listing can be printed and compared. In the IOMMU
+  configuration the kernels also keep the IOMMU's registers.
+- QEMU's monitor (`info pci`) lists functions, bridges and BARs with their
+  sizes: an answer that does not come from our code.
+- An untyped has one watermark, so `mem.Objects` cannot make a frame at a
+  chosen address. `user/tests/dma.zig` does it by splitting (`deviceFrame`);
+  that is a test's helper, with fixed slots.
+
+Steps, each with its own commit:
+
+1. **Device memory** (`user/mem`). Frames, 4 KiB and 2 MiB, at a physical
+   address: the device untyped that holds it is split in halves down to the
+   frame, and the other halves are kept for later requests. A second request
+   for the same frame is an error; the owner copies the cap. Mapping a
+   physical range of any alignment, uncached for registers. Which piece to
+   split is bookkeeping, with host tests. *Check: a root task maps the RSDT
+   and the ECAM window's first page in either order, and gets errors for an
+   address in no untyped and for a frame already taken.*
+2. **ACPI tables** (`user/acpi`, written from the ACPI specification, not
+   from `kernel/plat/pc99/acpi.zig`, which is GPL). The RSDP, then the XSDT
+   where there is one, else the RSDT; checksums; a table by signature; MCFG
+   and MADT decoded. Every length and address is untrusted, as in `elf.zig`:
+   the parser works on bytes, the mapping is the caller's. *Check: host tests
+   on made-up tables (each refusal) and on QEMU's; the root task prints each
+   table's signature, address and length, the same on both kernels.*
+3. **PCIe enumeration** (`user/pci`, from the PCI specifications). Config
+   space through ECAM, a bus mapped when it is first looked at; buses found
+   through the bridges from bus 0, not by trying all 256; functions, class,
+   BARs (32-bit, 64-bit, I/O) with their sizes, capability lists with a limit
+   on their length (a device can link them in a circle). The walk is generic
+   over how config space is read, so host tests run it on made-up devices.
+   *Check: the root task's listing equals QEMU's `info pci`, by a tool
+   (`tools/pci-check`); a sample of registers read through ECAM equals the
+   same through ports 0xcf8 and 0xcfc; both kernels print the same.*
+4. **A device for a process.** A child gets one device's BAR and nothing
+   else: no config space, no I/O ports, no untypeds. It drives `edu` by
+   polling (identification, the inverted word, a factorial) and exits. *Check:
+   its answers; reading the page after the BAR is a fault its parent gets.
+   Then a stick entry that lists a real machine's functions, compared by hand
+   with Linux's `lspci -vv`.*
+
+Decisions proposed:
+
+- Libraries in the root task, not a PCI server. A server needs a protocol,
+  and the first drivers will show what it must carry.
+- The firmware's BAR addresses are kept. Moving one needs the host bridge's
+  windows, which only AML describes, and there is no AML interpreter. A BAR
+  the firmware left at 0 is reported and not used.
+- For the same reason (`_PRT` is AML) legacy INTx routing is left out:
+  interrupts will be MSI and MSI-X, in the next milestone.
+- One root task, `devices`, in `checks` with the others, so that every
+  configuration runs it. QEMU's extra devices are given only to its own runs;
+  without them step 4 says there is no `edu` and passes, and a run that has
+  one requires a second marker.
+
+What to watch for:
+
+- Sizing a BAR writes ones to it, with the function's decoding off meanwhile.
+  If that is the display, the kernel's framebuffer console has nowhere to
+  write: print nothing until it is restored. Host bridges are not sized.
+- ECAM accesses must be single loads and stores of the right width. AMD
+  documents that they must go through al, ax or eax: check this in the
+  manual for the test machine's family, and use inline assembly if so.
+- Two small BARs can share a 4 KiB page. A frame is the smallest thing that
+  can be handed over, so step 4 refuses such a BAR.
+- Real machines have more device regions, and both kernels drop untypeds past
+  230. A BAR or table in no untyped is reported, not a panic.
+- The same output on both kernels does not show that the listing is right;
+  the comparison with QEMU does. Plant bugs in the libraries: a 64-bit BAR's
+  upper half ignored, a function above 0 skipped, a size off by one bit, a
+  bridge's bus not followed, a bad checksum accepted.
+
+Not in M11: MSI and MSI-X, DMA memory and the IOMMU from userspace, bus
+mastering (cleared for the device step 4 hands over), hotplug, more than one
+PCI segment (reported), AML, and drivers.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

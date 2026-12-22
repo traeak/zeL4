@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// Host tests of pci.zig, on made-up machines and on what QEMU's devices have
+// in their registers.
+
+const std = @import("std");
+const pci = @import("pci.zig");
+const testing = std.testing;
+const Address = pci.Address;
+
+/// Functions with registers that behave as a device's: a BAR keeps only the
+/// bits of its mask, and a write that a device could take badly is counted.
+const Machine = struct {
+    devices: []Device,
+    /// Writes other than those sizing needs, or to a BAR in use.
+    bad_writes: usize = 0,
+    /// What the walk looked at.
+    reads: usize = 0,
+    broken_bus: ?u8 = null,
+
+    pub const Error = error{Broken};
+
+    const Device = struct {
+        at: Address,
+        regs: [4096]u8 = @splat(0),
+        /// Per BAR, the bits that can be set.
+        masks: [6]u32 = @splat(0),
+
+        fn set(d: *Device, comptime T: type, r: u12, v: T) void {
+            std.mem.writeInt(T, d.regs[r..][0..@sizeOf(T)], v, .little);
+        }
+        fn get(d: *const Device, comptime T: type, r: u12) T {
+            return std.mem.readInt(T, d.regs[r..][0..@sizeOf(T)], .little);
+        }
+    };
+
+    fn find(m: *Machine, a: Address) ?*Device {
+        for (m.devices) |*d| if (std.meta.eql(d.at, a)) return d;
+        return null;
+    }
+
+    pub fn read(m: *Machine, comptime T: type, a: Address, r: u12) Error!T {
+        m.reads += 1;
+        if (m.broken_bus == a.bus) return error.Broken;
+        const d = m.find(a) orelse return std.math.maxInt(T);
+        return d.get(T, r);
+    }
+
+    pub fn write(m: *Machine, comptime T: type, a: Address, r: u12, v: T) Error!void {
+        const d = m.find(a) orelse return;
+        if (T == u16 and r == 4) return d.set(u16, r, v);
+        const bars: u12 = if (d.regs[0xe] & 0x7f == 1) 2 else 6;
+        if (T != u32 or r < 0x10 or 0x10 + 4 * bars <= r or d.get(u16, 4) & 3 != 0) {
+            m.bad_writes += 1;
+            return;
+        }
+        const i = (r - 0x10) / 4;
+        d.set(u32, r, (d.get(u32, r) & ~d.masks[i]) | (v & d.masks[i]));
+    }
+};
+const Bus = pci.Bus(Machine);
+
+fn device(bus: u8, dev: u5, func: u3, id: u32, header: u8) Machine.Device {
+    var d: Machine.Device = .{ .at = .{ .bus = bus, .dev = dev, .func = func } };
+    d.set(u32, 0, id);
+    d.set(u32, 8, 0x020000_01);
+    d.regs[0xe] = header;
+    return d;
+}
+
+fn bridge(bus: u8, dev: u5, func: u3, secondary: u8, subordinate: u8, header: u8) Machine.Device {
+    var d = device(bus, dev, func, 0x5678_1234, header);
+    d.set(u32, 8, 0x060400_00);
+    d.regs[0x19] = secondary;
+    d.regs[0x1a] = subordinate;
+    return d;
+}
+
+/// A PCI Express capability of this device/port type.
+fn express(d: Machine.Device, kind: u16) Machine.Device {
+    var x = d;
+    x.set(u16, 6, 0x10);
+    x.regs[0x34] = 0x40;
+    x.set(u16, 0x40, 0x10);
+    x.set(u16, 0x42, kind << 4 | 2);
+    return x;
+}
+
+fn expectWalk(m: *Machine, want: []const [3]u8) !void {
+    var w: Bus.Walk = .init(m);
+    for (want) |a| {
+        const f = (try w.next()) orelse return error.Ended;
+        try testing.expectEqual(Address{ .bus = a[0], .dev = @intCast(a[1]), .func = @intCast(a[2]) }, f.address);
+    }
+    try testing.expectEqual(@as(?pci.Function, null), try w.next());
+    try testing.expectEqual(@as(?pci.Function, null), try w.next());
+}
+
+test "pci: the walk" {
+    var devices = [_]Machine.Device{
+        device(0, 0, 0, 0x1111_1234, 0),
+        // Not there: function 0 does not say there are others.
+        device(0, 0, 1, 0x1111_1234, 0),
+        // Three functions with gaps, the last at the end; the bit counts
+        // only in function 0.
+        device(0, 31, 0, 0x2222_1234, 0x80),
+        device(0, 31, 2, 0x2223_1234, 0),
+        device(0, 31, 7, 0x2224_1234, 0),
+        // No function 0: no device.
+        device(0, 4, 1, 0x1111_1234, 0x80),
+        // A bridge with a bridge behind it, and one after it.
+        bridge(0, 1, 0, 5, 9, 1),
+        bridge(5, 31, 0, 7, 7, 1),
+        device(7, 3, 0, 0x3333_1234, 0),
+        bridge(0, 2, 0, 0xff, 0xff, 1),
+        device(255, 31, 0, 0x4444_1234, 0),
+        // Behind no bridge.
+        device(6, 0, 0, 0x5555_1234, 0),
+    };
+    var m: Machine = .{ .devices = &devices };
+    try expectWalk(&m, &.{ .{ 0, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 2, 0 }, .{ 0, 31, 0 }, .{ 0, 31, 2 }, .{ 0, 31, 7 }, .{ 5, 31, 0 }, .{ 7, 3, 0 }, .{ 255, 31, 0 } });
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    try testing.expectEqual(pci.Function{ .address = .{ .bus = 0, .dev = 0, .func = 0 }, .vendor = 0x1234, .device = 0x1111, .revision = 1, .class = 0x020000, .header_type = 0, .bridge = null }, f);
+    try testing.expectEqual(pci.Function.Bridge{ .secondary = 5, .subordinate = 9, .followed = true }, (try w.next()).?.bridge.?);
+
+    // A bus that cannot be read is an error once; the others go on.
+    m.broken_bus = 5;
+    w = .init(&m);
+    var n: usize = 0;
+    var errors: usize = 0;
+    while (true) {
+        const f2 = w.next() catch |e| {
+            try testing.expectEqual(error.Broken, e);
+            errors += 1;
+            continue;
+        };
+        _ = f2 orelse break;
+        n += 1;
+    }
+    try testing.expectEqual([2]usize{ 7, 1 }, [2]usize{ n, errors });
+    // Nor does bus 0 bring it to a stop.
+    m.broken_bus = 0;
+    w = .init(&m);
+    try testing.expectError(error.Broken, w.next());
+    try testing.expectEqual(@as(?pci.Function, null), try w.next());
+}
+
+test "pci: bridges that lead nowhere or in a circle" {
+    var devices = [_]Machine.Device{
+        bridge(0, 1, 0, 3, 5, 1),
+        // As the firmware leaves one it did not set up.
+        bridge(0, 2, 0, 0, 0, 1),
+        // The same bus again.
+        bridge(0, 3, 0, 3, 5, 1),
+        bridge(0, 4, 0, 9, 8, 1),
+        // Back to itself, to its parent, and out of its parent's range.
+        bridge(3, 0, 0, 3, 3, 1),
+        bridge(3, 1, 0, 0, 5, 1),
+        bridge(3, 2, 0, 4, 6, 1),
+        bridge(3, 3, 0, 6, 6, 1),
+        bridge(3, 4, 0, 5, 5, 1),
+        bridge(3, 5, 0, 2, 5, 1),
+        // A CardBus bridge is not followed.
+        bridge(5, 0, 0, 6, 6, 2),
+        device(2, 0, 0, 0x1111_1234, 0),
+        device(4, 0, 0, 0x1111_1234, 0),
+        device(6, 0, 0, 0x1111_1234, 0),
+        device(9, 0, 0, 0x1111_1234, 0),
+    };
+    var m: Machine = .{ .devices = &devices };
+    try expectWalk(&m, &.{ .{ 0, 1, 0 }, .{ 0, 2, 0 }, .{ 0, 3, 0 }, .{ 0, 4, 0 }, .{ 3, 0, 0 }, .{ 3, 1, 0 }, .{ 3, 2, 0 }, .{ 3, 3, 0 }, .{ 3, 4, 0 }, .{ 3, 5, 0 }, .{ 5, 0, 0 } });
+    var w: Bus.Walk = .init(&m);
+    var followed: usize = 0;
+    while (try w.next()) |f| {
+        if (f.bridge) |b| followed += @intFromBool(b.followed);
+    }
+    try testing.expectEqual(@as(usize, 2), followed);
+}
+
+test "pci: one device on a link" {
+    // Behind a root port and a downstream port the device answers as every
+    // one; behind an upstream port (a switch's bus) and a PCI bridge they
+    // are different ones.
+    for ([_]u16{ 4, 6, 5, 7 }, [_]bool{ true, true, false, false }) |kind, link| {
+        var devices = [_]Machine.Device{
+            express(bridge(0, 1, 0, 1, 1, 1), kind),
+            device(1, 0, 0, 0x1111_1234, 0x80),
+            device(1, 0, 3, 0x1111_1234, 0),
+            device(1, 1, 0, 0x1111_1234, 0),
+        };
+        var m: Machine = .{ .devices = &devices };
+        const want = [_][3]u8{ .{ 0, 1, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 3 }, .{ 1, 1, 0 } };
+        try expectWalk(&m, want[0..if (link) 3 else 4]);
+    }
+}
+
+test "pci: BARs and their sizes" {
+    var d = device(0, 1, 0, 0x1111_1234, 0);
+    d.set(u16, 4, 0x0507);
+    d.set(u16, 6, 0xffff); // bits a write of 1 clears
+    d.masks = .{ 0xffff_f000, 0, 0xffff_0000, 0xffff_ffff, 0xffff_ffe0, 0 };
+    d.set(u32, 0x10, 0xfebf_1000);
+    d.set(u32, 0x18, 0x8000_000c);
+    d.set(u32, 0x1c, 0x0000_0012);
+    d.set(u32, 0x20, 0x0000_c041);
+    var devices = [_]Machine.Device{ d, d, d };
+    const x = &devices[1];
+    x.at.dev = 2;
+    // Ports with 16 bits, 4 GiB at 64 bits, and nothing assigned.
+    x.masks = .{ 0x0000_ff00, 0, 0, 0xffff_ffff, 0, 0 };
+    @memset(x.regs[0x10..0x28], 0);
+    x.regs[0x10] = 1;
+    x.regs[0x18] = 4;
+    x.regs[0x1c] = 1;
+    // A bridge has two.
+    const y = &devices[2];
+    y.at.dev = 3;
+    y.regs[0xe] = 1;
+    y.masks[1] = 0xffff_0000;
+    y.set(u32, 0x14, 0xe000_0000);
+    var m: Machine = .{ .devices = &devices };
+    const before = devices;
+    var out: [6]pci.Bar = undefined;
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    const Bar = pci.Bar;
+    try testing.expectEqualSlices(Bar, &.{
+        .{ .index = 0, .kind = .mem32, .address = 0xfebf_1000, .size = 0x1000 },
+        .{ .index = 2, .kind = .mem64, .prefetchable = true, .address = 0x12_8000_0000, .size = 0x1_0000 },
+        .{ .index = 4, .kind = .io, .address = 0xc040, .size = 0x20 },
+    }, try Bus.bars(&m, f, &out));
+    const g = (try w.next()).?;
+    try testing.expectEqualSlices(Bar, &.{
+        .{ .index = 0, .kind = .io, .address = 0, .size = 0x100 },
+        .{ .index = 2, .kind = .mem64, .address = 0x1_0000_0000, .size = 0x1_0000_0000 },
+    }, try Bus.bars(&m, g, &out));
+    const h = (try w.next()).?;
+    try testing.expectEqualSlices(Bar, &.{
+        .{ .index = 0, .kind = .mem32, .address = 0xfebf_1000, .size = 0x1000 },
+        .{ .index = 1, .kind = .mem32, .address = 0xe000_0000, .size = 0x1_0000 },
+    }, try Bus.bars(&m, h, &out));
+    // Everything as before, and nothing written but BARs with decoding off.
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+    for (before, devices) |b, a| try testing.expectEqualSlices(u8, &b.regs, &a.regs);
+
+    // A host bridge or an interrupt controller is left alone.
+    for ([_]u32{ 0x060000_00, 0x080020_00 }) |class| {
+        var k = f;
+        k.class = @intCast(class >> 8);
+        try testing.expectEqual(@as(usize, 0), (try Bus.bars(&m, k, &out)).len);
+    }
+
+    // Refused, and put back all the same: a hole in the mask, a reserved
+    // type, a 64-bit BAR at the end.
+    for ([_]struct { i: usize, value: u32, mask: u32 }{
+        .{ .i = 0, .value = 0, .mask = 0xffef_f000 },
+        .{ .i = 0, .value = 6, .mask = 0xffff_f000 },
+        .{ .i = 5, .value = 4, .mask = 0xffff_f000 },
+        .{ .i = 0, .value = 4, .mask = 0 },
+    }) |c| {
+        devices[0].masks = @splat(0);
+        @memset(devices[0].regs[0x10..0x28], 0);
+        devices[0].masks[c.i] = c.mask;
+        devices[0].set(u32, @intCast(0x10 + 4 * c.i), c.value);
+        const was = devices[0];
+        try testing.expectError(error.BadBar, Bus.bars(&m, f, &out));
+        try testing.expectEqualSlices(u8, &was.regs, &devices[0].regs);
+    }
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+}
+
+fn hex(comptime s: []const u8) [s.len / 2]u8 {
+    @setEvalBranchQuota(20000);
+    var out: [s.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
+    return out;
+}
+
+// Registers of QEMU's pcie-root-port, virtio-net-pci and ich9-ahci, dumped
+// with its monitor. What to expect of them is lspci's reading (lspci -F).
+const root_port = hex(
+    "361b0c000301100000000406000081000010b1fe0000000000010200c0c00000" ++
+        "60fe90fe41fd51fd00000000000000000000000054000000000000000b010200" ++
+        "0d000000361b0000114000000000000000080000104842012080000000000000" ++
+        "04063000000011007b000a00c003000000000000000000002000300000000000" ++
+        "1e00000004000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000",
+);
+const root_port_extended = hex(
+    "010082140000000000004002302046000000000000e00000a002000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "00000000000000000d0001005f00000000000000000000000000000000000000",
+);
+const virtio_net = hex(
+    "f41a411003011000010000020000000000000000000044fe0000000000000000" ++
+        "0c0020fd0000000000000000f41a0011000040fedc000000000000000b010000" ++
+        "1000020020800010000000001104000000001100000000000000000000000000" ++
+        "0000000000003000000000000000000000000000000000000000000001400300" ++
+        "00000000097c1001040000000000000000100000098410030400000000100000" ++
+        "001000000994100404000000002000000010000009a414020400000000300000" ++
+        "001000000400000009b414050000000000000000000000000000000011c80300" ++
+        "0100000001080000000000000000000000000000000000000000000000000000",
+);
+const ahci = hex(
+    "8680222907011000020106010000800000000000000000000000000000000000" ++
+        "41d000000030b1fe00000000f41a00110000000080000000000000000a010000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "05a8800000000000000000000000000040000000000000000000000000000000" ++
+        "0000000000000000120010004800000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000",
+);
+
+fn expectCaps(m: *Machine, f: pci.Function, want: []const [2]u8) !void {
+    var it = try Bus.capabilities(m, f);
+    for (want) |c| try testing.expectEqual(@as(?Bus.Capabilities.Entry, .{ .at = c[0], .id = c[1] }), try it.next());
+    try testing.expectEqual(@as(?Bus.Capabilities.Entry, null), try it.next());
+}
+
+test "pci: QEMU's devices" {
+    var devices = [_]Machine.Device{
+        .{ .at = .{ .bus = 0, .dev = 2, .func = 0 } },
+        .{ .at = .{ .bus = 1, .dev = 0, .func = 0 } },
+        .{ .at = .{ .bus = 0, .dev = 31, .func = 2 } },
+        device(0, 31, 0, 0x2918_8086, 0x80),
+    };
+    devices[0].regs[0..256].* = root_port;
+    devices[0].regs[256..][0..root_port_extended.len].* = root_port_extended;
+    devices[1].regs[0..256].* = virtio_net;
+    devices[2].regs[0..256].* = ahci;
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const rp = (try w.next()).?;
+    try testing.expectEqual(@as(u24, 0x060400), rp.class);
+    try testing.expectEqual(pci.Function.Bridge{ .secondary = 1, .subordinate = 2, .followed = true }, rp.bridge.?);
+    try expectCaps(&m, rp, &.{ .{ 0x54, 0x10 }, .{ 0x48, 0x11 }, .{ 0x40, 0x0d } });
+    var ext = Bus.extendedCapabilities(&m, rp);
+    const Ext = Bus.ExtendedCapabilities.Entry;
+    try testing.expectEqual(@as(?Ext, .{ .at = 0x100, .id = 1, .version = 2 }), try ext.next());
+    try testing.expectEqual(@as(?Ext, .{ .at = 0x148, .id = 0xd, .version = 1 }), try ext.next());
+    try testing.expectEqual(@as(?Ext, null), try ext.next());
+
+    _ = try w.next();
+    const sata = (try w.next()).?;
+    try testing.expectEqual([2]u16{ 0x8086, 0x2922 }, [2]u16{ sata.vendor, sata.device });
+    try expectCaps(&m, sata, &.{ .{ 0x80, 0x05 }, .{ 0xa8, 0x12 } });
+
+    const net = (try w.next()).?;
+    try testing.expectEqual([2]u16{ 0x1af4, 0x1041 }, [2]u16{ net.vendor, net.device });
+    try expectCaps(&m, net, &.{ .{ 0xdc, 0x11 }, .{ 0xc8, 9 }, .{ 0xb4, 9 }, .{ 0xa4, 9 }, .{ 0x94, 9 }, .{ 0x84, 9 }, .{ 0x7c, 1 }, .{ 0x40, 0x10 } });
+    try testing.expectEqual(@as(?u8, 0xdc), try Bus.findCapability(&m, net, pci.cap.msix));
+    try testing.expectEqual(@as(?u8, null), try Bus.findCapability(&m, net, pci.cap.msi));
+    var none = Bus.extendedCapabilities(&m, net);
+    try testing.expectEqual(@as(?Ext, null), try none.next());
+}
+
+test "pci: broken capability lists" {
+    var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+    const d = &devices[0];
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    // The pointer counts only with the status bit.
+    d.regs[0x34] = 0x43;
+    d.set(u16, 0x40, 0x5201);
+    d.set(u16, 0x50, 0x4005);
+    try expectCaps(&m, f, &.{});
+    // Two entries in a circle. Two low bits are not part of a pointer.
+    d.set(u16, 6, 0x10);
+    var it = try Bus.capabilities(&m, f);
+    for (0..48) |i| try testing.expectEqual(@as(u8, if (i % 2 == 0) 0x40 else 0x50), (try it.next()).?.at);
+    try testing.expectError(error.Endless, it.next());
+    try testing.expectEqual(@as(?Bus.Capabilities.Entry, null), try it.next());
+    try testing.expectError(error.Endless, Bus.findCapability(&m, f, 0x10));
+    // Into the header.
+    d.set(u16, 0x50, 0x3c05);
+    it = try Bus.capabilities(&m, f);
+    _ = try it.next();
+    _ = try it.next();
+    try testing.expectError(error.BadPointer, it.next());
+    try testing.expectEqual(@as(?Bus.Capabilities.Entry, null), try it.next());
+
+    d.set(u32, 0x100, 0x1001_0001);
+    var ext = Bus.extendedCapabilities(&m, f);
+    for (0..480) |_| _ = (try ext.next()).?;
+    try testing.expectError(error.Endless, ext.next());
+    d.set(u32, 0x100, 0x0ff1_0001);
+    ext = Bus.extendedCapabilities(&m, f);
+    _ = try ext.next();
+    try testing.expectError(error.BadPointer, ext.next());
+}
+
+/// Memory for the registers of the buses first to last.
+const Window = struct {
+    memory: []u8,
+    base: u64,
+    maps: *std.ArrayList([2]u64),
+    pub const Error = error{NoMemory};
+    pub fn map(w: Window, paddr: u64, len: u64) Window.Error![*]volatile u8 {
+        w.maps.appendBounded(.{ paddr, len }) catch return error.NoMemory;
+        if (paddr < w.base or w.memory.len < paddr - w.base + len) return error.NoMemory;
+        return w.memory.ptr + (paddr - w.base);
+    }
+};
+
+test "pci: registers in memory" {
+    // Buses 3 to 6: half a pair at each end.
+    const memory = try testing.allocator.alloc(u8, 4 << 20);
+    defer testing.allocator.free(memory);
+    @memset(memory, 0);
+    var room: [8][2]u64 = undefined;
+    var maps: std.ArrayList([2]u64) = .initBuffer(&room);
+    const base = 0xe000_0000;
+    var e: pci.Ecam(Window) = .{
+        .mapper = .{ .memory = memory, .base = base + (3 << 20), .maps = &maps },
+        .base = base,
+        .first_bus = 3,
+        .last_bus = 6,
+    };
+    try testing.expectError(error.NoSuchBus, e.read(u32, .{ .bus = 2, .dev = 0, .func = 0 }, 0));
+    try testing.expectError(error.NoSuchBus, e.read(u32, .{ .bus = 7, .dev = 0, .func = 0 }, 0));
+    for (3..7) |bus| {
+        const a: Address = .{ .bus = @intCast(bus), .dev = 17, .func = 5 };
+        const at = (bus - 3 << 20) + (17 << 15) + (5 << 12) + 0xabc;
+        std.mem.writeInt(u32, memory[at..][0..4], 0x1234_5670 + @as(u32, @intCast(bus)), .little);
+        try testing.expectEqual(0x1234_5670 + @as(u32, @intCast(bus)), try e.read(u32, a, 0xabc));
+        try testing.expectEqual(@as(u16, 0x1234), try e.read(u16, a, 0xabe));
+        try testing.expectEqual(@as(u8, 0x56), try e.read(u8, a, 0xabd));
+        try e.write(u8, a, 0xabf, 0xa1);
+        try e.write(u16, a, 0xabc, 0xb2b3);
+        try testing.expectEqual(@as(u32, 0xa134_b2b3), std.mem.readInt(u32, memory[at..][0..4], .little));
+        try e.write(u32, a, 0xabc, 0);
+        try testing.expect(std.mem.allEqual(u8, memory, 0));
+    }
+    try testing.expectEqualSlices([2]u64, &.{
+        .{ base + (3 << 20), 1 << 20 },
+        .{ base + (4 << 20), 2 << 20 },
+        .{ base + (6 << 20), 1 << 20 },
+    }, maps.items);
+}
+
+test "pci: no registers make it panic" {
+    var prng: std.Random.DefaultPrng = .init(12);
+    const rand = prng.random();
+    for (0..3000) |_| {
+        var devices: [12]Machine.Device = undefined;
+        for (&devices) |*d| {
+            d.* = .{ .at = .{ .bus = rand.uintLessThan(u8, 4), .dev = rand.uintLessThan(u5, 3), .func = rand.uintLessThan(u3, 3) } };
+            rand.bytes(d.regs[0..512]);
+            for (&d.masks) |*x| x.* = if (rand.boolean()) rand.int(u32) else ~@as(u32, 0) << rand.int(u5);
+            if (rand.boolean()) d.regs[0xe] = rand.uintLessThan(u8, 2) | 0x80;
+            d.regs[0x19] = rand.uintLessThan(u8, 5);
+            d.regs[0x1a] = rand.uintLessThan(u8, 5);
+        }
+        var m: Machine = .{ .devices = &devices };
+        var w: Bus.Walk = .init(&m);
+        var n: usize = 0;
+        while (try w.next()) |f| {
+            n += 1;
+            var out: [6]pci.Bar = undefined;
+            _ = Bus.bars(&m, f, &out) catch {};
+            var it = try Bus.capabilities(&m, f);
+            while (it.next() catch null) |_| {}
+            var ext = Bus.extendedCapabilities(&m, f);
+            while (ext.next() catch null) |_| {}
+        }
+        try testing.expect(n <= devices.len);
+        try testing.expectEqual(@as(usize, 0), m.bad_writes);
+    }
+}

@@ -2574,7 +2574,7 @@ Not in M11: MSI and MSI-X, DMA memory and the IOMMU from userspace, bus
 mastering (cleared for the device step 4 hands over), hotplug, more than one
 PCI segment (reported), AML, and drivers.
 
-*Status: steps 1 and 2 done (2026-12-22).*
+*Status: steps 1 to 3 done (2026-12-22).*
 - Step 1, device memory: `mem.Device`, on `user/mem/device.zig`.
   - `device.zig` keeps a list of pieces of device memory, each an untyped
     or a frame, that together are always all of it. A frame at an address is
@@ -2635,6 +2635,48 @@ PCI segment (reported), AML, and drivers.
   - Not tested: a real machine's tables (step 4's stick entry), more than one
     PCI segment (printed, only segment 0 is used), x2APIC entries from
     firmware (made-up ones only).
+- Step 3, PCI functions: `user/pci/pci.zig`, from the specifications.
+  - Three parts, generic over how registers are read (a `Config`): the walk
+    from bus 0 through the bridges, BARs with their sizes, and the two
+    capability lists. `Ecam` is the `Config` for registers in memory. It maps
+    buses in pairs when first looked at: a pair is one 2 MiB frame, where a
+    single bus takes 256 small ones.
+  - AMD does require ECAM accesses to be a mov to or from al, ax or eax, on
+    uncacheable memory, within an aligned doubleword (Open-Source Register
+    Reference for family 17h, 56255, 2.1.4.1). All of them are, on any CPU,
+    in inline assembly.
+  - A bridge is followed only if its secondary bus is above its own, within
+    the parent bridge's range, and new. Behind a root or downstream port only
+    device 0 is looked at: a link has one, and some devices answer as all 32.
+    A bus that cannot be mapped is an error once, and the walk goes on.
+  - Sizing turns the function's decoding off with a 16-bit write (the status
+    register beside it clears bits written as 1) and puts everything back
+    also when a BAR is refused. Host bridges and interrupt controllers are
+    not sized. Expansion ROMs are not listed.
+  - `user/devices` lists the functions, then goes through them again by ports
+    0xcf8 and 0xcfc: the same functions, and the same 64 bytes of header but
+    for the status. Its checks of taken frames moved to the window's last 32
+    buses, out of the walk's way.
+  - `tools/pci-check` compares the list with QEMU's `info pci`, which
+    `qemu-check --monitor` asks for after the root task has ended: IDs, buses,
+    and each BAR's type, address and size, and so also that sizing put them
+    back and left them enabled. `test-pci` does it on both kernels on the
+    plain machine (5 functions) and on one with a device behind a PCI bridge
+    and behind a switch's ports (15); `test-pci-grub` the latter under OVMF,
+    which puts 64-bit BARs above 4 GiB.
+  - `info pci` has no capabilities. Those are checked by host tests on
+    registers dumped from QEMU's devices, against what `lspci -F` reads in
+    the same bytes.
+  - Planted, 38 bugs in the library against the host tests, all caught in the
+    end: two only after the tests were extended (a bridge back to a lower
+    bus, a pointer's low bits). Six more against `pci-check` and two against
+    the comparison with the ports: caught. A line printed while the display
+    is being sized is lost from the screen, and `test-fbcon-grub` finds it in
+    the one mode tall enough to still show it. The tests found one real bug,
+    a panic on a 64-bit BAR that no bit can be set in.
+  - Not covered: buses of a second host bridge, as some workstations and
+    servers have (only AML tells of them), functions above 7 (ARI), CardBus,
+    and devices in use while they are sized.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

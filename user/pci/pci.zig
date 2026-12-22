@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//
+// PCI configuration space (M11 step 3), written from the PCI Local Bus, PCI
+// Express Base and PCI-to-PCI Bridge specifications: the functions a machine
+// has, found through its bridges, their BARs with sizes, and their
+// capability lists.
+//
+// What the registers hold is the devices' and the firmware's: bus numbers
+// and list pointers are checked, and no loop can go on for ever.
+//
+// Everything reaches the registers through a Config, a type with
+//     const Error
+//     fn read(self: *Config, comptime T: type, a: Address, reg: u12) Error!T
+//     fn write(self: *Config, comptime T: type, a: Address, reg: u12, v: T) Error!void
+// for T u8, u16 and u32, reg a multiple of T's size. Ecam is one, for the
+// memory-mapped registers. Has host tests.
+
+const std = @import("std");
+
+pub const Address = struct {
+    bus: u8,
+    dev: u5,
+    func: u3,
+
+    /// Where the function's registers are, from those of bus 0.
+    pub fn offset(a: Address) u64 {
+        return @as(u64, a.bus) << 20 | @as(u64, a.dev) << 15 | @as(u64, a.func) << 12;
+    }
+};
+
+/// Registers of the common header.
+pub const reg = struct {
+    pub const id = 0x00;
+    pub const command = 0x04;
+    pub const status = 0x06;
+    pub const class = 0x08; // and the revision, in the low byte
+    pub const header_type = 0x0e;
+    pub const bar0 = 0x10;
+    pub const secondary_bus = 0x19;
+    pub const subordinate_bus = 0x1a;
+    pub const capabilities = 0x34;
+    pub const extended_capabilities = 0x100;
+};
+
+pub const command = struct {
+    pub const io: u16 = 1 << 0;
+    pub const memory: u16 = 1 << 1;
+    pub const bus_master: u16 = 1 << 2;
+};
+
+pub const cap = struct {
+    pub const msi = 0x05;
+    pub const pci_express = 0x10;
+    pub const msix = 0x11;
+};
+
+/// Configuration space in memory. Mapper is a type with
+///     const Error
+///     fn map(self, paddr: u64, len: u64) Error![*]volatile u8
+/// which maps registers, uncached and writable, for good.
+///
+/// Buses are mapped when they are first looked at, two at a time where the
+/// window has both: that is 2 MiB, one large frame, where one bus takes 256
+/// small ones.
+pub fn Ecam(comptime Mapper: type) type {
+    return struct {
+        const Self = @This();
+        pub const Error = Mapper.Error || error{
+            /// The window does not have this bus.
+            NoSuchBus,
+        };
+
+        mapper: Mapper,
+        /// Where bus 0's registers are or would be.
+        base: u64,
+        first_bus: u8,
+        last_bus: u8,
+        pairs: [128]?[*]volatile u8 = @splat(null),
+
+        fn registers(self: *Self, a: Address) Self.Error![*]volatile u8 {
+            if (a.bus < self.first_bus or self.last_bus < a.bus) return error.NoSuchBus;
+            const first = @max(a.bus & ~@as(u8, 1), self.first_bus);
+            const last = @min(a.bus | 1, self.last_bus);
+            const p = &self.pairs[a.bus >> 1];
+            const at = Address{ .bus = first, .dev = 0, .func = 0 };
+            if (p.* == null) p.* = try self.mapper.map(self.base + at.offset(), (@as(u64, last - first) + 1) << 20);
+            return p.*.? + (a.offset() - at.offset());
+        }
+
+        // AMD requires of these accesses that they are a mov to or from al,
+        // ax or eax, on uncacheable memory, within an aligned doubleword
+        // ("MMIO Configuration Coding Requirements", 2.1.4.1 in the
+        // Open-Source Register Reference for family 17h, 56255).
+
+        pub fn read(self: *Self, comptime T: type, a: Address, r: u12) Self.Error!T {
+            std.debug.assert(r % @sizeOf(T) == 0);
+            const p = try self.registers(a) + r;
+            return switch (T) {
+                u8 => asm volatile ("movb (%%rdx), %%al"
+                    : [v] "={al}" (-> u8),
+                    : [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                u16 => asm volatile ("movw (%%rdx), %%ax"
+                    : [v] "={ax}" (-> u16),
+                    : [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                u32 => asm volatile ("movl (%%rdx), %%eax"
+                    : [v] "={eax}" (-> u32),
+                    : [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                else => comptime unreachable,
+            };
+        }
+
+        pub fn write(self: *Self, comptime T: type, a: Address, r: u12, v: T) Self.Error!void {
+            std.debug.assert(r % @sizeOf(T) == 0);
+            const p = try self.registers(a) + r;
+            switch (T) {
+                u8 => asm volatile ("movb %%al, (%%rdx)"
+                    :
+                    : [v] "{al}" (v),
+                      [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                u16 => asm volatile ("movw %%ax, (%%rdx)"
+                    :
+                    : [v] "{ax}" (v),
+                      [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                u32 => asm volatile ("movl %%eax, (%%rdx)"
+                    :
+                    : [v] "{eax}" (v),
+                      [p] "{rdx}" (p),
+                    : .{ .memory = true }),
+                else => comptime unreachable,
+            }
+        }
+    };
+}
+
+pub const Function = struct {
+    address: Address,
+    vendor: u16,
+    device: u16,
+    revision: u8,
+    /// Class, subclass and programming interface.
+    class: u24,
+    /// Without the multifunction bit: 0 a device, 1 a PCI bridge, 2 CardBus.
+    header_type: u7,
+    bridge: ?Bridge,
+
+    pub const Bridge = struct {
+        secondary: u8,
+        subordinate: u8,
+        /// The bus behind it is part of the walk: its number is above the
+        /// bridge's own, within the parent bridge's, and not another's.
+        followed: bool,
+    };
+
+    /// Whether its BARs may be sized, for which it must stop answering at
+    /// them for a moment. Not host bridges, nor interrupt controllers: what
+    /// they answer for is the machine's, and the kernel's.
+    pub fn sizeable(f: Function) bool {
+        return switch (f.class >> 8) {
+            0x0600, 0x0800 => false,
+            else => true,
+        };
+    }
+};
+
+pub const BarError = error{
+    /// A BAR of a reserved type, a 64-bit one without room for its upper
+    /// half, or a size that is not a power of two.
+    BadBar,
+};
+
+pub const Bar = struct {
+    index: u3,
+    kind: enum { io, mem32, mem64 },
+    prefetchable: bool = false,
+    /// 0 if the firmware gave it none.
+    address: u64,
+    size: u64,
+};
+
+pub const CapError = error{
+    /// A pointer into the header.
+    BadPointer,
+    /// More entries than fit: the list goes in a circle.
+    Endless,
+};
+
+/// The walk, sizes and lists, over one Config.
+pub fn Bus(comptime Config: type) type {
+    return struct {
+        pub const Capabilities = struct {
+            config: *Config,
+            address: Address,
+            at: u8,
+            // 192 bytes behind the header, 4 at least for each.
+            left: u8 = 48,
+
+            pub const Entry = struct { id: u8, at: u8 };
+
+            /// The next entry, or null at the end. After an error the list
+            /// is over.
+            pub fn next(it: *Capabilities) (Config.Error || CapError)!?Entry {
+                const at = it.at;
+                if (at == 0) return null;
+                it.at = 0;
+                if (at < 0x40) return error.BadPointer;
+                if (it.left == 0) return error.Endless;
+                it.left -= 1;
+                const h = try it.config.read(u16, it.address, at);
+                // The low two bits are reserved.
+                it.at = @intCast(h >> 8 & 0xfc);
+                return .{ .id = @truncate(h), .at = at };
+            }
+        };
+
+        /// The function's capability list; empty if it says it has none, or
+        /// has a header we do not know.
+        pub fn capabilities(config: *Config, f: Function) Config.Error!Capabilities {
+            const has = try config.read(u16, f.address, reg.status) & 1 << 4 != 0 and f.header_type < 2;
+            return .{
+                .config = config,
+                .address = f.address,
+                .at = if (has) try config.read(u8, f.address, reg.capabilities) & 0xfc else 0,
+            };
+        }
+
+        /// Where the first capability with this ID is, or null.
+        pub fn findCapability(config: *Config, f: Function, id: u8) (Config.Error || CapError)!?u8 {
+            var it = try capabilities(config, f);
+            while (try it.next()) |c| if (c.id == id) return c.at;
+            return null;
+        }
+
+        pub const ExtendedCapabilities = struct {
+            config: *Config,
+            address: Address,
+            at: u12 = reg.extended_capabilities,
+            // 3840 bytes, 8 at least for each.
+            left: u16 = 480,
+
+            pub const Entry = struct { id: u16, version: u4, at: u12 };
+
+            pub fn next(it: *ExtendedCapabilities) (Config.Error || CapError)!?Entry {
+                const at = it.at;
+                if (at == 0) return null;
+                it.at = 0;
+                if (at < reg.extended_capabilities) return error.BadPointer;
+                if (it.left == 0) return error.Endless;
+                it.left -= 1;
+                const h = try it.config.read(u32, it.address, at);
+                // None: zeros, or ones where nothing answers.
+                if (h == 0 or h == 0xffff_ffff) return null;
+                it.at = @intCast(h >> 20 & 0xffc);
+                return .{ .id = @truncate(h), .version = @truncate(h >> 16), .at = at };
+            }
+        };
+
+        /// Only for a function with the PCI Express capability: others have
+        /// no registers there.
+        pub fn extendedCapabilities(config: *Config, f: Function) ExtendedCapabilities {
+            return .{ .config = config, .address = f.address };
+        }
+
+        /// The BARs the function has, with their sizes. A BAR is sized by
+        /// writing ones to it: meanwhile the function answers at no address.
+        /// If it is the display the kernel prints on, or a serial port, then
+        /// nothing may be printed until this returns, and nobody else may be
+        /// using the device. None for a function that is not sizeable.
+        pub fn bars(config: *Config, f: Function, out: *[6]Bar) (Config.Error || BarError)![]Bar {
+            const count: u8 = switch (f.header_type) {
+                0 => 6,
+                1 => 2,
+                else => 0,
+            };
+            if (!f.sizeable()) return out[0..0];
+            // 16 bits: the status register beside it clears bits written as 1.
+            const old = try config.read(u16, f.address, reg.command);
+            try config.write(u16, f.address, reg.command, old & ~(command.io | command.memory));
+            const n = size(config, f, count, out);
+            try config.write(u16, f.address, reg.command, old);
+            return out[0..try n];
+        }
+
+        fn size(config: *Config, f: Function, count: u8, out: *[6]Bar) (Config.Error || BarError)!usize {
+            var n: usize = 0;
+            var i: u8 = 0;
+            while (i < count) : (i += 1) {
+                const low = try probe(config, f, i);
+                // No bit can be set: not there.
+                if (low.mask == 0) continue;
+                var bar: Bar = .{ .index = @intCast(i), .kind = .io, .address = 0, .size = 0 };
+                if (low.mask & 1 != 0) {
+                    bar.address = low.value & ~@as(u32, 3);
+                    // The upper half may be fixed at 0, ports having 16 bits.
+                    const upper: u32 = if (low.mask >> 16 == 0) 0xffff_0000 else 0;
+                    bar.size = ~(low.mask & ~@as(u32, 3) | upper) +% 1;
+                } else {
+                    bar.prefetchable = low.mask & 1 << 3 != 0;
+                    const value = low.value & ~@as(u32, 0xf);
+                    const mask = low.mask & ~@as(u32, 0xf);
+                    switch (low.mask >> 1 & 3) {
+                        // 1 was "below 1 MiB", 32 bits as well.
+                        0, 1 => {
+                            bar.kind = .mem32;
+                            bar.address = value;
+                            bar.size = ~mask +% 1;
+                        },
+                        2 => {
+                            i += 1;
+                            if (i == count) return error.BadBar;
+                            const high = try probe(config, f, i);
+                            bar.kind = .mem64;
+                            bar.address = @as(u64, high.value) << 32 | value;
+                            bar.size = ~(@as(u64, high.mask) << 32 | mask) +% 1;
+                        },
+                        else => return error.BadBar,
+                    }
+                }
+                // 0 is a 64-bit BAR with only its type bits.
+                if (bar.size == 0 or !std.math.isPowerOfTwo(bar.size)) return error.BadBar;
+                out[n] = bar;
+                n += 1;
+            }
+            return n;
+        }
+
+        /// What a BAR register holds, and what it holds after ones are
+        /// written: its fixed bits, and ones where an address can be set.
+        fn probe(config: *Config, f: Function, i: u8) Config.Error!struct { value: u32, mask: u32 } {
+            const r = reg.bar0 + 4 * @as(u12, i);
+            const value = try config.read(u32, f.address, r);
+            try config.write(u32, f.address, r, 0xffff_ffff);
+            const mask = try config.read(u32, f.address, r);
+            try config.write(u32, f.address, r, value);
+            return .{ .value = value, .mask = mask };
+        }
+
+        /// The functions, bus by bus from bus 0. Buses are found through the
+        /// bridges; those of a second host bridge, which only AML tells of,
+        /// are not.
+        pub const Walk = struct {
+            config: *Config,
+            bus: ?u8 = null,
+            dev: u6 = 0,
+            func: u3 = 0,
+            multifunction: bool = false,
+            /// Buses to go to yet, and all there have been.
+            pending: std.StaticBitSet(256),
+            seen: std.StaticBitSet(256),
+            /// Buses that are a link, with nothing but device 0 on it.
+            links: std.StaticBitSet(256) = .empty,
+            /// The last bus behind the bridge that a bus is behind.
+            limit: [256]u8 = @splat(255),
+
+            pub fn init(config: *Config) Walk {
+                var first: std.StaticBitSet(256) = .empty;
+                first.set(0);
+                return .{ .config = config, .pending = first, .seen = first };
+            }
+
+            /// The next function, or null at the end. After an error the
+            /// walk goes on, with the next bus.
+            pub fn next(w: *Walk) Config.Error!?Function {
+                while (true) {
+                    const bus = w.bus orelse {
+                        w.bus = @intCast(w.pending.findFirstSet() orelse return null);
+                        w.pending.unset(w.bus.?);
+                        w.dev = 0;
+                        w.func = 0;
+                        continue;
+                    };
+                    if (w.dev == @as(u6, if (w.links.isSet(bus)) 1 else 32)) {
+                        w.bus = null;
+                        continue;
+                    }
+                    const a: Address = .{ .bus = bus, .dev = @intCast(w.dev), .func = w.func };
+                    errdefer w.bus = null;
+                    const id = try w.config.read(u32, a, reg.id);
+                    const there = id & 0xffff != 0xffff;
+                    const header: u8 = if (there) try w.config.read(u8, a, reg.header_type) else 0;
+                    // Function 0 says whether there are others.
+                    if (a.func == 0) w.multifunction = there and header & 0x80 != 0;
+                    if (w.multifunction and a.func != 7) {
+                        w.func += 1;
+                    } else {
+                        w.func = 0;
+                        w.dev += 1;
+                    }
+                    if (!there) continue;
+                    return try w.function(a, id, @truncate(header));
+                }
+            }
+
+            fn function(w: *Walk, a: Address, id: u32, header_type: u7) Config.Error!Function {
+                const class = try w.config.read(u32, a, reg.class);
+                var f: Function = .{
+                    .address = a,
+                    .vendor = @truncate(id),
+                    .device = @intCast(id >> 16),
+                    .revision = @truncate(class),
+                    .class = @intCast(class >> 8),
+                    .header_type = header_type,
+                    .bridge = null,
+                };
+                if (header_type != 1) return f;
+                const secondary = try w.config.read(u8, a, reg.secondary_bus);
+                const subordinate = try w.config.read(u8, a, reg.subordinate_bus);
+                const good = a.bus < secondary and secondary <= subordinate and
+                    subordinate <= w.limit[a.bus] and !w.seen.isSet(secondary);
+                f.bridge = .{ .secondary = secondary, .subordinate = subordinate, .followed = good };
+                if (good) {
+                    w.seen.set(secondary);
+                    w.pending.set(secondary);
+                    w.limit[secondary] = subordinate;
+                    if (try leadsToLink(w.config, f)) w.links.set(secondary);
+                }
+                return f;
+            }
+
+            /// Whether the bridge is a PCI Express root or downstream port.
+            /// The other end of its link is device 0, and some answer as
+            /// every device.
+            fn leadsToLink(config: *Config, f: Function) Config.Error!bool {
+                const at = findCapability(config, f, cap.pci_express) catch |e| switch (e) {
+                    error.BadPointer, error.Endless => return false,
+                    else => |x| return x,
+                } orelse return false;
+                const kind = try config.read(u16, f.address, @as(u12, at) + 2) >> 4 & 0xf;
+                return kind == 4 or kind == 6;
+            }
+        };
+    };
+}
+
+test {
+    _ = @import("host_test.zig");
+}

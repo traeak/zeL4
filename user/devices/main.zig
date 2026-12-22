@@ -8,6 +8,9 @@
 //   Step 2, ACPI (user/acpi): from the RSDP in the bootinfo it lists the
 //   tables, and the interrupt controllers and configuration space they
 //   describe.
+//   Step 3, PCI (user/pci): it lists the functions behind every bridge, with
+//   their BARs and capabilities, and goes through them again by I/O ports.
+//   tools/pci-check reads the list.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // Marker ZEL4-DEVICES-OK.
@@ -18,6 +21,7 @@ const cast = sel4.cast;
 const rt = @import("rt");
 const mem = @import("mem");
 const acpi = @import("acpi");
+const pci = @import("pci");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -123,9 +127,111 @@ fn reg32(p: [*]volatile u8) u32 {
     return @as(*volatile u32, @ptrCast(@alignCast(p))).*;
 }
 
-/// Configuration space through ports 0xcf8 and 0xcfc.
-fn portRead(ports: caps.X86_IOPort, bus: u32, dev: u32, reg: u32) u32 {
-    ports.out32(0xcf8, 0x80000000 | bus << 16 | dev << 11 | reg) catch |e| fail("out32: {s}", .{@errorName(e)});
+const PciMapper = struct {
+    dev: *mem.Device,
+    pub const Error = mem.Device.Error;
+    pub fn map(m: PciMapper, paddr: u64, len: u64) mem.Device.Error![*]volatile u8 {
+        return m.dev.map(paddr, len, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+    }
+};
+const Ecam = pci.Ecam(PciMapper);
+
+/// Configuration space through ports 0xcf8 and 0xcfc: a pci.Bus Config that
+/// can only read, and only the first 256 bytes.
+const PortConfig = struct {
+    ports: caps.X86_IOPort,
+    pub const Error = error{};
+    pub fn read(c: *PortConfig, comptime T: type, a: pci.Address, r: u12) PortConfig.Error!T {
+        const v = portRead(c.ports, a.bus, @as(u32, a.dev) << 3 | a.func, r & 0xfc);
+        return @truncate(v >> @intCast(8 * (r & 3)));
+    }
+};
+
+/// List the PCI functions; returns how many.
+fn listPci(config: *Ecam) !usize {
+    const Bus = pci.Bus(Ecam);
+    var n: usize = 0;
+    var walk: Bus.Walk = .init(config);
+    while (true) {
+        const f = walk.next() catch |e| {
+            fail("a bus: error.{s}", .{@errorName(e)});
+            continue;
+        } orelse return n;
+        n += 1;
+        // Nothing may be printed while this one sizes the display's.
+        var room: [6]pci.Bar = undefined;
+        const bars = Bus.bars(config, f, &room);
+        const a = f.address;
+        print("{x:0>2}:{x:0>2}.{d} {x:0>4}:{x:0>4} class {x:0>6} revision {x:0>2}\n", .{ a.bus, a.dev, a.func, f.vendor, f.device, f.class, f.revision });
+        if (f.bridge) |b| print("  bridge to buses {d} to {d}{s}\n", .{ b.secondary, b.subordinate, if (b.followed) "" else ", not followed" });
+        if (bars) |list| {
+            for (list) |b| print("  BAR {d}: {s}{s} at 0x{x}, size 0x{x}\n", .{
+                b.index,
+                switch (b.kind) {
+                    .io => "I/O ports",
+                    .mem32 => "32-bit memory",
+                    .mem64 => "64-bit memory",
+                },
+                if (b.prefetchable) ", prefetchable," else "",
+                b.address,
+                b.size,
+            });
+        } else |e| print("  BARs: error.{s}\n", .{@errorName(e)});
+        var express = false;
+        var it = try Bus.capabilities(config, f);
+        var some = false;
+        while (it.next() catch |e| {
+            print("  capabilities: error.{s}\n", .{@errorName(e)});
+            continue;
+        }) |c| {
+            print("{s} 0x{x:0>2} at 0x{x}", .{ if (some) "," else "  capabilities", c.id, c.at });
+            some = true;
+            if (c.id == pci.cap.pci_express) express = true;
+        }
+        if (some) print("\n", .{});
+        if (!express) continue;
+        some = false;
+        var ext = Bus.extendedCapabilities(config, f);
+        while (ext.next() catch |e| {
+            print("  extended capabilities: error.{s}\n", .{@errorName(e)});
+            continue;
+        }) |c| {
+            print("{s} 0x{x:0>4} at 0x{x}", .{ if (some) "," else "  extended", c.id, c.at });
+            some = true;
+        }
+        if (some) print("\n", .{});
+    }
+}
+
+/// The same functions by both ways, in the same order, with the same
+/// headers but for the status register.
+fn compareWithPorts(config: *Ecam, ports: caps.X86_IOPort) !usize {
+    var by_port: PortConfig = .{ .ports = ports };
+    var walk: pci.Bus(Ecam).Walk = .init(config);
+    var other: pci.Bus(PortConfig).Walk = .init(&by_port);
+    var same: usize = 0;
+    while (true) {
+        const f = try walk.next();
+        const g = try other.next();
+        if (!std.meta.eql(f, g)) {
+            fail("the ports have another function here", .{});
+            return same;
+        }
+        const a = (f orelse return same).address;
+        for (0..16) |i| {
+            const r: u12 = @intCast(4 * i);
+            const mask: u32 = if (r == pci.reg.command) 0xffff else 0xffff_ffff;
+            const x = try config.read(u32, a, r) & mask;
+            const y = try by_port.read(u32, a, r) & mask;
+            if (x != y) fail("{x:0>2}:{x:0>2}.{d} register 0x{x}: 0x{x}, by port 0x{x}", .{ a.bus, a.dev, a.func, r, x, y });
+        }
+        same += 1;
+    }
+}
+
+/// `devfn` is 8 times the device and the function.
+fn portRead(ports: caps.X86_IOPort, bus: u32, devfn: u32, reg: u32) u32 {
+    ports.out32(0xcf8, 0x80000000 | bus << 16 | devfn << 8 | reg) catch |e| fail("out32: {s}", .{@errorName(e)});
     return ports.in32(0xcfc) catch |e| {
         fail("in32: {s}", .{@errorName(e)});
         return 0;
@@ -158,7 +264,8 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     objects.untypeds = entries[0..n];
 
     const rsdp = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp;
-    const cfg = (try listAcpi(&dev, rsdp)).base;
+    const window = try listAcpi(&dev, rsdp);
+    const cfg = window.base;
 
     // ---- PCI configuration space ----
     const port_slot = slots.alloc().?;
@@ -181,17 +288,26 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     for (0..64) |d| {
         const id = reg32(two + (d << 15));
         if (id != 0xffffffff) present += 1;
-        if (id == portRead(ports, cast(u32, d / 32), cast(u32, d % 32), 0)) same += 1;
+        if (id == portRead(ports, cast(u32, d / 32), cast(u32, d % 32 * 8), 0)) same += 1;
     }
     expectEq("devices whose IDs agree with the ports", same, 64);
     if (present < 2) fail("only {d} devices", .{present});
     // One page of it again, at another address, by its large frame.
     const last_dev = try dev.map(cfg + (31 << 15) + 8, 4, t.seL4_CanRead, uc);
-    expectEq("a second mapping reads the same", @intFromBool(reg32(last_dev) == portRead(ports, 0, 31, 8)), 1);
+    expectEq("a second mapping reads the same", @intFromBool(reg32(last_dev) == portRead(ports, 0, 31 * 8, 8)), 1);
     if (last_dev == two + (31 << 15) + 8) fail("not another address", .{});
     expectErr("with other attributes", dev.map(cfg, 4, t.seL4_CanRead, t.seL4_X86_WriteBack), error.OtherAttributes);
 
+    // ---- every PCI function ----
+    var config: Ecam = .{ .mapper = .{ .dev = &dev }, .base = cfg, .first_bus = window.first_bus, .last_bus = window.last_bus };
+    const functions = try listPci(&config);
+    print("PCI functions: {d}\n", .{functions});
+    expectEq("of them the same by the ports", try compareWithPorts(&config, ports), functions);
+
     // ---- frames for one owner, from the top down and from the bottom up ----
+    // In the registers of the last 32 buses, which nobody has mapped.
+    if (window.last_bus < 64) return error.SmallWindow;
+    const top = cfg + (@as(u64, window.last_bus & 0xe0) << 20);
     for ([_]struct { off: u64, bits: u6 }{
         .{ .off = 0x7ff000, .bits = 12 },
         .{ .off = 0x400000, .bits = 12 },
@@ -200,15 +316,15 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         .{ .off = 0x200000, .bits = 21 },
         .{ .off = 0x404000, .bits = 12 },
     }) |x| {
-        const f = try dev.pieces.take(cfg + x.off, x.bits);
-        expectEq("frame at", try caps.X86_Page.from(f).getAddress(), cfg + x.off);
+        const f = try dev.pieces.take(top + x.off, x.bits);
+        expectEq("frame at", try caps.X86_Page.from(f).getAddress(), top + x.off);
     }
-    expectErr("the same again", dev.pieces.take(cfg + 0x405000, 12), error.Taken);
+    expectErr("the same again", dev.pieces.take(top + 0x405000, 12), error.Taken);
     expectErr("a mapped one", dev.pieces.take(cfg, 21), error.Taken);
-    expectErr("a large one around pages", dev.pieces.take(cfg + 0x600000, 21), error.TooSmall);
+    expectErr("a large one around pages", dev.pieces.take(top + 0x600000, 21), error.TooSmall);
     // A free page, then one that has an owner: refused before anything is made.
     const before = [_]u64{ slots.used, dev.pieces.n, dev.next };
-    expectErr("mapping up to one that has an owner", dev.map(cfg + 0x403fff, 2, t.seL4_CanRead, uc), error.Taken);
+    expectErr("mapping up to one that has an owner", dev.map(top + 0x403fff, 2, t.seL4_CanRead, uc), error.Taken);
     const after = [_]u64{ slots.used, dev.pieces.n, dev.next };
     expectEq("and nothing changed", @intFromBool(std.mem.eql(u64, &before, &after)), 1);
     expectErr("RAM", dev.pieces.take(0x1000000, 12), error.NoUntyped);
@@ -223,11 +339,11 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         for (0..61) |_| _ = few.alloc();
         var tight: mem.Objects = .{ .cnode = root, .slots = &few, .untypeds = &.{} };
         dev.pieces.backend.objects = &tight;
-        expectErr("a frame with three slots", dev.pieces.take(cfg + 0x2000000, 12), error.OutOfSlots);
+        expectErr("a frame with three slots", dev.pieces.take(top + 0x1000000, 12), error.OutOfSlots);
         dev.pieces.backend.objects = &objects;
         expectEq("slots used by then", few.used, 63);
-        const f = try dev.pieces.take(cfg + 0x2000000, 12);
-        expectEq("frame at", try caps.X86_Page.from(f).getAddress(), cfg + 0x2000000);
+        const f = try dev.pieces.take(top + 0x1000000, 12);
+        expectEq("frame at", try caps.X86_Page.from(f).getAddress(), top + 0x1000000);
     }
 
     var small = dev;

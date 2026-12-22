@@ -5,7 +5,8 @@
 // process is killed as soon as the marker appears or time runs out.
 //
 // Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
-//                   [--linger-ms <ms>] [--screendump <file>] -- <command...>
+//                   [--linger-ms <ms>] [--screendump <file>]
+//                   [--monitor <command> --monitor-save=<file>] -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
 // --linger-ms keeps reading for that long after the marker, for output that
@@ -13,6 +14,8 @@
 // --screendump then has QEMU write its screen to a file (PPM), through the
 // monitor that `-serial mon:stdio` multiplexes onto the serial console
 // (Ctrl-A c switches to it); the saved and printed output stops before that.
+// --monitor has the monitor run any command, and writes what it answered to
+// the other file.
 
 const std = @import("std");
 const Io = std.Io;
@@ -27,6 +30,8 @@ pub fn main(init: std.process.Init) !u8 {
     var save: ?[]const u8 = null;
     var linger_ms: i64 = 0;
     var screendump: ?[]const u8 = null;
+    var monitor: ?[]const u8 = null;
+    var monitor_save: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -49,6 +54,11 @@ pub fn main(init: std.process.Init) !u8 {
             screendump = args[i];
         } else if (std.mem.startsWith(u8, a, "--screendump=")) {
             screendump = a["--screendump=".len..];
+        } else if (std.mem.eql(u8, a, "--monitor")) {
+            i += 1;
+            monitor = args[i];
+        } else if (std.mem.startsWith(u8, a, "--monitor-save=")) {
+            monitor_save = a["--monitor-save=".len..];
         } else if (std.mem.eql(u8, a, "--")) {
             i += 1;
             break;
@@ -57,11 +67,16 @@ pub fn main(init: std.process.Init) !u8 {
     if (expects.items.len == 0) return usage();
     const markers = expects.items;
     if (args.len <= i) return usage();
+    if ((monitor == null) != (monitor_save == null)) return usage();
+    if (screendump) |path| {
+        if (monitor != null) return usage();
+        monitor = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}", .{path});
+    }
     const argv: []const []const u8 = @ptrCast(args[i..]);
 
     var child = try std.process.spawn(io, .{
         .argv = argv,
-        .stdin = if (screendump != null) .pipe else .ignore,
+        .stdin = if (monitor != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
     });
@@ -111,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const log = try init.arena.allocator().dupe(u8, out.buffered());
     var dumped = true;
-    if (found) if (screendump) |path| {
+    if (found) if (monitor) |command| {
         dumped = false;
         const stdin = child.stdin.?;
         const dump_deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{
@@ -122,16 +137,16 @@ pub fn main(init: std.process.Init) !u8 {
         // the command has finished.
         try stdin.writeStreamingAll(io, "\x01c");
         if (waitPrompts(io, &mr, out, log.len, 1, dump_deadline)) {
-            const cmd = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}\n", .{path});
-            try stdin.writeStreamingAll(io, cmd);
+            try stdin.writeStreamingAll(io, try std.fmt.allocPrint(init.arena.allocator(), "{s}\n", .{command}));
             dumped = waitPrompts(io, &mr, out, log.len, 2, dump_deadline);
         }
-        if (dumped) {
+        if (dumped) if (screendump) |path| {
             _ = Io.Dir.cwd().statFile(io, path, .{}) catch {
                 dumped = false;
             };
-        }
-        if (!dumped) why = "screendump failed";
+        };
+        if (monitor_save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.buffered()[log.len..] });
+        if (!dumped) why = "the monitor command failed";
     };
     child.kill(io);
 
@@ -176,6 +191,6 @@ fn passed(io: Io, deadline: Io.Timeout) bool {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] -- <command...>\n", .{});
     return 2;
 }

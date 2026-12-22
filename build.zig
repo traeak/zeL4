@@ -76,6 +76,16 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(qemu_check);
 
+    const pci_check = b.addExecutable(.{
+        .name = "pci-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/pci-check/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+        }),
+    });
+    b.installArtifact(pci_check);
+
     const bfgen = b.addExecutable(.{
         .name = "bfgen",
         .root_module = b.createModule(.{
@@ -369,7 +379,8 @@ pub fn build(b: *std.Build) void {
         .{ .task = alloc_task, .markers = &.{"ZEL4-ALLOC-OK"}, .zel4_markers = &.{"ZEL4-ALLOC-OK"} },
         // M10: processes (user/proc).
         .{ .task = up.spawn, .markers = &.{"ZEL4-SPAWN-OK"}, .zel4_markers = &.{"ZEL4-SPAWN-OK"} },
-        // M11: device memory (user/mem) and ACPI tables (user/acpi).
+        // M11: device memory (user/mem), ACPI tables (user/acpi) and PCI
+        // functions (user/pci).
         .{ .task = up.devices, .markers = &.{"ZEL4-DEVICES-OK"}, .zel4_markers = &.{"ZEL4-DEVICES-OK"} },
         // What of the kernel a user address space maps: all of it (present,
         // supervisor-only) without the SKIM window; the SKIM steps look for
@@ -1217,6 +1228,41 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // M11: the PCI functions user/devices finds are QEMU's, by its monitor
+    // (tools/pci-check), and both kernels print the same: on the machine the
+    // other steps use, and on one with a device behind each kind of bridge.
+    const test_pci = b.step("test-pci", "Compare the PCI functions user/devices lists with QEMU's, on both kernels (M11)");
+    for ([_]struct { name: []const u8, args: []const []const u8, least: []const u8 }{
+        .{ .name = "plain", .args = &.{}, .least = "5" },
+        .{ .name = "bridges", .args = &pci_devices, .least = "15" },
+    }) |c| {
+        const end_marker = "Kernel entry via";
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }, [_][]const u8{ "ref", "zel4" }, 0..) |k, kind, i| {
+            const run = b.addRunArtifact(qemu_check);
+            run.setName(b.fmt("pci {s} {s}", .{ c.name, kind }));
+            run.addArgs(&.{ "--expect", "ZEL4-DEVICES-OK", "--expect", end_marker, "--timeout", "120", "--linger-ms", "500", "--monitor", "info pci" });
+            logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("pci-{s}-{s}.log", .{ c.name, kind }));
+            const monitor = run.addPrefixedOutputFileArg("--monitor-save=", b.fmt("pci-{s}-{s}.monitor", .{ c.name, kind }));
+            run.addArgs(&.{ "--", "qemu-system-x86_64" });
+            run.addArgs(&qemuArgs(qemu_cpu, kvm));
+            run.addArgs(c.args);
+            run.addArg("-kernel");
+            run.addFileArg(k);
+            run.addArg("-initrd");
+            run.addArtifactArg(up.devices);
+            run.has_side_effects = true;
+            test_pci.dependOn(pciCheck(b, pci_check, b.fmt("{s} {s}", .{ c.name, kind }), logs[i], monitor, c.least));
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName(b.fmt("bootlog-diff pci {s}", .{c.name}));
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_pci.dependOn(&diff.step);
+    }
+
     // ---- GRUB/UEFI boot (M7) ------------------------------------------------
     // The same checks with the kernels booted by GRUB 2 (Multiboot 2) under
     // OVMF instead of QEMU's -kernel (Multiboot 1). GRUB takes the ELF64
@@ -1264,6 +1310,32 @@ pub fn build(b: *std.Build) void {
         diff.addFileArg(logs[1]);
         diff.has_side_effects = true;
         test_bootlog_grub.dependOn(&diff.step);
+    }
+
+    // M11: test-pci's machine with bridges, set up by other firmware (OVMF
+    // puts 64-bit BARs above 4 GiB).
+    const test_pci_grub = b.step("test-pci-grub", "test-pci through GRUB/UEFI (M11)");
+    {
+        const end_marker = "Kernel entry via";
+        var grub_pci = grub;
+        grub_pci.qemu_extra = &pci_devices;
+        var logs: [2]std.Build.LazyPath = undefined;
+        for ([_]bool{ true, false }, [_][]const u8{ "ref", "zel4" }, 0..) |is_ref, kind, i| {
+            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", end_marker }, .{
+                .name = b.fmt("grub-pci-{s}.log", .{kind}),
+                .linger_ms = "500",
+                .monitor_name = b.fmt("grub-pci-{s}.monitor", .{kind}),
+            }, null);
+            logs[i] = r.log.?;
+            test_pci_grub.dependOn(pciCheck(b, pci_check, b.fmt("grub {s}", .{kind}), r.log.?, r.monitor.?, "16"));
+        }
+        const diff = b.addRunArtifact(bootlog_diff);
+        diff.setName("bootlog-diff grub pci");
+        diff.addArg(end_marker);
+        diff.addFileArg(logs[0]);
+        diff.addFileArg(logs[1]);
+        diff.has_side_effects = true;
+        test_pci_grub.dependOn(&diff.step);
     }
 
     // sel4test for the GRUB runs: a copy patched to find its timer through
@@ -1832,6 +1904,7 @@ pub fn build(b: *std.Build) void {
     test_grub.dependOn(test_kernel_grub);
     test_grub.dependOn(test_ref_cpus_grub);
     test_grub.dependOn(test_bootlog_grub);
+    test_grub.dependOn(test_pci_grub);
     test_grub.dependOn(test_sel4test_grub);
     test_grub.dependOn(test_sel4test_pit_grub);
     test_grub.dependOn(test_bootlog_smp_grub);
@@ -2098,6 +2171,12 @@ pub fn build(b: *std.Build) void {
     // M11: the ACPI tables of user/acpi.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/acpi/acpi.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
+    // M11: PCI configuration space, user/pci.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/pci/pci.zig"),
         .target = host,
         .optimize = optimize,
     }) })).step);
@@ -2436,12 +2515,13 @@ fn configure(
     spawn_task.root_module.addImport("mem", mem_module);
     spawn_task.root_module.addImport("proc", proc_module);
     spawn_task.root_module.addAnonymousImport("spawn_child_elf", .{ .root_source_file = spawn_child.getEmittedBin() });
-    // devices: M11, device memory by physical address and ACPI tables.
+    // devices: M11, device memory by physical address, ACPI tables and PCI.
     const devices_task = userImage(b, b.fmt("devices-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     devices_task.root_module.addImport("sel4", libsel4.sel4);
     devices_task.root_module.addImport("rt", rt_module);
     devices_task.root_module.addImport("mem", mem_module);
     devices_task.root_module.addImport("acpi", b.createModule(.{ .root_source_file = b.path("user/acpi/acpi.zig") }));
+    devices_task.root_module.addImport("pci", b.createModule(.{ .root_source_file = b.path("user/pci/pci.zig") }));
     const kwindow = userImage(b, b.fmt("kwindow-roottask{s}", .{suffix}), "user/kwindow/main.zig", user_target, optimize);
     kwindow.root_module.addImport("sel4", libsel4.sel4);
     kwindow.root_module.addImport("rt", rt_module);
@@ -2578,6 +2658,33 @@ const hda_devices = [_][]const u8{
     "-device",   "hda-output,audiodev=silent",
 };
 
+/// test-pci's machine: two root ports in one device, one to a PCI bridge with
+/// a device behind it, one to a switch with a device on each of two ports.
+const pci_devices = [_][]const u8{
+    "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0,multifunction=on",
+    "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=8.1",
+    "-device", "pcie-pci-bridge,id=pci,bus=rp0",
+    "-device", "edu,bus=pci,addr=3.0",
+    "-device", "x3130-upstream,id=up,bus=rp1",
+    "-device", "xio3130-downstream,id=down0,bus=up,chassis=3,slot=3,addr=0.0",
+    "-device", "xio3130-downstream,id=down1,bus=up,chassis=4,slot=4,addr=1.0",
+    "-device", "virtio-net-pci,bus=down0,netdev=net",
+    "-netdev", "user,id=net,restrict=on",
+    "-device", "qemu-xhci,bus=down1",
+    "-device", "edu,addr=5.0",
+};
+
+/// Check user/devices's list of PCI functions against QEMU's.
+fn pciCheck(b: *std.Build, pci_check: *std.Build.Step.Compile, name: []const u8, log: std.Build.LazyPath, monitor: std.Build.LazyPath, least: []const u8) *std.Build.Step {
+    const check = b.addRunArtifact(pci_check);
+    check.setName(b.fmt("pci-check {s}", .{name}));
+    check.addFileArg(log);
+    check.addFileArg(monitor);
+    check.addArg(least);
+    check.has_side_effects = true;
+    return &check.step;
+}
+
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {
     return .{
         "-machine",   "q35",
@@ -2710,11 +2817,12 @@ fn grubRun(
     roottask_dep: ?*std.Build.Step,
     task_name: []const u8,
     markers: []const []const u8,
-    log: ?struct { name: []const u8, linger_ms: []const u8 },
+    // monitor_name: the answer to "info pci" at the end is saved there.
+    log: ?struct { name: []const u8, linger_ms: []const u8, monitor_name: ?[]const u8 = null },
     // The framebuffer console (fb_console) on, the screen in GRUB's `gfx`
     // mode, and with `screendump` the screen saved under that name at the end.
     fb: ?struct { gfx: []const u8, qemu: []const []const u8, screendump: ?[]const u8, cmdline: []const u8 = "" },
-) struct { step: *std.Build.Step, log: ?std.Build.LazyPath, screen: ?std.Build.LazyPath } {
+) struct { step: *std.Build.Step, log: ?std.Build.LazyPath, monitor: ?std.Build.LazyPath, screen: ?std.Build.LazyPath } {
     const esp = b.addWriteFiles();
     if (is_ref) esp.step.dependOn(grub.ref_dep);
     if (roottask_dep) |d| esp.step.dependOn(d);
@@ -2731,9 +2839,14 @@ fn grubRun(
     // sel4test takes about 30 s under KVM.
     run.addArgs(&.{ "--timeout", if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300") });
     var saved: ?std.Build.LazyPath = null;
+    var monitor: ?std.Build.LazyPath = null;
     if (log) |l| {
         run.addArgs(&.{ "--linger-ms", l.linger_ms });
         saved = run.addPrefixedOutputFileArg("--save=", l.name);
+        if (l.monitor_name) |name| {
+            run.addArgs(&.{ "--monitor", "info pci" });
+            monitor = run.addPrefixedOutputFileArg("--monitor-save=", name);
+        }
     }
     var screen: ?std.Build.LazyPath = null;
     if (fb) |f| if (f.screendump) |name| {
@@ -2756,7 +2869,7 @@ fn grubRun(
     run.addArgs(grub.qemu_extra);
     if (fb) |f| run.addArgs(f.qemu);
     run.has_side_effects = true;
-    return .{ .step = &run.step, .log = saved, .screen = screen };
+    return .{ .step = &run.step, .log = saved, .monitor = monitor, .screen = screen };
 }
 
 /// An idlgen run over the x86_64 interface definitions with the config

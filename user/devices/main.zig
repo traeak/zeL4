@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// M11: what the machine has, found from user level. Step 1, device memory
-// (mem.Device): it maps the ACPI root table the bootinfo points at and the
-// first pages of PCI configuration space, whose address is in an ACPI
-// table, and checks where frames are by the kernel's word (GetAddress) and
-// what is in them by the same registers read through I/O ports.
+// M11: what the machine has, found from user level.
+//   Step 1, device memory (mem.Device): it maps the first pages of PCI
+//   configuration space and checks where frames are by the kernel's word
+//   (GetAddress) and what is in them by the same registers read through I/O
+//   ports.
+//   Step 2, ACPI (user/acpi): from the RSDP in the bootinfo it lists the
+//   tables, and the interrupt controllers and configuration space they
+//   describe.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // Marker ZEL4-DEVICES-OK.
@@ -14,6 +17,7 @@ const sel4 = @import("sel4");
 const cast = sel4.cast;
 const rt = @import("rt");
 const mem = @import("mem");
+const acpi = @import("acpi");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -65,10 +69,54 @@ fn extra(bi: *const t.seL4_BootInfo, id: Word) ?[]const u8 {
     return null;
 }
 
-fn read(comptime T: type, p: [*]const volatile u8) T {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    for (&bytes, 0..) |*b, i| b.* = p[i];
-    return std.mem.readInt(T, &bytes, .little);
+/// Tables are memory nobody writes, not registers.
+const AcpiMapper = struct {
+    dev: *mem.Device,
+    pub const Error = mem.Device.Error;
+    pub fn map(m: AcpiMapper, paddr: u64, len: u64) mem.Device.Error![]const u8 {
+        const p = try m.dev.map(paddr, len, t.seL4_CanRead, t.seL4_X86_WriteBack);
+        return @volatileCast(p[0..len]);
+    }
+};
+
+/// List the tables and what MADT says; returns where PCI configuration
+/// space is.
+fn listAcpi(dev: *mem.Device, rsdp: []const u8) !acpi.Ecam {
+    const tables: acpi.Tables(AcpiMapper) = try .init(.{ .dev = dev }, rsdp);
+    print("{s}: {d} tables\n", .{ if (tables.entry_size == 8) "XSDT" else "RSDT", tables.count() });
+    for (0..tables.count()) |i| {
+        print("0x{x}: ", .{tables.address(i)});
+        const h = tables.header(i) catch |e| {
+            print("error.{s}\n", .{@errorName(e)});
+            continue;
+        };
+        for (h.signature) |ch| print("{c}", .{if (std.ascii.isPrint(ch)) ch else '?'});
+        print(" revision {d}, {d} bytes, {s}\n", .{ h.revision, h.len, if (tables.load(i)) |_| "good" else |e| @errorName(e) });
+    }
+
+    const madt: acpi.Madt = try .parse(try tables.find("APIC") orelse return error.NoMadt);
+    print("local APIC at 0x{x}\n", .{madt.local_apic});
+    var cpus: usize = 0;
+    var it = madt.iterator();
+    while (try it.next()) |entry| switch (entry) {
+        .local_apic => |a| cpus += a.flags & 1,
+        .local_x2apic => |a| cpus += a.flags & 1,
+        .io_apic => |a| print("I/O APIC {d} at 0x{x}, from interrupt {d}\n", .{ a.id, a.address, a.gsi_base }),
+        .isa_override => |a| print("ISA interrupt {d} is {d}, flags 0x{x}\n", .{ a.source, a.gsi, a.flags }),
+        .local_apic_address => |a| print("local APIC at 0x{x} instead\n", .{a}),
+        .other => {},
+    };
+    print("processors: {d}\n", .{cpus});
+    if (cpus == 0) fail("none", .{});
+
+    const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
+    var found: ?acpi.Ecam = null;
+    for (0..mcfg.count()) |i| {
+        const e = try mcfg.get(i);
+        print("PCI segment {d}, buses {d} to {d}: configuration space at 0x{x}\n", .{ e.segment, e.first_bus, e.last_bus, e.base });
+        if (e.segment == 0 and e.first_bus == 0 and found == null) found = e;
+    }
+    return found orelse error.NoSegment0;
 }
 
 fn reg32(p: [*]volatile u8) u32 {
@@ -109,27 +157,8 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     }
     objects.untypeds = entries[0..n];
 
-    // ---- the ACPI root table ----
     const rsdp = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp;
-    const rsdt_at = std.mem.readInt(u32, rsdp[16..20], .little);
-    print("RSDT at 0x{x}\n", .{rsdt_at});
-    const rsdt_len = read(u32, (try dev.map(rsdt_at, 36, t.seL4_CanRead, t.seL4_X86_WriteBack)) + 4);
-    // The whole of it: the first page a second time.
-    const rsdt = try dev.map(rsdt_at, rsdt_len, t.seL4_CanRead, t.seL4_X86_WriteBack);
-    var sum: u8 = 0;
-    for (0..rsdt_len) |i| sum +%= rsdt[i];
-    expectEq("its signature", read(u32, rsdt), std.mem.readInt(u32, "RSDT", .little));
-    expectEq("its checksum", sum, 0);
-
-    // MCFG says where configuration space is (step 2 will read the tables).
-    var ecam: ?u64 = null;
-    var i: usize = 36;
-    while (i + 4 <= rsdt_len) : (i += 4) {
-        const table = try dev.map(read(u32, rsdt + i), 60, t.seL4_CanRead, t.seL4_X86_WriteBack);
-        if (read(u32, table) == std.mem.readInt(u32, "MCFG", .little)) ecam = read(u64, table + 44);
-    }
-    const cfg = ecam orelse return error.NoMcfg;
-    print("PCI configuration space at 0x{x}\n", .{cfg});
+    const cfg = (try listAcpi(&dev, rsdp)).base;
 
     // ---- PCI configuration space ----
     const port_slot = slots.alloc().?;

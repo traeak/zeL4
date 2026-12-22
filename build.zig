@@ -369,7 +369,7 @@ pub fn build(b: *std.Build) void {
         .{ .task = alloc_task, .markers = &.{"ZEL4-ALLOC-OK"}, .zel4_markers = &.{"ZEL4-ALLOC-OK"} },
         // M10: processes (user/proc).
         .{ .task = up.spawn, .markers = &.{"ZEL4-SPAWN-OK"}, .zel4_markers = &.{"ZEL4-SPAWN-OK"} },
-        // M11: device memory (user/mem).
+        // M11: device memory (user/mem) and ACPI tables (user/acpi).
         .{ .task = up.devices, .markers = &.{"ZEL4-DEVICES-OK"}, .zel4_markers = &.{"ZEL4-DEVICES-OK"} },
         // What of the kernel a user address space maps: all of it (present,
         // supervisor-only) without the SKIM window; the SKIM steps look for
@@ -2095,7 +2095,13 @@ pub fn build(b: *std.Build) void {
         proc_test_mod.addAnonymousImport("spawn_child_elf", .{ .root_source_file = up.spawn_child.getEmittedBin() });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = proc_test_mod })).step);
     }
-    // M10: the bookkeeping of user/mem.
+    // M11: the ACPI tables of user/acpi.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/acpi/acpi.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
+    // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
         .target = host,
@@ -2430,11 +2436,12 @@ fn configure(
     spawn_task.root_module.addImport("mem", mem_module);
     spawn_task.root_module.addImport("proc", proc_module);
     spawn_task.root_module.addAnonymousImport("spawn_child_elf", .{ .root_source_file = spawn_child.getEmittedBin() });
-    // devices: M11, device memory by physical address.
+    // devices: M11, device memory by physical address and ACPI tables.
     const devices_task = userImage(b, b.fmt("devices-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     devices_task.root_module.addImport("sel4", libsel4.sel4);
     devices_task.root_module.addImport("rt", rt_module);
     devices_task.root_module.addImport("mem", mem_module);
+    devices_task.root_module.addImport("acpi", b.createModule(.{ .root_source_file = b.path("user/acpi/acpi.zig") }));
     const kwindow = userImage(b, b.fmt("kwindow-roottask{s}", .{suffix}), "user/kwindow/main.zig", user_target, optimize);
     kwindow.root_module.addImport("sel4", libsel4.sel4);
     kwindow.root_module.addImport("rt", rt_module);

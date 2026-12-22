@@ -2574,7 +2574,7 @@ Not in M11: MSI and MSI-X, DMA memory and the IOMMU from userspace, bus
 mastering (cleared for the device step 4 hands over), hotplug, more than one
 PCI segment (reported), AML, and drivers.
 
-*Status: step 1 done (2026-12-22).*
+*Status: steps 1 and 2 done (2026-12-22).*
 - Step 1, device memory: `mem.Device`, on `user/mem/device.zig`.
   - `device.zig` keeps a list of pieces of device memory, each an untyped
     or a frame, that together are always all of it. A frame at an address is
@@ -2610,6 +2610,31 @@ PCI segment (reported), AML, and drivers.
   - Not tested: that the uncached attribute reaches the page table (QEMU's
     devices do not show it), and the kernel refusing the second of a split's
     two retypes, which should not happen.
+- Step 2, ACPI tables: `user/acpi/acpi.zig`, from the specifications.
+  - The RSDP (its XSDT where it gives one, else the RSDT), a table's header,
+    length and checksum, tables by index and by signature, MCFG, and MADT's
+    entries (local APIC, x2APIC, I/O APIC, ISA overrides, the local APIC
+    address; other types are passed over). It works on bytes; memory comes
+    through the caller's mapper, here `mem.Device`, write-back since tables
+    are not registers.
+  - A header is mapped and checked before the table's full length is; a
+    length above 16 MiB is refused. A table with a broken header does not
+    hide the others from a search. An MCFG entry must have its base on a
+    1 MiB boundary, below 2^52.
+  - `user/devices` lists the tables, the interrupt controllers and the
+    ECAM window, in place of step 1's own RSDT walk. Its count of processors
+    and the I/O APIC agree with the kernel's boot log.
+  - Under OVMF there is a real XSDT, of 6 tables; SeaBIOS gives an RSDT.
+    `test-grub` runs the first, the other steps the second.
+  - Host tests: QEMU's tables as bytes, each refusal, addresses above 4 GiB,
+    a broken table beside a good one, and 20,000 rounds of random bytes in
+    the tables, most with the checksums made good.
+  - Planted, 19 bugs, all caught, one by a hang. A twentieth was not: a
+    check of MADT entry lengths that the minimum for each type already
+    made. It is deleted.
+  - Not tested: a real machine's tables (step 4's stick entry), more than one
+    PCI segment (printed, only segment 0 is used), x2APIC entries from
+    firmware (made-up ones only).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

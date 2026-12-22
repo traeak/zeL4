@@ -47,7 +47,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates; cast.zig the numeric conversions (sel4.cast: cast(u32, x))
-user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), alloc and devices (what the machine has), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), acpi (ACPI tables), alloc and devices (what the machine has), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -56,7 +56,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | Command | What it checks |
 |---|---|
 | `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
-| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/proc's ELF reader), and `check-style` |
+| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/acpi, user/proc's ELF reader), and `check-style` |
 | `zig build check-style` | the comparison rule, in sources and generated code (`tools/cmpcheck`) |
 | `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config), and the typed libsel4 layer against the stubs |
 | `zig build test-kernel` | each root task on zeL4, four CPU models |

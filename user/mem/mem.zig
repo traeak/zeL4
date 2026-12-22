@@ -9,7 +9,10 @@
 //             kernel reports them missing
 //   Heap      a std.mem.Allocator over a window of the address space,
 //             mapping fresh frames as it grows (pages.zig)
-// The bookkeeping (slots.zig, place.zig, pages.zig) has host tests.
+//   Device    frames of device memory at chosen physical addresses, and
+//             ranges of it mapped (device.zig)
+// The bookkeeping (slots.zig, place.zig, pages.zig,
+// device.zig) has host tests.
 //
 // Single-threaded: one thread allocates. Other threads ask it (by IPC)
 // or get their own allocators over separate untypeds, slots and windows.
@@ -28,6 +31,10 @@ const Word = caps.Word;
 pub const Slots = @import("slots.zig").Slots;
 pub const Untyped = @import("place.zig").Untyped;
 pub const pages = @import("pages.zig");
+pub const device = @import("device.zig");
+
+/// `Error`, inside types that have their own.
+const Outer = Error;
 
 pub const Error = caps.Error || error{
     /// No free slot in the range.
@@ -166,4 +173,90 @@ pub const FrameBackend = struct {
 };
 
 pub const Heap = pages.PageAllocator(*FrameBackend);
+
+/// Splits device untypeds with retypes from Objects' slots. The caps of
+/// split untypeds stay in their slots.
+pub const DeviceBackend = struct {
+    objects: *Objects,
+
+    pub const Error = error{OutOfSlots} || caps.Error;
+
+    fn retype(b: DeviceBackend, cap: u64, obj_type: Word, size_bits: Word, slot: Word) caps.Error!void {
+        return caps.Untyped.from(cap).retype(obj_type, size_bits, b.objects.cnode, 0, 0, slot, 1);
+    }
+
+    pub fn split(b: DeviceBackend, cap: u64, half_bits: u6) DeviceBackend.Error![2]u64 {
+        const slots = b.objects.slots;
+        const lower = slots.alloc() orelse return error.OutOfSlots;
+        errdefer slots.free(lower);
+        const upper = slots.alloc() orelse return error.OutOfSlots;
+        errdefer slots.free(upper);
+        try b.retype(cap, t.seL4_UntypedObject, half_bits, lower);
+        // Without its only child the untyped starts again from its start.
+        errdefer b.objects.cnode.delete(lower, 64) catch {};
+        try b.retype(cap, t.seL4_UntypedObject, half_bits, upper);
+        return .{ lower, upper };
+    }
+
+    pub fn frame(b: DeviceBackend, cap: u64, bits: u6) DeviceBackend.Error!u64 {
+        const slot = b.objects.slots.alloc() orelse return error.OutOfSlots;
+        errdefer b.objects.slots.free(slot);
+        try b.retype(cap, if (bits == device.large_bits) t.seL4_X86_LargePageObject else t.seL4_X86_4K, 0, slot);
+        return slot;
+    }
+};
+
+/// Device memory by physical address: `pieces.take` for a frame with one
+/// owner, `map` to see a range of it. Nothing is unmapped.
+pub const Device = struct {
+    pub const Pieces = device.Pieces(DeviceBackend);
+    pub const Error = Pieces.AnyError || Outer || error{
+        /// The window of virtual addresses is used up.
+        OutOfWindow,
+    };
+    const large: Word = 1 << device.large_bits;
+
+    vspace: *VSpace,
+    pieces: Pieces,
+    /// Unused virtual addresses, from `next` (a multiple of 2 MiB) up to
+    /// `end`. Each range gets 2 MiB blocks of its own.
+    next: Word,
+    end: Word,
+
+    /// Map the pages of `len` bytes from paddr, neither of which has to be
+    /// aligned; returns where the byte at paddr is. A page can be in several
+    /// ranges, if their attributes are the same. If the range cannot be
+    /// had, nothing is changed; if the kernel refuses or memory or slots run
+    /// out on the way, what was mapped stays, unused.
+    pub fn map(self: *Device, paddr: Word, len: Word, rights: t.seL4_CapRights_t, attr: t.seL4_X86_VMAttributes) Device.Error![*]volatile u8 {
+        if (len == 0) return error.InvalidArgument;
+        const last = std.math.add(Word, paddr, len - 1) catch return error.InvalidArgument;
+        try self.pieces.check(paddr, last, attr);
+        // Virtual and physical addresses agree in their low 21 bits, so
+        // that large frames fit.
+        const first_block = paddr & ~(large - 1);
+        const span = (last - first_block | large - 1) + 1;
+        if (self.end - self.next < span) return error.OutOfWindow;
+        const base = self.next;
+        self.next += span;
+
+        var at = paddr & ~@as(Word, (1 << device.page_bits) - 1);
+        while (at <= last) {
+            const f = try self.pieces.share(at, last, attr);
+            const cap = if (f.fresh) f.cap else try self.copy(f.cap);
+            try self.vspace.map(.from(cap), base + (f.paddr - first_block), rights, attr);
+            at = f.paddr + (@as(Word, 1) << f.bits);
+        }
+        return @ptrFromInt(base + (paddr - first_block));
+    }
+
+    /// A frame cap has one mapping, so a second one needs a second cap.
+    fn copy(self: *Device, cap: Word) Device.Error!Word {
+        const objects = self.pieces.backend.objects;
+        const slot = objects.slots.alloc() orelse return error.OutOfSlots;
+        errdefer objects.slots.free(slot);
+        try objects.cnode.copy(slot, 64, objects.cnode, cap, 64, t.seL4_AllRights);
+        return slot;
+    }
+};
 

@@ -2482,7 +2482,7 @@ Not in M10: ACPI and PCIe (M11), MSI-X, DMA, drivers (later milestones).
     handler pulled it in. The loader refused the image, and the host
     test of the child's image fails on it too.
 
-**M11. ACPI and PCIe** (planned 2026-12-22, not started). A root task finds
+**M11. ACPI and PCIe** (started 2026-12-22). A root task finds
 the machine's PCI functions and their registers, and hands one device's
 registers to a process. This is the first half of layer 4 in "Userspace,
 drivers and the GPU" below. It needs no kernel change.
@@ -2573,6 +2573,43 @@ What to watch for:
 Not in M11: MSI and MSI-X, DMA memory and the IOMMU from userspace, bus
 mastering (cleared for the device step 4 hands over), hotplug, more than one
 PCI segment (reported), AML, and drivers.
+
+*Status: step 1 done (2026-12-22).*
+- Step 1, device memory: `mem.Device`, on `user/mem/device.zig`.
+  - `device.zig` keeps a list of pieces of device memory, each an untyped
+    or a frame, that together are always all of it. A frame at an address is
+    made by splitting the piece that holds it in halves; the other halves
+    stay in the list, so requests can come in any order. Generic over the
+    retypes, so host tests run it on a simulated kernel.
+  - A frame is taken (one owner: `pieces.take`, 4 KiB or 2 MiB) or shared
+    (made by `map`). The plan had only the first; but ACPI tables share
+    pages, so `map` maps a shared frame again through a copy of its cap. Its
+    attributes must be the same each time (x86 leaves mappings of one page
+    with different cacheability undefined), else `error.OtherAttributes`.
+  - `map` takes any address and length, checks the whole range before it
+    makes anything, and uses 2 MiB frames where the range covers them.
+    Virtual addresses come from a window the caller gives, 2 MiB blocks per
+    range. Nothing is unmapped, and the caps of split untypeds stay in their
+    slots.
+  - `user/devices`, the root task of this milestone, in `checks` and every
+    configuration, marker `ZEL4-DEVICES-OK`: the RSDT mapped by page and as
+    a whole (signature, checksum), ECAM found through MCFG, two buses mapped
+    with one 2 MiB frame and their 64 device IDs equal to those read through
+    ports 0xcf8 and 0xcfc, a second mapping of one page, frames taken from
+    high to low and back with the kernel's `GetAddress` agreeing, each
+    refusal, a refused range that changes nothing, and slots running out in
+    the middle of a split. Run on the reference first: the same output.
+  - Planted, 15 bugs in the library, all caught by the host tests or the root
+    task: the wrong half kept, its address wrong, a large frame for a range
+    one byte short, attributes not compared, a shared frame taken, the list's
+    room not checked, only the range's first piece checked, no cap copy, a
+    large frame mapped at the page asked for, the offset in the page lost,
+    the window not advanced or its size not checked, the range not checked
+    first (needed a check of its own), a slot leaked, and a large frame
+    retyped as a page.
+  - Not tested: that the uncached attribute reaches the page table (QEMU's
+    devices do not show it), and the kernel refusing the second of a split's
+    two retypes, which should not happen.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

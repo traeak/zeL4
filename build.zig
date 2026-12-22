@@ -153,7 +153,7 @@ pub fn build(b: *std.Build) void {
     const kwindow_task = up.kwindow;
     const kwin_present = "read physical memory window: fault at 0xffffff8000100000, fsr 0x5: present";
     const kwin_absent = "read physical memory window: fault at 0xffffff8000100000, fsr 0x4: not present";
-    const kwin_idt = "read the IDT (sidt): fault, fsr 0x5: present";    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc, smp.spawn, iommu.spawn, smp.kwindow, iommu.kwindow }) |task| b.getInstallStep().dependOn(&task.step);
+    const kwin_idt = "read the IDT (sidt): fault, fsr 0x5: present";    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc, smp.spawn, smp.devices, iommu.spawn, iommu.devices, smp.kwindow, iommu.kwindow }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -369,6 +369,8 @@ pub fn build(b: *std.Build) void {
         .{ .task = alloc_task, .markers = &.{"ZEL4-ALLOC-OK"}, .zel4_markers = &.{"ZEL4-ALLOC-OK"} },
         // M10: processes (user/proc).
         .{ .task = up.spawn, .markers = &.{"ZEL4-SPAWN-OK"}, .zel4_markers = &.{"ZEL4-SPAWN-OK"} },
+        // M11: device memory (user/mem).
+        .{ .task = up.devices, .markers = &.{"ZEL4-DEVICES-OK"}, .zel4_markers = &.{"ZEL4-DEVICES-OK"} },
         // What of the kernel a user address space maps: all of it (present,
         // supervisor-only) without the SKIM window; the SKIM steps look for
         // what is missing with it.
@@ -392,7 +394,7 @@ pub fn build(b: *std.Build) void {
     // cores, and with two and eight (below and above its node limit).
     const test_ref_smp = b.step("test-ref-smp", "Boot the SMP reference kernel with each SMP root task on each baseline CPU model, -smp 2, 4 and 8 (M8)");
     {
-        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.kwindow };
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.devices, smp.kwindow };
         for (cpus) |cpu| for (checks, smp_tasks) |c, task| for ([_][]const u8{ "2", "4", "8" }) |n| {
             test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, task, c.markers, &.{ "-smp", n }));
         };
@@ -403,7 +405,7 @@ pub fn build(b: *std.Build) void {
     // does not use).
     const test_ref_iommu = b.step("test-ref-iommu", "Boot the IOMMU reference kernel with each IOMMU-configuration root task on each baseline CPU model, with and without QEMU's intel-iommu (M9)");
     {
-        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.spawn, iommu.kwindow };
+        const iommu_tasks = [_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.spawn, iommu.devices, iommu.kwindow };
         for (cpus) |cpu| for (checks, iommu_tasks) |c, task| {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{}));
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
@@ -612,7 +614,7 @@ pub fn build(b: *std.Build) void {
     // CPU at -smp 4, where the SMP kernels without the window stop; and the
     // boot logs compared at -smp 1, 2, 4 and 8.
     {
-        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.kwindow };
+        const smp_tasks = [_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.devices, smp.kwindow };
         const meltdown_cpu = "Skylake-Client,+pdpe1gb,+arch-capabilities,-rdctl-no,vendor=GenuineIntel";
         for (checks, smp_tasks) |c, task| {
             const is_kwin = c.task == kwindow_task;
@@ -660,7 +662,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
     test_bootlog_smp.dependOn(test_bootlog_smp1);
     for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.kwindow }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.devices, smp.kwindow }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
@@ -716,7 +718,7 @@ pub fn build(b: *std.Build) void {
             end: []const u8 = halt,
         };
         var cases: std.ArrayList(Case) = .empty;
-        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.spawn, iommu.kwindow }) |task| {
+        for ([_]*std.Build.Step.Compile{ iommu.stub, iommu.bidump, iommu.tests, iommu.hello, iommu.caps, iommu.alloc, iommu.spawn, iommu.devices, iommu.kwindow }) |task| {
             cases.append(b.allocator, .{ .name = "none", .task = task }) catch @panic("OOM");
             cases.append(b.allocator, .{ .name = "vtd", .task = task, .args = vtd }) catch @panic("OOM");
         }
@@ -1308,7 +1310,7 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp_grub = b.step("test-bootlog-smp-grub", "Compare zeL4's SMP kernel with the patched SMP reference through GRUB/UEFI, boot log to halt, -smp 4 and 8 (M8)");
     for ([_][]const u8{ "4", "8" }) |n| {
         grub_smp.qemu_extra = b.allocator.dupe([]const u8, &.{ "-smp", n }) catch @panic("OOM");
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.kwindow }) |task| {
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.devices, smp.kwindow }) |task| {
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]bool{ true, false }, 0..) |is_ref, i| {
@@ -2236,6 +2238,8 @@ const Configured = struct {
     /// M10: the processes' root task, and the child it embeds.
     spawn: *std.Build.Step.Compile,
     spawn_child: *std.Build.Step.Compile,
+    /// M11: the root task that finds the machine's devices.
+    devices: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2426,6 +2430,11 @@ fn configure(
     spawn_task.root_module.addImport("mem", mem_module);
     spawn_task.root_module.addImport("proc", proc_module);
     spawn_task.root_module.addAnonymousImport("spawn_child_elf", .{ .root_source_file = spawn_child.getEmittedBin() });
+    // devices: M11, device memory by physical address.
+    const devices_task = userImage(b, b.fmt("devices-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
+    devices_task.root_module.addImport("sel4", libsel4.sel4);
+    devices_task.root_module.addImport("rt", rt_module);
+    devices_task.root_module.addImport("mem", mem_module);
     const kwindow = userImage(b, b.fmt("kwindow-roottask{s}", .{suffix}), "user/kwindow/main.zig", user_target, optimize);
     kwindow.root_module.addImport("sel4", libsel4.sel4);
     kwindow.root_module.addImport("rt", rt_module);
@@ -2487,6 +2496,7 @@ fn configure(
         .alloc = alloc_task,
         .spawn = spawn_task,
         .spawn_child = spawn_child,
+        .devices = devices_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,

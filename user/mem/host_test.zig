@@ -7,4 +7,5 @@ test {
     _ = @import("slots.zig");
     _ = @import("place.zig");
     _ = @import("pages.zig");
+    _ = @import("device.zig");
 }

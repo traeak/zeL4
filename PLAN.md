@@ -2704,6 +2704,98 @@ PCI segment (reported), AML, and drivers.
   - Not tested: a real machine (the stick entry waits for one), a BAR large
     enough for 2 MiB frames, and the SMP configuration with an `edu`.
 
+**M12. MSI and MSI-X** (planned 2026-12-22). A device's interrupts reach the
+process that drives it. The other half of layer 4's "PCIe" in "Userspace,
+drivers and the GPU" below; DMA memory is M13. It needs no kernel change.
+
+What it starts from, tried with a throwaway root task in QEMU on the
+reference (one core, SMP, IOMMU) and on zeL4 (2026-12-22):
+
+- The kernels' part is there: `seL4_IRQControl_GetMSI` gives a handler cap for
+  a vector. It is ported, but `user/tests` has only its errors; that a
+  device's MSI arrives was never tested. The kernel records the function it is
+  told and checks nothing: user level writes the message, to 0xfee00000 plus
+  the local APIC's ID in bits 12 to 19, data `vector + IRQ_OFFSET`. Vectors
+  are 0 to 107, for all devices together.
+- An MSI is a write by the device, so it needs bus mastering, which M11's step
+  4 turns off. With it off the interrupt is lost: turning it on later does not
+  bring it.
+- The kernel cannot mask an MSI. The next one arrives without an acknowledge.
+- MSI-X can be masked, by entry, in the device's own table. One raised
+  meanwhile is pending and arrives when the entry is unmasked.
+- QEMU's `edu` raises an MSI on a register write. Its `e1000e` does the same
+  for MSI-X, without DMA; the table is in BAR 3, away from the registers.
+- **A device that can write memory can raise any vector.** 4 bytes of DMA
+  from `edu` to 0xfee00000 reached the handler of another vector. An IOMMU
+  does not stop it: with `intel-iommu` on both kernels, and with `amd-iommu`
+  on zeL4, DMA to memory was refused and this was not. The hardware's answer
+  is interrupt remapping, which neither kernel uses.
+
+| A process has a device with | What the device can reach for it |
+|---|---|
+| bus mastering off | nothing, and there are no MSIs |
+| bus mastering on, no IOMMU | all of memory, and every vector |
+| bus mastering on, an IOMMU | the memory mapped for it, and every vector |
+
+Steps, each with its own commit:
+
+1. **MSI** (`user/irq`, and the capability in `user/pci`). Vectors given out
+   and taken back, a handler cap and a badged notification for one, the
+   message, and the capability programmed: 32-bit and 64-bit forms, one
+   message, the mask bits where there are any. *Check: `edu`'s interrupt
+   arrives with its badge; none with bus mastering off; a second one without
+   an acknowledge; none after it is turned off. Host tests of the registers
+   written, for each form.*
+2. **MSI-X** (`user/pci`). The table found (which BAR, where, how many
+   entries; all untrusted: it must lie in the BAR), entries written while
+   masked, masked and unmasked one at a time. *Check: `e1000e`'s interrupt on
+   two entries with two badges; one held by the mask and delivered after it.
+   Host tests on QEMU's and made-up tables, each refusal.*
+3. **Interrupts for a process.** The child gets the registers and a
+   notification it can only wait on: not the handler, not configuration
+   space, not the table. *Check: a child sleeps until `edu`'s factorial is
+   done, and one gets `e1000e`'s; writing to the table's page is a fault its
+   parent gets; a BAR where the table shares a page with registers is
+   refused.*
+4. **Taking it back.** The parent stops a device whose process has ended:
+   interrupts off, bus mastering off, handler deleted, vector free for the
+   next. *Check: a second child gets the same device and vector and sees
+   nothing of the first's; an interrupt raised in between is not delivered to
+   it. With SMP, an interrupt sent to each core. The stick's `devices` entry
+   also prints how many messages each function has and where its table is.*
+
+Decisions proposed:
+
+- The parent keeps the MSI-X table. An entry is an address and a value the
+  device writes: whoever writes entries writes memory.
+- A device given to a process with bus mastering on is a separate call whose
+  name says so. Without an IOMMU that process is trusted with everything, and
+  until M13 only the tests use it.
+- A driver must take an interrupt as a hint and read its device's status,
+  since another device can raise its vector.
+- One message for each function with plain MSI. Several need consecutive
+  vectors and one handler for each, and what needs several has MSI-X.
+- No INTx: which pin it is on is known only to AML, as M11 says.
+
+What to watch for:
+
+- "Nothing arrived" needs a time limit, and output must not depend on it:
+  the positive case comes first, and what is printed is the outcome.
+- The kernel prints a line for an interrupt with no notification or no
+  handler ("Undelivered IRQ", "Received disabled IRQ"). Both kernels print the
+  same, but only if the order of raising and deleting is fixed.
+- `e1000e` raises its next interrupt only once the cause register was read.
+- Table entries take 32-bit accesses, on uncached memory.
+- Plant: the mask left set, the vector without its offset, the upper address
+  not cleared, an entry one off, a table past its BAR accepted, a vector
+  given out twice.
+
+Not in M12: interrupt remapping (a kernel feature upstream lacks; worth its
+own milestone if untrusted drivers are wanted), DMA memory (M13), several
+messages with MSI, and moving an interrupt between cores while in use.
+
+*Status: planned.*
+
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 

@@ -2074,6 +2074,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
+    // libsel4's numeric conversions (sel4.as).
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("libsel4/as.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
     // M10: the bookkeeping of user/mem.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2281,7 +2287,7 @@ fn configure(
     // ---- libsel4 (M5) ----
     // Modules: sel4_types (libsel4/types.zig), sel4_sys (libsel4/sys.zig),
     // sel4_client (the generated stubs) and sel4 (libsel4/sel4.zig, the
-    // root: types, sys, client, api), and sel4_config (the configuration,
+    // root: types, sys, client, caps, as, api), and sel4_config (the configuration,
     // for types.zig). A user image takes
     // `exe.root_module.addImport("sel4", libsel4.sel4)`. The modules take
     // the target of the image that imports them.
@@ -2333,9 +2339,12 @@ fn configure(
             .{ .name = "sel4_caps_core", .module = caps_core_m },
         },
     });
+    // Numeric conversions by type name (sel4.as; libsel4/as.zig).
+    const as_m = b.createModule(.{ .root_source_file = b.path("libsel4/as.zig") });
     const sel4_m = b.createModule(.{
         .root_source_file = b.path("libsel4/sel4.zig"),
         .imports = &.{
+            .{ .name = "sel4_as", .module = as_m },
             .{ .name = "sel4_types", .module = types_m },
             .{ .name = "sel4_sys", .module = sys_m },
             .{ .name = "sel4_client", .module = client_m },

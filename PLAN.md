@@ -2333,6 +2333,12 @@ library is right, since a library bug prints the same on both. So each
 layer needs its own expectations (failure counting and a marker) and host
 tests, and its planted bug goes in the library.
 
+Numeric conversions (2026-12-21): `libsel4/as.zig`, the user's, is
+`sel4.as`: `as.u32(x)` instead of `@as(u32, @intCast(x))`, and the same for
+floats; out-of-range values panic in the safe modes, as the builtins do.
+Its tests run in `zig build test`. It is for user code; the kernel does
+not import libsel4.
+
 Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
 
 *Status: steps 1 and 2 done (2026-12-20).*

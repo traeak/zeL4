@@ -3,6 +3,7 @@
 // Section 1: CNode invocations, untyped retype, delete and revoke.
 
 const sel4 = @import("sel4.zig");
+const cast = @import("sel4").cast;
 const Word = sel4.Word;
 const c = @import("common.zig");
 const print = c.print;
@@ -52,7 +53,7 @@ pub fn run() void {
     expect("retype cnode size 63", retype(sel4.CapTableObject, 63, 0, 1), sel4.RangeError);
     expect("retype count 0", retype(sel4.EndpointObject, 0, 0, 0), sel4.RangeError);
     expect("retype count 257", retype(sel4.EndpointObject, 0, 0, 257), sel4.RangeError);
-    const root_slots = @as(Word, 1) << @intCast(c.bi.initThreadCNodeSizeBits);
+    const root_slots = @as(Word, 1) << cast(u6, c.bi.initThreadCNodeSizeBits);
     expect("retype offset past cnode", sel4.untypedRetype(c.ut, sel4.EndpointObject, 0, root, 0, 0, root_slots, 1), sel4.RangeError);
     expect("retype window past cnode", sel4.untypedRetype(c.ut, sel4.EndpointObject, 0, root, 0, 0, root_slots - 1, 2), sel4.RangeError);
     expect("retype into occupied", sel4.untypedRetype(c.ut, sel4.EndpointObject, 0, root, 0, 0, sel4.CapInitThreadTCB, 1), sel4.DeleteFirst);

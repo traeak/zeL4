@@ -13,6 +13,7 @@
 // end, or giving up on it.
 
 const sel4 = @import("sel4.zig");
+const cast = @import("sel4").cast;
 const c = @import("common.zig");
 const dma = @import("dma.zig");
 const rt = @import("rt");
@@ -175,7 +176,7 @@ fn sharedPage() dma.Page {
 fn isDeviceMemory(paddr: Word) bool {
     const n = c.bi.untyped.end - c.bi.untyped.start;
     for (c.bi.untypedList[0..n]) |u| {
-        if (u.isDevice != 0 and u.paddr <= paddr and paddr - u.paddr < @as(Word, 1) << @intCast(u.sizeBits)) return true;
+        if (u.isDevice != 0 and u.paddr <= paddr and paddr - u.paddr < @as(Word, 1) << cast(u6, u.sizeBits)) return true;
     }
     return false;
 }
@@ -217,7 +218,7 @@ fn controller(dev: Word, fun: Word) void {
         print("no codec: skipped\n", .{});
         return;
     }
-    a.codec = @intCast(@ctz(codecs));
+    a.codec = cast(u4, @ctz(codecs));
     const failures = c.failures;
     dma.mint(&a.d, 5 + n);
 

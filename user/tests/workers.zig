@@ -10,6 +10,7 @@
 const std = @import("std");
 const sel4 = @import("sel4.zig");
 const libsel4 = @import("sel4");
+const cast = libsel4.cast;
 const rt = @import("rt");
 const c = @import("common.zig");
 const Word = sel4.Word;
@@ -121,7 +122,7 @@ var report_buf: [sel4.MsgMaxLength]Word = undefined;
 fn handle(id: Word, m: Msg) Msg {
     var r: Msg = .{};
     r.info.label = m.info.label;
-    switch (@as(Cmd, @fromBackingInt(@intCast(m.info.label)))) {
+    switch (@as(Cmd, @fromBackingInt(cast(u64, m.info.label)))) {
         .hello => print("worker {d}: hello\n", .{id}),
         .echo => {
             r = m;

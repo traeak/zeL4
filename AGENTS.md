@@ -46,7 +46,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
                               sel4test-patches/ for the patched sel4test (BSD-2-Clause)
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
-libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates; as.zig the numeric conversions by type name (sel4.as: as.u32(x))
+libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates; cast.zig the numeric conversions (sel4.cast: cast(u32, x))
 user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators) and alloc, kwindow, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const sel4 = @import("sel4");
+const cast = sel4.cast;
 const rt = @import("rt");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -152,7 +153,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     word.* = 0xfeed;
     expectEq("written and read back", word.*, 0xfeed);
     if (frame.getAddress()) |paddr| {
-        const inside = info.paddr <= paddr and paddr < info.paddr + (@as(u64, 1) << @intCast(info.sizeBits));
+        const inside = info.paddr <= paddr and paddr < info.paddr + (@as(u64, 1) << cast(u6, info.sizeBits));
         expectEq("frame address inside the untyped", @intFromBool(inside), 1);
     } else |e| expect("frame address", e, null);
     expect("unmap the frame", frame.unmap(), null);

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const sel4 = @import("sel4");
+const cast = sel4.cast;
 const rt = @import("rt");
 const mem = @import("mem");
 const caps = sel4.caps;
@@ -70,7 +71,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     const count = bi.untyped.end - bi.untyped.start;
     for (bi.untypedList[0..count], 0..) |u, i| {
         if (u.isDevice != 0 or u.paddr < 0x1000000 or n == entries.len) continue;
-        entries[n] = .{ .cap = .from(bi.untyped.start + i), .ut = .{ .paddr = u.paddr, .size_bits = @intCast(u.sizeBits) } };
+        entries[n] = .{ .cap = .from(bi.untyped.start + i), .ut = .{ .paddr = u.paddr, .size_bits = cast(u6, u.sizeBits) } };
         n += 1;
     }
     var objects: mem.Objects = .{ .cnode = root, .slots = &slots, .untypeds = entries[0..n] };
@@ -176,7 +177,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     // ---- growing by appends: the list stays at the window's base ----
     {
         var list: std.ArrayList(u32) = .empty;
-        for (0..100_000) |i| list.append(a, @intCast(i)) catch {
+        for (0..100_000) |i| list.append(a, cast(u32, i)) catch {
             failures += 1;
             break;
         };

@@ -5,6 +5,7 @@
 // talks to the kernel, so it has host tests. Single-threaded.
 
 const std = @import("std");
+const cast = @import("sel4_cast").cast;
 
 pub const Slots = struct {
     /// The first slot of the range.
@@ -31,7 +32,7 @@ pub const Slots = struct {
         while (k < n) : (k += 1) {
             const i = (s.hint + k) % n;
             const word = &s.bits[i / 64];
-            const mask = @as(u64, 1) << @intCast(i % 64);
+            const mask = @as(u64, 1) << cast(u6, i % 64);
             if (word.* & mask == 0) {
                 word.* |= mask;
                 s.hint = (i + 1) % n;
@@ -45,8 +46,8 @@ pub const Slots = struct {
     /// Give a slot back. The caller has emptied it (CNode delete).
     pub fn free(s: *Slots, slot: u64) void {
         std.debug.assert(s.start <= slot and slot < s.start + s.capacity());
-        const i: usize = @intCast(slot - s.start);
-        const mask = @as(u64, 1) << @intCast(i % 64);
+        const i = cast(usize, slot - s.start);
+        const mask = @as(u64, 1) << cast(u6, i % 64);
         std.debug.assert(s.bits[i / 64] & mask != 0);
         s.bits[i / 64] &= ~mask;
         s.used -= 1;

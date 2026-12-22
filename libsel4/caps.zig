@@ -16,6 +16,7 @@
 // nbRecv, replyRecv, Notification.wait, poll): under MCS they take a reply
 // object, and only they change.
 
+const cast = @import("sel4_cast").cast;
 const sel4 = @import("sel4_types");
 const sys = @import("sel4_sys");
 
@@ -71,21 +72,21 @@ pub fn message(label: Word, length: Word, extra_caps: Word) MessageInfo {
 }
 
 pub fn setMR(i: usize, v: Word) void {
-    sys.seL4_SetMR(@intCast(i), v);
+    sys.seL4_SetMR(cast(c_int, i), v);
 }
 
 pub fn getMR(i: usize) Word {
-    return sys.seL4_GetMR(@intCast(i));
+    return sys.seL4_GetMR(cast(c_int, i));
 }
 
 /// Cap `i` of the next message sent.
 pub fn setCap(i: usize, cap: CPtr) void {
-    sys.seL4_SetCap(@intCast(i), cap.cptr());
+    sys.seL4_SetCap(cast(c_int, i), cap.cptr());
 }
 
 /// The badge of unwrapped cap `i` of the last message received.
 pub fn getBadge(i: usize) Word {
-    return sys.seL4_GetBadge(@intCast(i));
+    return sys.seL4_GetBadge(cast(c_int, i));
 }
 
 /// Where a received cap goes: slot `index` of the CNode `root` resolves

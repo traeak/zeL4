@@ -2025,6 +2025,7 @@ pub fn build(b: *std.Build) void {
         const core_mod = b.createModule(.{
             .root_source_file = b.path("libsel4/caps.zig"),
             .imports = &.{
+                .{ .name = "sel4_cast", .module = b.createModule(.{ .root_source_file = b.path("libsel4/cast.zig") }) },
                 .{ .name = "sel4_types", .module = types_mod },
                 .{ .name = "sel4_sys", .module = mock_mod },
             },
@@ -2074,9 +2075,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
-    // libsel4's numeric conversions (sel4.as).
+    // libsel4's numeric conversions (sel4.cast).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("libsel4/as.zig"),
+        .root_source_file = b.path("libsel4/cast.zig"),
         .target = host,
         .optimize = optimize,
     }) })).step);
@@ -2085,6 +2086,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("user/mem/host_test.zig"),
         .target = host,
         .optimize = optimize,
+        .imports = &.{.{ .name = "sel4_cast", .module = b.createModule(.{ .root_source_file = b.path("libsel4/cast.zig") }) }},
     }) })).step);
 
     // Generated code is only analysed when referenced, so reference all of it.
@@ -2195,6 +2197,8 @@ const Libsel4 = struct {
     sys: *std.Build.Module,
     client: *std.Build.Module,
     sel4: *std.Build.Module,
+    /// libsel4/cast.zig alone, for modules such as user/mem that sel4 is not given to.
+    cast: *std.Build.Module,
 };
 
 /// One kernel configuration's generated code, libsel4, root task runtime
@@ -2287,7 +2291,7 @@ fn configure(
     // ---- libsel4 (M5) ----
     // Modules: sel4_types (libsel4/types.zig), sel4_sys (libsel4/sys.zig),
     // sel4_client (the generated stubs) and sel4 (libsel4/sel4.zig, the
-    // root: types, sys, client, caps, as, api), and sel4_config (the configuration,
+    // root: types, sys, client, caps, cast, api), and sel4_config (the configuration,
     // for types.zig). A user image takes
     // `exe.root_module.addImport("sel4", libsel4.sel4)`. The modules take
     // the target of the image that imports them.
@@ -2299,6 +2303,8 @@ fn configure(
     const arch_types_index = comptime for (zconfig.bitfields, 0..) |bf, i| {
         if (std.mem.eql(u8, bf.name, "sel4_arch_types")) break i;
     } else unreachable;
+    // Numeric conversions (sel4.cast; libsel4/cast.zig).
+    const cast_m = b.createModule(.{ .root_source_file = b.path("libsel4/cast.zig") });
     const types_m = b.createModule(.{
         .root_source_file = b.path("libsel4/types.zig"),
         .imports = &.{
@@ -2310,6 +2316,7 @@ fn configure(
     const sys_m = b.createModule(.{
         .root_source_file = b.path("libsel4/sys.zig"),
         .imports = &.{
+            .{ .name = "sel4_cast", .module = cast_m },
             .{ .name = "sel4_types", .module = types_m },
             .{ .name = "api", .module = api_module },
         },
@@ -2327,6 +2334,7 @@ fn configure(
     const caps_core_m = b.createModule(.{
         .root_source_file = b.path("libsel4/caps.zig"),
         .imports = &.{
+            .{ .name = "sel4_cast", .module = cast_m },
             .{ .name = "sel4_types", .module = types_m },
             .{ .name = "sel4_sys", .module = sys_m },
         },
@@ -2339,12 +2347,10 @@ fn configure(
             .{ .name = "sel4_caps_core", .module = caps_core_m },
         },
     });
-    // Numeric conversions by type name (sel4.as; libsel4/as.zig).
-    const as_m = b.createModule(.{ .root_source_file = b.path("libsel4/as.zig") });
     const sel4_m = b.createModule(.{
         .root_source_file = b.path("libsel4/sel4.zig"),
         .imports = &.{
-            .{ .name = "sel4_as", .module = as_m },
+            .{ .name = "sel4_cast", .module = cast_m },
             .{ .name = "sel4_types", .module = types_m },
             .{ .name = "sel4_sys", .module = sys_m },
             .{ .name = "sel4_client", .module = client_m },
@@ -2352,7 +2358,7 @@ fn configure(
             .{ .name = "api", .module = api_module },
         },
     });
-    const libsel4: Libsel4 = .{ .types = types_m, .sys = sys_m, .client = client_m, .sel4 = sel4_m };
+    const libsel4: Libsel4 = .{ .types = types_m, .sys = sys_m, .client = client_m, .sel4 = sel4_m, .cast = cast_m };
 
     // ---- root task images ----
     // stub: prints a marker and halts. bidump: prints the bootinfo frame and
@@ -2376,7 +2382,10 @@ fn configure(
     // alloc: M10 step 2, the allocators of user/mem on both kernels.
     const mem_module = b.createModule(.{
         .root_source_file = b.path("user/mem/mem.zig"),
-        .imports = &.{.{ .name = "sel4", .module = libsel4.sel4 }},
+        .imports = &.{
+            .{ .name = "sel4", .module = libsel4.sel4 },
+            .{ .name = "sel4_cast", .module = libsel4.cast },
+        },
     });
     const alloc_task = userImage(b, b.fmt("alloc-roottask{s}", .{suffix}), "user/alloc/main.zig", user_target, optimize);
     alloc_task.root_module.addImport("sel4", libsel4.sel4);

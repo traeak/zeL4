@@ -17,6 +17,7 @@
 // this file.
 
 const sel4 = @import("sel4.zig");
+const cast = @import("sel4").cast;
 const c = @import("common.zig");
 const rt = @import("rt");
 const Word = sel4.Word;
@@ -125,8 +126,8 @@ fn deviceUntyped(paddr: Word) Piece {
     }
     const n = c.bi.untyped.end - c.bi.untyped.start;
     for (c.bi.untypedList[0..n], 0..) |u, i| {
-        if (u.isDevice != 0 and within(paddr, u.paddr, @intCast(u.sizeBits)))
-            return .{ .cap = c.bi.untyped.start + i, .paddr = u.paddr, .bits = @intCast(u.sizeBits) };
+        if (u.isDevice != 0 and within(paddr, u.paddr, cast(u6, u.sizeBits)))
+            return .{ .cap = c.bi.untyped.start + i, .paddr = u.paddr, .bits = cast(u6, u.sizeBits) };
     }
     @panic("no device untyped for the registers");
 }

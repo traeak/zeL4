@@ -19,6 +19,7 @@
 // with sysret, so rcx and r11 are lost, and the stack pointer is saved in
 // rbx across the call.
 
+const cast = @import("sel4_cast").cast;
 const types = @import("sel4_types");
 const api = @import("api");
 
@@ -43,11 +44,11 @@ pub fn seL4_GetIPCBuffer() *seL4_IPCBuffer {
 }
 
 pub fn seL4_GetMR(i: c_int) seL4_Word {
-    return seL4_GetIPCBuffer().msg[@intCast(i)];
+    return seL4_GetIPCBuffer().msg[cast(usize, i)];
 }
 
 pub fn seL4_SetMR(i: c_int, mr: seL4_Word) void {
-    seL4_GetIPCBuffer().msg[@intCast(i)] = mr;
+    seL4_GetIPCBuffer().msg[cast(usize, i)] = mr;
 }
 
 pub fn seL4_GetUserData() seL4_Word {
@@ -59,15 +60,15 @@ pub fn seL4_SetUserData(data: seL4_Word) void {
 }
 
 pub fn seL4_GetBadge(i: c_int) seL4_Word {
-    return seL4_GetIPCBuffer().caps_or_badges[@intCast(i)];
+    return seL4_GetIPCBuffer().caps_or_badges[cast(usize, i)];
 }
 
 pub fn seL4_GetCap(i: c_int) seL4_CPtr {
-    return seL4_GetIPCBuffer().caps_or_badges[@intCast(i)];
+    return seL4_GetIPCBuffer().caps_or_badges[cast(usize, i)];
 }
 
 pub fn seL4_SetCap(i: c_int, cptr: seL4_CPtr) void {
-    seL4_GetIPCBuffer().caps_or_badges[@intCast(i)] = cptr;
+    seL4_GetIPCBuffer().caps_or_badges[cast(usize, i)] = cptr;
 }
 
 pub fn seL4_GetCapReceivePath(receiveCNode: ?*seL4_CPtr, receiveIndex: ?*seL4_CPtr, receiveDepth: ?*seL4_Word) void {

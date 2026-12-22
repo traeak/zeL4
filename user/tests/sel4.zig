@@ -12,6 +12,7 @@
 const std = @import("std");
 pub const api = @import("api");
 const libsel4 = @import("sel4");
+const cast = libsel4.cast;
 const t = libsel4.types;
 const lsys = libsel4.sys;
 const client = @import("client_rec");
@@ -204,8 +205,8 @@ pub const Msg = struct {
 /// Put a message in the IPC buffer (libsel4 moves the first four words to
 /// registers) and return its tag.
 fn load(label: Word, mrs: []const Word, caps: []const CPtr) t.seL4_MessageInfo_t {
-    for (mrs, 0..) |m, i| lsys.seL4_SetMR(@intCast(i), m);
-    for (caps, 0..) |c, i| lsys.seL4_SetCap(@intCast(i), c);
+    for (mrs, 0..) |m, i| lsys.seL4_SetMR(cast(c_int, i), m);
+    for (caps, 0..) |c, i| lsys.seL4_SetCap(cast(c_int, i), c);
     return t.seL4_MessageInfo_t.new(label, 0, caps.len, mrs.len);
 }
 
@@ -213,7 +214,7 @@ fn load(label: Word, mrs: []const Word, caps: []const CPtr) t.seL4_MessageInfo_t
 fn store(info: t.seL4_MessageInfo_t, badge: Word) Msg {
     var m: Msg = .{ .badge = badge, .info = @bitCast(info.words[0]) };
     const n = @min(m.info.length, MsgMaxLength);
-    for (0..@max(n, 4)) |i| m.mr[i] = lsys.seL4_GetMR(@intCast(i));
+    for (0..@max(n, 4)) |i| m.mr[i] = lsys.seL4_GetMR(cast(c_int, i));
     m.caps = ipcBuffer().caps_or_badges;
     return m;
 }
@@ -281,7 +282,7 @@ pub fn invoke(cap: CPtr, label: Label, mrs: []const Word, caps: []const CPtr) Ms
 fn stubReply() Msg {
     var m: Msg = .{ .info = @bitCast(rec.last_info.words[0]) };
     const n = @min(m.info.length, MsgMaxLength);
-    for (0..@max(n, 4)) |i| m.mr[i] = if (i < 4) rec.last_mrs[i] else lsys.seL4_GetMR(@intCast(i));
+    for (0..@max(n, 4)) |i| m.mr[i] = if (i < 4) rec.last_mrs[i] else lsys.seL4_GetMR(cast(c_int, i));
     return m;
 }
 

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const libsel4 = @import("sel4");
+const cast = libsel4.cast;
 const sel4 = @import("sel4.zig");
 const c = @import("common.zig");
 const w = @import("workers.zig");
@@ -194,11 +195,11 @@ fn threadMain(id: Word) callconv(.c) noreturn {
         switch (s.op) {
             .ud2 => {
                 asm volatile ("ud2" ::: .{ .memory = true });
-                record(.{ .id = @intCast(id), .op = .ud2 });
+                record(.{ .id = cast(u8, id), .op = .ud2 });
                 continue;
             },
             .mark => {
-                record(.{ .id = @intCast(id), .op = .mark });
+                record(.{ .id = cast(u8, id), .op = .mark });
                 continue;
             },
             else => {},
@@ -226,10 +227,10 @@ fn threadMain(id: Word) callconv(.c) noreturn {
             : [b] "=r" (-> Word),
         );
         if (s.op == .send or s.op == .signal) {
-            record(.{ .id = @intCast(id), .op = s.op, .bad = r.bad, .fs_ok = fs == fsBase(id) });
+            record(.{ .id = cast(u8, id), .op = s.op, .bad = r.bad, .fs_ok = fs == fsBase(id) });
         } else {
             record(.{
-                .id = @intCast(id),
+                .id = cast(u8, id),
                 .op = s.op,
                 .badge = r.rdi,
                 .info = @bitCast(r.rsi),
@@ -345,7 +346,7 @@ fn signal(cap: Word) Step {
 }
 /// A kernel invocation by a thread.
 fn invoke(cap: Word, label: sel4.Label, mrs: []const Word, caps: []const Word) Step {
-    var s: Step = .{ .op = .call, .cap = cap, .info = .{ .label = @intCast(@backingInt(label)), .length = @intCast(mrs.len), .extraCaps = @intCast(caps.len) } };
+    var s: Step = .{ .op = .call, .cap = cap, .info = .{ .label = cast(u52, @backingInt(label)), .length = cast(u7, mrs.len), .extraCaps = cast(u2, caps.len) } };
     @memcpy(s.mr[0..mrs.len], mrs);
     @memcpy(s.caps[0..caps.len], caps);
     return s;

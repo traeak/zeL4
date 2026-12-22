@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const sel4 = @import("sel4");
+const cast = sel4.cast;
 const rt = @import("rt");
 const t = sel4.types;
 const sys = sel4.sys;
@@ -73,7 +74,7 @@ fn threadMain(arg: usize) callconv(.c) noreturn {
     print("thread: arg {x}, badge {x}, label {x}, {d} words, {d} caps\n", .{ arg, badge, info.get_label(), info.get_length(), info.get_extraCaps() });
     print("thread: thread-local word {x}\n", .{tls_word});
     var sum: t.seL4_Word = 0;
-    for (0..info.get_length()) |i| sum +%= sys.seL4_GetMR(@intCast(i));
+    for (0..info.get_length()) |i| sum +%= sys.seL4_GetMR(cast(c_int, i));
     print("thread: received cap type {d}\n", .{sys.seL4_DebugCapIdentify(received)});
     sys.seL4_SetMR(0, sum);
     sys.seL4_SetMR(1, info.get_length());
@@ -130,7 +131,7 @@ pub fn main(boot: *const t.seL4_BootInfo) void {
 
     // Call with 10 words (6 through the IPC buffer) and the notification
     // cap.
-    for (0..10) |i| sys.seL4_SetMR(@intCast(i), 0x100 + i);
+    for (0..10) |i| sys.seL4_SetMR(cast(c_int, i), 0x100 + i);
     sys.seL4_SetCap(0, ntfn);
     const reply = sys.seL4_Call(ep, t.seL4_MessageInfo_t.new(0x1234, 0, 1, 10));
     print("root: reply label {x}, sum {x}, count {d}\n", .{ reply.get_label(), sys.seL4_GetMR(0), sys.seL4_GetMR(1) });

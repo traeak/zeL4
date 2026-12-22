@@ -18,6 +18,7 @@
 const std = @import("std");
 const sel4 = @import("sel4.zig");
 const libsel4 = @import("sel4");
+const cast = libsel4.cast;
 const rt = @import("rt");
 const c = @import("common.zig");
 const w = @import("workers.zig");
@@ -111,7 +112,7 @@ fn apicId() Word {
 fn handle(id: Word, m: Msg) ?Msg {
     var r: Msg = .{};
     r.info.label = m.info.label;
-    switch (@as(Cmd, @fromBackingInt(@intCast(m.info.label)))) {
+    switch (@as(Cmd, @fromBackingInt(cast(u64, m.info.label)))) {
         .echo => r = m,
         .apic_id => {
             r.mr[0] = apicId();

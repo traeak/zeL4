@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const sel4 = @import("sel4");
+const cast = sel4.cast;
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -54,7 +55,7 @@ pub fn objectBits(obj_type: Word, size_bits: Word) ?u6 {
         else => return null,
     };
     if (63 < b) return null;
-    return @intCast(b);
+    return cast(u6, b);
 }
 
 pub const Objects = struct {

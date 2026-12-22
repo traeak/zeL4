@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const sel4 = @import("sel4");
+const cast = sel4.cast;
 const rt = @import("rt");
 const t = sel4.types;
 const sys = sel4.sys;
@@ -117,7 +118,7 @@ var tsc_mhz: u32 = 0;
 var results: [batches]u64 = @splat(0);
 
 fn measure(comptime op: Op) void {
-    for (0..10) |i| sys.seL4_SetMR(@intCast(i), 0x100 + i);
+    for (0..10) |i| sys.seL4_SetMR(cast(c_int, i), 0x100 + i);
     for (0..warmup) |_| runOnce(op);
     for (&results) |*r| {
         const t0 = rdtsc();

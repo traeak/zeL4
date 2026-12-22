@@ -2342,7 +2342,7 @@ not import libsel4. Every `@intCast` in libsel4 and `user/` uses it.
 
 Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
 
-*Status: steps 1 and 2 done (2026-12-20).*
+*Status: steps 1 and 2 done (2026-12-20), step 3 done (2026-12-21).*
 - Step 1, the typed libsel4: `sel4.caps`. `tools/idlgen --typed`
   (`tools/idlgen/typed.zig`) writes `sel4_caps.zig`: for each capability
   kind of the stubs (CNode, TCB, Untyped, IRQHandler, X86_Page, X86_PDPT,
@@ -2423,6 +2423,64 @@ Not in M10: ACPI and PCIe, MSI-X, DMA, drivers (later milestones).
     `DeleteFirst`, then an assertion); the heap's top not lowered (host
     test and root task); `VSpace` making a page table where a page
     directory is missing (root task; it has no host test).
+- Step 3, processes: `user/proc` (module `proc`, on `mem` and `rt`).
+  - `elf.zig`: ELF64 x86_64 executables (ET_EXEC), written from the ELF
+    specification. Every field is untrusted: checked arithmetic, headers
+    read byte by byte (an embedded image is not aligned). PT_LOAD
+    segments must be in address order, share no page, avoid page 0, end
+    at or below 2^47, hold no more file bytes than memory; the entry must
+    be in an executable segment; at most 16 segments. Other headers are
+    ignored (PT_TLS lies inside a loaded segment).
+  - `proc.zig`: `Process.create` makes a CNode, a PML4 (assigned an
+    ASID from the root task's pool) and a TCB from the parent's
+    `Objects`; fills the CNode as `rt.process` says (the CNode itself
+    with the guard that makes 64-bit cptrs resolve, the TCB, the PML4,
+    the parent's endpoint badged twice, as the process's endpoint and its
+    fault endpoint, with send and grant-reply); loads each segment page
+    by page through a scratch page of the parent's (new frame, zeroed,
+    the file bytes copied, unmapped, mapped into the child writable or
+    read-only by the segment's flags); maps an IPC buffer past a gap
+    after the image; configures the TCB (fault endpoint: the child's
+    slot) and sets its priority. `start` writes the registers: the
+    entry, the IPC buffer in rdi, the argument in rsi. `mapFrame`
+    answers page faults, `stop` suspends, `give` mints a cap into the
+    child's free slots. Nothing is given back (as `mem`).
+  - `rt`: a process mode (`pub const rt_process = true`,
+    `main(arg)`). It starts from the IPC buffer address and argument; when
+    main returns it sends `exit_label` with the code and suspends itself.
+    A panic ends in ud2, a fault its parent receives (seL4_DebugHalt would
+    stop everything). Its stack and TLS are in the image, so the loader
+    brings them. Root tasks are unchanged but for `start`'s two words.
+  - `user/spawn`: the root task embeds `user/spawn/child.zig`'s image
+    (stripped, built per configuration). It first checks that the loader
+    refuses a non-ELF image and a truncated one, then runs three
+    children. Child 1 reports its .data, .bss (more than a page past the
+    file's end), TLS and .rodata as the file has them, counts, calls to
+    add, writes to an unmapped address (the parent gets a VM fault on the
+    fault badge, fsr 0x6, maps a frame and resumes it), reads the value
+    back, and exits. Child 2 finds the same image though child 1 changed
+    its .data (own frames), names an address in its code and writes
+    there: a fault, fsr 0x7, at that address. Child 3 panics: a user
+    exception, number 6. The root task prints only while the child
+    waits for its reply, nothing that depends on the build or kernel.
+    Marker `ZEL4-SPAWN-OK`, in all configurations (the seventh entry of
+    `checks`). Run on the reference first: the same output.
+  - Checks: host tests of `elf.zig` in `zig build test` (made-up
+    images: each refusal; the child's real image, and cut short).
+    Planted, in the library: every segment writable (child 2's write
+    succeeds), the fault endpoint without grant-reply (the kernel's
+    cap fault, the root task waits for ever), the fault badge equal to
+    the process badge, every page copied from the segment's start, the
+    guard a bit short (the child's cap lookups fail), and in `elf.zig`
+    filesz above memsz, a shared page and an entry outside the text
+    accepted (host tests). Not caught: the IPC buffer placed on the
+    image's last page; the x86 kernels replace a mapping without
+    complaint, and the child does not touch that page.
+  - A program on `rt` must refer to it (`comptime { _ = rt; }`): the
+    child first lacked that, and in ReleaseSafe was linked without
+    `_start`, an empty image (LLD only warns). In Debug the panic
+    handler pulled it in. The loader refused the image, and the host
+    test of the child's image fails on it too.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

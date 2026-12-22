@@ -11,6 +11,17 @@
 //
 // and optionally `pub const rt_stack_size: usize` (default 64 KiB).
 //
+// A process started by user/proc (M10 step 3) declares instead
+//
+//     pub const rt_process = true;
+//     pub fn main(arg: usize) void { ... }
+//
+// It starts with its IPC buffer's address and the argument its parent
+// gave; its CSpace is laid out as `process` says. When main returns it
+// sends its parent an exit message and suspends itself; a panic ends in
+// ud2, a fault its parent receives (seL4_DebugHalt would stop the whole
+// system).
+//
 // (the panic handler also pulls in `_start`). When main returns the
 // runtime halts the system through seL4_DebugHalt.
 //
@@ -92,6 +103,40 @@ pub fn tlsVarIn(tp: usize, comptime T: type, this_threads: *T) *T {
     return @ptrFromInt(tp +% offset);
 }
 
+// ---- processes ----
+
+/// Whether this image is a process (user/proc) rather than the root task.
+pub const is_process = @hasDecl(root, "rt_process") and root.rt_process;
+
+/// A process's CSpace, as user/proc makes it: a CNode with a guard that
+/// makes 64-bit cptrs resolve to its slots, holding these caps.
+pub const process = struct {
+    /// The CNode itself, the process's TCB and its PML4.
+    pub const slot_cnode: t.seL4_CPtr = 1;
+    pub const slot_tcb: t.seL4_CPtr = 2;
+    pub const slot_vspace: t.seL4_CPtr = 3;
+    /// The parent's endpoint, badged for this process (send and
+    /// grant-reply: calls).
+    pub const slot_parent: t.seL4_CPtr = 4;
+    /// The same endpoint with another badge: the process's fault endpoint.
+    pub const slot_fault: t.seL4_CPtr = 5;
+    /// The first slot the parent leaves empty.
+    pub const first_free: t.seL4_CPtr = 8;
+    /// The label of the message main's return sends (one word: the exit
+    /// code). Fault messages' labels are the fault types, all below it.
+    pub const exit_label: t.seL4_Word = 0xe817;
+};
+
+/// End a process: tell the parent (process.exit_label, `code`) and
+/// suspend.
+pub fn exit(code: t.seL4_Word) noreturn {
+    comptime std.debug.assert(is_process);
+    sys.seL4_SetMR(0, code);
+    sys.seL4_Send(process.slot_parent, t.seL4_MessageInfo_t.new(process.exit_label, 0, 0, 1));
+    _ = client.seL4_TCB_Suspend(process.slot_tcb);
+    while (true) {}
+}
+
 // ---- output ----
 
 fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -123,6 +168,8 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
     // file is not otherwise guaranteed to be).
     _ = &_start;
     print("panic: {s}\n", .{msg});
+    // A process faults instead: its parent decides what happens.
+    if (is_process) while (true) asm volatile ("ud2");
     sys.seL4_DebugHalt();
     while (true) {}
 }
@@ -137,7 +184,8 @@ var initial_tls: [4096]u8 align(64) = undefined;
 
 export fn _start() callconv(.naked) noreturn {
     // seL4 starts the root task with no stack; rdi holds the bootinfo
-    // frame's address.
+    // frame's address. user/proc starts a process the same way, with its
+    // IPC buffer's address in rdi and its argument in rsi.
     asm volatile (std.fmt.comptimePrint(
             \\leaq zel4_rt_initial_stack+{d}(%%rip), %%rsp
             \\call %[start:P]
@@ -148,17 +196,24 @@ export fn _start() callconv(.naked) noreturn {
     );
 }
 
-fn start(bi: *const t.seL4_BootInfo) callconv(.c) noreturn {
+fn start(a0: usize, a1: usize) callconv(.c) noreturn {
     if (initial_tls.len < tlsSize()) {
         // No TLS yet, so no IPC buffer: print and halt only.
         for ("rt: TLS image too large\n") |c| sys.seL4_DebugPutChar(c);
         sys.seL4_DebugHalt();
     }
     setThreadPointer(tlsInit(&initial_tls));
-    sys.seL4_SetIPCBuffer(bi.ipcBuffer);
-    root.main(bi);
-    sys.seL4_DebugHalt();
-    while (true) {}
+    if (is_process) {
+        sys.seL4_SetIPCBuffer(@ptrFromInt(a0));
+        root.main(a1);
+        exit(0);
+    } else {
+        const bi: *const t.seL4_BootInfo = @ptrFromInt(a0);
+        sys.seL4_SetIPCBuffer(bi.ipcBuffer);
+        root.main(bi);
+        sys.seL4_DebugHalt();
+        while (true) {}
+    }
 }
 
 // ---- threads ----

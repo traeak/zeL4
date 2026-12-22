@@ -359,6 +359,33 @@ test "pci: QEMU's devices" {
     try testing.expectEqual(@as(?Ext, null), try none.next());
 }
 
+test "pci: the command register, and BARs with pages of their own" {
+    var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+    devices[0].set(u32, 4, 0xffff_0405);
+    const before = devices[0];
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    try testing.expectEqual(@as(u16, 0x0403), try Bus.setCommand(&m, f, pci.command.memory, pci.command.bus_master));
+    try testing.expectEqual(@as(u32, 0xffff_0403), devices[0].get(u32, 4));
+    try testing.expectEqualSlices(u8, before.regs[8..], devices[0].regs[8..]);
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+
+    const good: pci.Bar = .{ .index = 0, .kind = .mem32, .address = 0xfebf_1000, .size = 0x1000 };
+    try testing.expect(good.hasOwnPages());
+    var b = good;
+    b.kind = .io;
+    try testing.expect(!b.hasOwnPages());
+    b = good;
+    b.address = 0;
+    try testing.expect(!b.hasOwnPages());
+    b = good;
+    b.size = 0x800;
+    try testing.expect(!b.hasOwnPages());
+    b.size = 0x2000;
+    try testing.expect(!b.hasOwnPages());
+}
+
 test "pci: broken capability lists" {
     var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
     const d = &devices[0];

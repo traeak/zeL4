@@ -2574,7 +2574,7 @@ Not in M11: MSI and MSI-X, DMA memory and the IOMMU from userspace, bus
 mastering (cleared for the device step 4 hands over), hotplug, more than one
 PCI segment (reported), AML, and drivers.
 
-*Status: steps 1 to 3 done (2026-12-22).*
+*Status: done (2026-12-22).*
 - Step 1, device memory: `mem.Device`, on `user/mem/device.zig`.
   - `device.zig` keeps a list of pieces of device memory, each an untyped
     or a frame, that together are always all of it. A frame at an address is
@@ -2677,6 +2677,32 @@ PCI segment (reported), AML, and drivers.
   - Not covered: buses of a second host bridge, as some workstations and
     servers have (only AML tells of them), functions above 7 (ARI), CardBus,
     and devices in use while they are sized.
+- Step 4, a device for a process: `user/devices/edu.zig`, the child.
+  - `proc.Process.mapDevice` takes the frames of a physical range (one
+    owner, so nobody else can map them) and maps them in the child, uncached.
+    `Bar.hasOwnPages` says whether a BAR can be handed over by the page, and
+    `Bus.setCommand` changes the command register.
+  - The child has `edu`'s 1 MiB BAR and its endpoint. It drives the device by
+    polling: identification, the inverted word, 10 factorial. Reading past
+    the BAR is a fault its parent gets; the parent maps a page there, and the
+    child exits.
+  - Bus mastering is cleared, and seen to matter: the child has the device
+    write to the physical address of a page of its parent's, and the page
+    keeps what it held. Left on, it did not. Without an IOMMU this bit is all
+    that keeps a process with a device out of the rest of memory, so a
+    process that needs DMA is a later milestone's question.
+  - `test-pci` and `test-pci-grub` have an `edu` and require ZEL4-EDU-OK; so
+    do `test-ref-iommu` and `test-bootlog-iommu`, with `intel-iommu`. The
+    other steps have none, and the root task says so.
+  - The USB stick's first entry is `devices`, on the SKIM-window kernel, built
+    to wait 15 seconds after each 40 lines: the list is longer than a screen.
+    To check a real machine, compare the photographs with Linux's
+    `lspci -nn`, and for one function `lspci -s <address> -vv`: IDs, buses
+    (`secondary`, `subordinate`), regions with sizes, capabilities by offset.
+  - Planted, 9 bugs in the hand-over and 4 in the pages rule, all caught, one
+    after the child was made to read its last register too.
+  - Not tested: a real machine (the stick entry waits for one), a BAR large
+    enough for 2 MiB frames, and the SMP configuration with an `edu`.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -152,6 +152,23 @@ pub const Process = struct {
         return frame;
     }
 
+    /// Hand the child device memory: whole pages from paddr, mapped at
+    /// vaddr, uncached. The frames are taken, so nobody else can map them;
+    /// they must not be mapped already. An error on the way leaves the pages
+    /// before it mapped.
+    pub fn mapDevice(p: *Process, dev: *mem.Device, paddr: Word, len: Word, vaddr: Word) mem.Device.Error!void {
+        const large = 1 << 21;
+        if (len == 0 or (paddr | len | vaddr) % elf.page_size != 0) return error.InvalidArgument;
+        _ = std.math.add(Word, paddr, len) catch return error.InvalidArgument;
+        var at: Word = 0;
+        while (at < len) {
+            const bits: u6 = if ((paddr + at | vaddr + at) % large == 0 and large <= len - at) 21 else 12;
+            const frame = try dev.pieces.take(paddr + at, bits);
+            try p.vspace.map(.from(frame), vaddr + at, t.seL4_ReadWrite, t.seL4_X86_Uncacheable);
+            at += @as(Word, 1) << bits;
+        }
+    }
+
     /// Run the child: main(arg) on its own stack, its IPC buffer set.
     pub fn start(p: *Process) Error!void {
         var regs = std.mem.zeroes(t.seL4_UserContext);

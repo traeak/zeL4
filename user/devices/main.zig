@@ -11,9 +11,14 @@
 //   Step 3, PCI (user/pci): it lists the functions behind every bridge, with
 //   their BARs and capabilities, and goes through them again by I/O ports.
 //   tools/pci-check reads the list.
+//   Step 4, a device for a process: the registers of QEMU's `edu`, if there
+//   is one, go to a child (edu.zig), and nothing else does.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
-// Marker ZEL4-DEVICES-OK.
+// Marker ZEL4-DEVICES-OK, and ZEL4-EDU-OK if there was an `edu`.
+//
+// Built with `paged`, for a real machine's screen, it waits after each
+// page of output, for a photograph.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -22,12 +27,39 @@ const rt = @import("rt");
 const mem = @import("mem");
 const acpi = @import("acpi");
 const pci = @import("pci");
+const proc = @import("proc");
+const msgs = @import("edu_protocol.zig");
+const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
 
 pub const panic = rt.panic;
-const print = rt.print;
+
+const page_lines = 40;
+var lines: usize = 0;
+/// Ticks of the time stamp counter in a second.
+var second: u64 = 0;
+
+fn print(comptime fmt: []const u8, args: anytype) void {
+    rt.print(fmt, args);
+    if (!options.paged) return;
+    lines += comptime std.mem.count(u8, fmt, "\n");
+    if (lines < page_lines) return;
+    lines = 0;
+    rt.print("---- more in 15 seconds ----\n", .{});
+    const start = rdtsc();
+    while (rdtsc() - start < 15 * second) asm volatile ("pause");
+}
+
+fn rdtsc() u64 {
+    var hi: u32 = undefined;
+    const lo = asm volatile ("rdtsc"
+        : [lo] "={eax}" (-> u32),
+          [hi] "={edx}" (hi),
+    );
+    return @as(u64, hi) << 32 | lo;
+}
 
 comptime {
     _ = rt;
@@ -147,17 +179,84 @@ const PortConfig = struct {
     }
 };
 
-/// List the PCI functions; returns how many.
-fn listPci(config: *Ecam) !usize {
+const Edu = struct { function: pci.Function, bar: pci.Bar };
+
+const child_image = @embedFile("edu_child_elf");
+
+/// Give `edu`'s registers to a process and hear what it did with them.
+fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !void {
     const Bus = pci.Bus(Ecam);
-    var n: usize = 0;
+    const objects = vspace.objects;
+    if (!edu.bar.hasOwnPages() or edu.bar.size != msgs.registers_len) return error.NotTheBarExpected;
+
+    // Set first, so that clearing it is seen to do something.
+    const on = try Bus.setCommand(config, edu.function, pci.command.bus_master, 0);
+    expectEq("edu may be a bus master", @intFromBool(on & pci.command.bus_master != 0), 1);
+    const off = try Bus.setCommand(config, edu.function, pci.command.memory, pci.command.io | pci.command.bus_master);
+    expectEq("now it may not: its command register", off & 7, pci.command.memory);
+
+    // A page for the device to try to write to.
+    const target = try objects.alloc(t.seL4_X86_4K, 0);
+    const target_at = 0x5000_0000_0000;
+    try vspace.map(.from(target), target_at, t.seL4_ReadWrite, t.seL4_X86_Default_VMAttributes);
+    const word: *volatile u64 = @ptrFromInt(target_at);
+    const pattern = 0x5a5a_5a5a_5a5a_5a5a;
+    word.* = pattern;
+
+    const ep: caps.Endpoint = .from(try objects.alloc(t.seL4_EndpointObject, 0));
+    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = 0x5000_4000_0000 };
+    var p: proc.Process = try .create(&spawner, .{
+        .image = child_image,
+        .endpoint = ep,
+        .badge = 1,
+        .fault_badge = 2,
+        .priority = 100,
+        .arg = try caps.X86_Page.from(target).getAddress(),
+    });
+    try p.mapDevice(dev, edu.bar.address, edu.bar.size, msgs.registers);
+    expectErr("its registers are the child's", dev.map(edu.bar.address, 4, t.seL4_CanRead, t.seL4_X86_Uncacheable), error.Taken);
+    try p.start();
+
+    try next(ep, 1, msgs.label_answers);
+    expectEq("  edu's identification", caps.getMR(0), 0x0100_00ed);
+    expectEq("  a word inverted", caps.getMR(1), ~@as(u32, msgs.inverted_word));
+    expectEq("  10 factorial", caps.getMR(2), 3628800);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_transfer);
+    expectEq("  after its transfer to our memory, there is", word.*, pattern);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 2, t.seL4_Fault_VMFault);
+    const addr = caps.getMR(t.seL4_VMFault_Addr);
+    expectEq("  a fault, reading past the registers, at", addr, msgs.registers + msgs.registers_len);
+    expectEq("  its fsr (read, not present)", caps.getMR(t.seL4_VMFault_FSR), 4);
+    _ = try p.mapFrame(&spawner, addr, t.seL4_CanRead);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, rt.process.exit_label);
+    expectEq("  the child exited, with", caps.getMR(0), 0);
+}
+
+/// The next message, which must be this one.
+fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
+    const m = ep.recv();
+    if (m.badge == badge and m.info.get_label() == label) return;
+    print("expected badge {d} label 0x{x}, got badge {d} label 0x{x}\n", .{ badge, label, m.badge, m.info.get_label() });
+    return error.WrongMessage;
+}
+
+const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null };
+
+/// List the PCI functions.
+fn listPci(config: *Ecam) !Listed {
+    const Bus = pci.Bus(Ecam);
+    var found: Listed = .{};
     var walk: Bus.Walk = .init(config);
     while (true) {
         const f = walk.next() catch |e| {
             fail("a bus: error.{s}", .{@errorName(e)});
             continue;
-        } orelse return n;
-        n += 1;
+        } orelse return found;
+        found.functions += 1;
+        found.last_bus = @max(found.last_bus, f.address.bus);
         // Nothing may be printed while this one sizes the display's.
         var room: [6]pci.Bar = undefined;
         const bars = Bus.bars(config, f, &room);
@@ -176,6 +275,8 @@ fn listPci(config: *Ecam) !usize {
                 b.address,
                 b.size,
             });
+            if (found.edu == null and f.vendor == 0x1234 and f.device == 0x11e8 and list.len != 0)
+                found.edu = .{ .function = f, .bar = list[0] };
         } else |e| print("  BARs: error.{s}\n", .{@errorName(e)});
         var express = false;
         var it = try Bus.capabilities(config, f);
@@ -300,14 +401,25 @@ fn run(bi: *const t.seL4_BootInfo) !void {
 
     // ---- every PCI function ----
     var config: Ecam = .{ .mapper = .{ .dev = &dev }, .base = cfg, .first_bus = window.first_bus, .last_bus = window.last_bus };
-    const functions = try listPci(&config);
-    print("PCI functions: {d}\n", .{functions});
-    expectEq("of them the same by the ports", try compareWithPorts(&config, ports), functions);
+    const found = try listPci(&config);
+    print("PCI functions: {d}\n", .{found.functions});
+    expectEq("of them the same by the ports", try compareWithPorts(&config, ports), found.functions);
+
+    // ---- a device for a process ----
+    if (found.edu) |edu| {
+        const failed = failures;
+        try eduProcess(&dev, &vspace, &config, edu);
+        if (failures == failed) print("ZEL4-EDU-OK\n", .{});
+    } else print("no edu to hand to a process\n", .{});
 
     // ---- frames for one owner, from the top down and from the bottom up ----
     // In the registers of the last 32 buses, which nobody has mapped.
-    if (window.last_bus < 64) return error.SmallWindow;
-    const top = cfg + (@as(u64, window.last_bus & 0xe0) << 20);
+    const top_bus = window.last_bus & 0xe0;
+    if (window.last_bus - top_bus != 31 or top_bus <= found.last_bus | 1) {
+        print("a machine without 32 buses to spare: no frames taken\n", .{});
+        return;
+    }
+    const top = cfg + (@as(u64, top_bus) << 20);
     for ([_]struct { off: u64, bits: u6 }{
         .{ .off = 0x7ff000, .bits = 12 },
         .{ .off = 0x400000, .bits = 12 },
@@ -352,6 +464,11 @@ fn run(bi: *const t.seL4_BootInfo) !void {
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {
+    if (options.paged) {
+        const id = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ);
+        const mhz: u64 = if (id) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
+        second = mhz * 1_000_000;
+    }
     print("ZEL4-DEVICES-BEGIN\n", .{});
     run(bi) catch |e| fail("error.{s}", .{@errorName(e)});
     print("ZEL4-DEVICES-END failures={d}\n", .{failures});

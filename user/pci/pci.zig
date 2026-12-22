@@ -180,6 +180,13 @@ pub const Bar = struct {
     /// 0 if the firmware gave it none.
     address: u64,
     size: u64,
+
+    /// Whether these registers can be handed to someone by the page: they are
+    /// memory, have an address, and share no page with another BAR's, which
+    /// those smaller than a page may (a BAR is aligned to its size).
+    pub fn hasOwnPages(b: Bar) bool {
+        return b.kind != .io and b.address != 0 and 4096 <= b.size and b.address % b.size == 0;
+    }
 };
 
 pub const CapError = error{
@@ -263,6 +270,15 @@ pub fn Bus(comptime Config: type) type {
         /// no registers there.
         pub fn extendedCapabilities(config: *Config, f: Function) ExtendedCapabilities {
             return .{ .config = config, .address = f.address };
+        }
+
+        /// Set and clear bits of the command register; returns what it then
+        /// holds (a device need not have every bit).
+        pub fn setCommand(config: *Config, f: Function, set: u16, clear: u16) Config.Error!u16 {
+            const old = try config.read(u16, f.address, reg.command);
+            // 16 bits, as in bars.
+            try config.write(u16, f.address, reg.command, (old & ~clear) | set);
+            return config.read(u16, f.address, reg.command);
         }
 
         /// The BARs the function has, with their sizes. A BAR is sized by

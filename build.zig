@@ -422,7 +422,7 @@ pub fn build(b: *std.Build) void {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
         };
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
-        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices ++ msix_device)));
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices ++ msix_devices)));
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.hda.?, &.{"ZEL4-HDA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ hda_devices)));
     }
 
@@ -754,7 +754,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dmar-shared", .task = iommu.tests, .args = vtd, .table = "shared" },
             .{ .name = "vtd", .task = iommu.dma.?, .args = vtd ++ edu_devices },
             .{ .name = "vtd-aw39", .task = iommu.dma.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ edu_devices) },
-            .{ .name = "vtd-edu", .task = iommu.devices, .args = vtd ++ edu_devices ++ msix_device },
+            .{ .name = "vtd-edu", .task = iommu.devices, .args = vtd ++ edu_devices ++ msix_devices },
             .{ .name = "vtd", .task = iommu.hda.?, .args = vtd ++ hda_devices },
             .{ .name = "vtd-aw39", .task = iommu.hda.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ hda_devices) },
         }) catch @panic("OOM");
@@ -1238,7 +1238,7 @@ pub fn build(b: *std.Build) void {
     const test_pci = b.step("test-pci", "Compare the PCI functions user/devices lists with QEMU's, on both kernels (M11)");
     for ([_]struct { name: []const u8, args: []const []const u8, least: []const u8, markers: []const []const u8 }{
         .{ .name = "plain", .args = &.{}, .least = "5", .markers = &.{} },
-        .{ .name = "bridges", .args = &pci_devices, .least = "16", .markers = &.{ "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK" } },
+        .{ .name = "bridges", .args = &pci_devices, .least = "17", .markers = &.{ "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" } },
     }) |c| {
         const end_marker = "Kernel entry via";
         var logs: [2]std.Build.LazyPath = undefined;
@@ -1326,13 +1326,13 @@ pub fn build(b: *std.Build) void {
         grub_pci.qemu_extra = &pci_devices;
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]bool{ true, false }, [_][]const u8{ "ref", "zel4" }, 0..) |is_ref, kind, i| {
-            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", end_marker }, .{
+            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK", end_marker }, .{
                 .name = b.fmt("grub-pci-{s}.log", .{kind}),
                 .linger_ms = "500",
                 .monitor_name = b.fmt("grub-pci-{s}.monitor", .{kind}),
             }, null);
             logs[i] = r.log.?;
-            test_pci_grub.dependOn(pciCheck(b, pci_check, b.fmt("grub {s}", .{kind}), r.log.?, r.monitor.?, "17"));
+            test_pci_grub.dependOn(pciCheck(b, pci_check, b.fmt("grub {s}", .{kind}), r.log.?, r.monitor.?, "18"));
         }
         const diff = b.addRunArtifact(bootlog_diff);
         diff.setName("bootlog-diff grub pci");
@@ -2551,6 +2551,11 @@ fn configure(
     edu_child.root_module.addImport("sel4", libsel4.sel4);
     edu_child.root_module.addImport("rt", rt_module);
     devices_task.root_module.addAnonymousImport("edu_child_elf", .{ .root_source_file = edu_child.getEmittedBin() });
+    const e1000e_child = userImage(b, b.fmt("e1000e-child{s}", .{suffix}), "user/devices/e1000e.zig", user_target, optimize);
+    e1000e_child.root_module.strip = true;
+    e1000e_child.root_module.addImport("sel4", libsel4.sel4);
+    e1000e_child.root_module.addImport("rt", rt_module);
+    devices_task.root_module.addAnonymousImport("e1000e_child_elf", .{ .root_source_file = e1000e_child.getEmittedBin() });
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -2691,7 +2696,10 @@ const edu_devices = [_][]const u8{
     "-device", "edu,addr=6.0,dma_mask=0xffffffffffff",
 };
 /// Behind edu_devices's two. No network, and no ROM to boot from one.
-const msix_device = [_][]const u8{ "-device", "e1000e,addr=7.0,romfile=" };
+const msix_devices = [_][]const u8{
+    "-device", "e1000e,addr=7.0,romfile=",
+    "-device", "e1000e,addr=8.0,romfile=",
+};
 const hda_devices = [_][]const u8{
     "-audiodev", "none,id=silent",
     "-device",   "intel-hda,addr=7.0",
@@ -2713,6 +2721,7 @@ const pci_devices = [_][]const u8{
     "-device", "qemu-xhci,bus=down1",
     "-device", "edu,addr=5.0,dma_mask=0xffffffffffff",
     "-device", "e1000e,addr=6.0,romfile=",
+    "-device", "e1000e,addr=7.0,romfile=",
 };
 
 /// Check user/devices's list of PCI functions against QEMU's.

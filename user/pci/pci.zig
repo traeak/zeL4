@@ -187,6 +187,31 @@ pub const Bar = struct {
     pub fn hasOwnPages(b: Bar) bool {
         return b.kind != .io and b.address != 0 and 4096 <= b.size and b.address % b.size == 0;
     }
+
+    /// Where a part of these registers is that can be handed to someone who
+    /// is not to have the function's MSI-X table: whole pages, with nothing
+    /// of the table or its pending bits in them. What else shares a page
+    /// with those cannot be handed over. `msix` is what Bus.msix returned.
+    pub fn grant(b: Bar, offset: u64, len: u64, msix: ?Msix) GrantError!u64 {
+        if (!b.hasOwnPages()) return error.NoOwnPages;
+        if (len == 0 or (offset | len) % 4096 != 0) return error.NotWholePages;
+        if (b.size < len or b.size - len < offset) return error.OutsideBar;
+        if (msix) |m| {
+            for ([_]Msix.Place{ m.table, m.pending }, [_]u64{ m.tableLen(), m.pendingLen() }) |p, n| {
+                if (p.bar == b.index and p.offset < offset + len and offset < p.offset + n) return error.HoldsMsixTable;
+            }
+        }
+        return b.address + offset;
+    }
+};
+
+pub const GrantError = error{
+    /// The BAR may share a page with another.
+    NoOwnPages,
+    NotWholePages,
+    OutsideBar,
+    /// Part of the MSI-X table, or of its pending bits, is there.
+    HoldsMsixTable,
 };
 
 pub const CapError = error{
@@ -267,6 +292,16 @@ pub const Msix = struct {
 
     fn control(m: Msix) u12 {
         return @as(u12, m.at) + 2;
+    }
+
+    /// The table's bytes.
+    pub fn tableLen(m: Msix) u64 {
+        return 16 * @as(u64, m.entries);
+    }
+
+    /// The pending bits' bytes: whole 64-bit words of them.
+    pub fn pendingLen(m: Msix) u64 {
+        return 8 * ((@as(u64, m.entries) + 63) / 64);
     }
 
     fn place(v: u32) Place {
@@ -405,6 +440,15 @@ pub fn Bus(comptime Config: type) type {
             return config.read(u16, f.address, reg.command);
         }
 
+        /// Let the function be a bus master, which its interrupts need, for
+        /// someone else who has its registers. **That gives them all of
+        /// memory:** they can have the device read and write any of it, or
+        /// what an IOMMU leaves it, and raise any interrupt either way.
+        /// Returns the command register as it is then.
+        pub fn allowAllMemory(config: *Config, f: Function) Config.Error!u16 {
+            return setCommand(config, f, command.memory | command.bus_master, 0);
+        }
+
         /// The function's MSI capability, or null.
         pub fn msi(config: *Config, f: Function) (Config.Error || CapError || MsiError)!?Msi {
             const at = try findCapability(config, f, cap.msi) orelse return null;
@@ -445,9 +489,8 @@ pub fn Bus(comptime Config: type) type {
                 .table = Msix.place(try config.read(u32, f.address, @as(u12, at) + 4)),
                 .pending = Msix.place(try config.read(u32, f.address, @as(u12, at) + 8)),
             };
-            if (!Msix.fits(m.table, list, 16 * @as(u64, m.entries))) return error.BadMsix;
-            // Whole 64-bit words of bits.
-            if (!Msix.fits(m.pending, list, 8 * ((@as(u64, m.entries) + 63) / 64))) return error.BadMsix;
+            if (!Msix.fits(m.table, list, m.tableLen())) return error.BadMsix;
+            if (!Msix.fits(m.pending, list, m.pendingLen())) return error.BadMsix;
             return m;
         }
 

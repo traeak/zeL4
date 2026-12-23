@@ -2794,7 +2794,7 @@ Not in M12: interrupt remapping (a kernel feature upstream lacks; worth its
 own milestone if untrusted drivers are wanted), DMA memory (M13), several
 messages with MSI, and moving an interrupt between cores while in use.
 
-*Status: steps 1 and 2 done (2026-12-22).*
+*Status: steps 1 to 3 done (2026-12-22).*
 - Step 1, MSI: `user/irq`, and the capability in `user/pci`.
   - `irq.Interrupts.msi` gives a vector, its handler cap, a badged copy of the
     caller's notification, and the message; `release` takes them back. A
@@ -2834,6 +2834,39 @@ messages with MSI, and moving an interrupt between cores while in use.
     (the end of the capability not checked).
   - Not tested: a table of more than 5 entries other than on the host, and a
     real device.
+- Step 3, interrupts for a process: `Bar.grant` and `Bus.allowAllMemory` in
+  `user/pci`, and two children of `user/devices`.
+  - `Bar.grant` says where registers are that can be handed over: whole pages
+    of the BAR, and none with a byte of the MSI-X table or its pending bits.
+    What else is in such a page can't be told, so it stays with the parent. The
+    pending bits are withheld because a write to them has no defined meaning.
+  - The parent also has the table mapped, so its frames are taken: handing one
+    over fails even if `grant` was not asked.
+  - `Bus.allowAllMemory` is the separate call for bus mastering.
+  - The child of `edu` gets a cap of the notification it can only wait on. Its
+    badge is its own, so that a signal by the child would be seen; the kernel
+    refuses it. The child waits for a factorial, then for a transfer that takes
+    100 ms and is under way when it goes to sleep.
+  - That transfer goes to a page of the parent's. Before bus mastering it got
+    nowhere; with it, it reaches the page, and with `intel-iommu` it does not.
+    So a process with an interrupt has all memory until M13.
+  - A second `e1000e` goes to a child of its own (`user/devices/e1000e.zig`).
+    The driver resets the controller first, and its parent allows bus mastering
+    only then: firmware may have left transfers running. The root task's own
+    `e1000e` is now reset too. The child reads the cause after each interrupt
+    and sleeps again without one. Its write to the table's page is a fault.
+  - `test-pci`, `test-pci-grub`, `test-ref-iommu` and `test-bootlog-iommu`
+    require ZEL4-E1000E-OK.
+  - A process gets no I/O ports, so they are turned off. Afterwards the
+    `e1000e`'s are turned on again: QEMU's `info pci` gives ports that are off
+    no address, and `tools/pci-check` saw a difference.
+  - Planted, 23 bugs, all caught: 12 by the host tests, 11 by the root task,
+    four of these as a wait that never ends.
+  - Not covered: a device that reaches its own configuration space or table by
+    other registers (some do). Its driver could change the messages, which
+    `grant` can't know. With bus mastering that gives it nothing new.
+  - Not tested: a table that shares its BAR with registers, other than on the
+    host (`e1000e` has a BAR for it), and a real device.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

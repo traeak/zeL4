@@ -16,10 +16,14 @@
 // M12, interrupts:
 //   Step 1, MSI (user/irq): a second `edu` interrupts this task.
 //   Step 2, MSI-X: so does an `e1000e`, by two entries of its table.
+//   Step 3, interrupts for a process: the first `edu`'s child sleeps until
+//   its device interrupts, and a second `e1000e` goes to a child of its own
+//   (e1000e.zig), without its MSI-X table.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
-// if there was another, and ZEL4-MSIX-OK if there was an `e1000e`.
+// if there was another, and ZEL4-MSIX-OK if there was an `e1000e`, and
+// ZEL4-E1000E-OK if there was another.
 //
 // Built with `paged`, for a real machine's screen, it waits after each
 // page of output, for a photograph.
@@ -34,6 +38,8 @@ const pci = @import("pci");
 const proc = @import("proc");
 const irq = @import("irq");
 const msgs = @import("edu_protocol.zig");
+const e1000e = @import("e1000e_registers.zig");
+const e1000e_msgs = @import("e1000e_protocol.zig");
 const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -186,10 +192,16 @@ const PortConfig = struct {
 
 const Edu = struct { function: pci.Function, bar: pci.Bar };
 
-const child_image = @embedFile("edu_child_elf");
+const edu_child = @embedFile("edu_child_elf");
+const e1000e_child = @embedFile("e1000e_child_elf");
+/// Where children's frames are filled (proc.Spawner).
+const scratch = 0x5000_4000_0000;
+/// The badge of the child's own cap of its notification, which cannot signal.
+const child_badge = 0x40;
 
-/// Give `edu`'s registers to a process and hear what it did with them.
-fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !void {
+/// Give `edu`'s registers to a process, then its interrupt, and hear what it
+/// did with them.
+fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
     const Bus = pci.Bus(Ecam);
     const objects = vspace.objects;
     if (!edu.bar.hasOwnPages() or edu.bar.size != msgs.registers_len) return error.NotTheBarExpected;
@@ -209,9 +221,9 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !v
     word.* = pattern;
 
     const ep: caps.Endpoint = .from(try objects.alloc(t.seL4_EndpointObject, 0));
-    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = 0x5000_4000_0000 };
+    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
     var p: proc.Process = try .create(&spawner, .{
-        .image = child_image,
+        .image = edu_child,
         .endpoint = ep,
         .badge = 1,
         .fault_badge = 2,
@@ -229,6 +241,35 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !v
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, msgs.label_transfer);
     expectEq("  after its transfer to our memory, there is", word.*, pattern);
+
+    // Its interrupt. Now it could have the device write there.
+    const m = try Bus.msi(config, edu.function) orelse return error.NoMsi;
+    const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    const i = try irqs.msi(edu.function.address, irq.thisCore(), n, 1);
+    try Bus.enableMsi(config, edu.function, m, i.message);
+    const allowed = try Bus.allowAllMemory(config, edu.function);
+    expectEq("edu may interrupt, and reach all memory: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
+    try p.give(&spawner, n.any(), msgs.slot_interrupt, t.seL4_CanRead, child_badge);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_interrupted);
+    expectEq("  before: no interrupt", caps.getMR(0), 0);
+    expectEq("  the child waited for one, with badge", caps.getMR(1), 1);
+    expectEq("  the device's reason", caps.getMR(2), 1);
+    expectEq("  12 factorial", caps.getMR(3), 479001600);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_second_transfer);
+    expectEq("  another transfer, under way when the child sleeps", caps.getMR(0), 1);
+    expectEq("  the child was woken, with badge", caps.getMR(1), 1);
+    expectEq("  the device's reason", caps.getMR(2), 0x100);
+    expectEq("  the transfer is under way", caps.getMR(3), 0);
+    // Only an IOMMU would stop this one. Which it is is no failure.
+    print("  it reached our memory: {s}\n", .{if (word.* == pattern) "no" else "yes"});
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_signalled);
+    expectEq("  the child cannot signal it itself", caps.getMR(0), 0);
+    try Bus.disableMsi(config, edu.function, m);
+    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
+    try irqs.release(i);
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 2, t.seL4_Fault_VMFault);
     const addr = caps.getMR(t.seL4_VMFault_Addr);
@@ -318,24 +359,6 @@ fn msi(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrup
     expectEq("slots left over", objects.slots.used - slots, 0);
 }
 
-// Registers of Intel's 82574 network controller, from its datasheet. Its
-// interrupts have causes: each has a bit in these, and in `vectors` an
-// entry of the MSI-X table.
-const e1000e = struct {
-    /// What has been raised. Reading it clears it. Until then the controller
-    /// may interrupt for the same cause a second time, from a timer.
-    const causes = 0x00c0;
-    /// Raises causes, as if they had happened.
-    const raise = 0x00c8;
-    const enable = 0x00d0;
-    const disable = 0x00d8;
-    const vectors = 0x00e4;
-    const receive: u32 = 1 << 20;
-    const transmit: u32 = 1 << 22;
-    /// Receive queue 0 by entry 0, transmit queue 0 by entry 4.
-    const receive_by_0_transmit_by_4: u32 = (8 | 0) | (8 | 4) << 8;
-};
-
 /// The causes of the interrupts so far, after which there are no more of
 /// them, nor any on their way.
 fn settle(causes: *volatile u32, n: caps.Notification) u32 {
@@ -349,19 +372,14 @@ fn settle(causes: *volatile u32, n: caps.Notification) u32 {
 fn msix(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
     const Bus = pci.Bus(Ecam);
     const objects = vspace.objects;
-    const all = t.seL4_AllRights;
-    const uc = t.seL4_X86_Uncacheable;
     var room: [6]pci.Bar = undefined;
     const bars = try Bus.bars(config, f, &room);
     const m = try Bus.msix(config, f, bars) orelse return error.NoMsix;
     print("MSI-X of {x:0>2}:{x:0>2}.{d}: {d} entries in BAR {d} at 0x{x}, pending bits in BAR {d} at 0x{x}\n", .{ f.address.bus, f.address.dev, f.address.func, m.entries, m.table.bar, m.table.offset, m.pending.bar, m.pending.offset });
     if (m.entries != 5) return error.NotTheTableExpected;
-    const regs = try dev.map(bars[0].address, bars[0].size, all, uc);
-    const table: pci.MsixTable = .{
-        .entries = m.entries,
-        .table = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.table), 16 * @as(u64, m.entries), all, uc))),
-        .pending = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.pending), 8, all, uc))),
-    };
+    const regs = try dev.map(bars[0].address, bars[0].size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+    e1000e.reset(@intFromPtr(regs));
+    const table = try mapTable(dev, bars, m);
 
     const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
     const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
@@ -412,6 +430,87 @@ fn msix(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interru
     try irqs.release(two);
 }
 
+fn mapTable(dev: *mem.Device, bars: []const pci.Bar, m: pci.Msix) !pci.MsixTable {
+    const uc = t.seL4_X86_Uncacheable;
+    return .{
+        .entries = m.entries,
+        .table = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.table), m.tableLen(), t.seL4_AllRights, uc))),
+        .pending = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.pending), m.pendingLen(), t.seL4_CanRead, uc))),
+    };
+}
+
+/// Give an `e1000e`'s registers and interrupts to a process, but not its
+/// MSI-X table.
+fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
+    const Bus = pci.Bus(Ecam);
+    const objects = vspace.objects;
+    var room: [6]pci.Bar = undefined;
+    const bars = try Bus.bars(config, f, &room);
+    const m = try Bus.msix(config, f, bars) orelse return error.NoMsix;
+    if (m.entries != 5 or bars[0].size != e1000e_msgs.registers_len) return error.NotTheDeviceExpected;
+    const holder = for (bars) |b| {
+        if (b.index == m.table.bar) break b;
+    } else unreachable;
+    const found = try Bus.setCommand(config, f, 0, 0);
+    _ = try Bus.setCommand(config, f, pci.command.memory, pci.command.io | pci.command.bus_master);
+    const table = try mapTable(dev, bars, m);
+
+    const ep: caps.Endpoint = .from(try objects.alloc(t.seL4_EndpointObject, 0));
+    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
+    var p: proc.Process = try .create(&spawner, .{ .image = e1000e_child, .endpoint = ep, .badge = 1, .fault_badge = 2, .priority = 100 });
+    try p.mapDevice(dev, try bars[0].grant(0, bars[0].size, m), bars[0].size, e1000e_msgs.registers);
+    const page = m.table.offset & ~@as(u64, 4095);
+    expectErr("the MSI-X table's page for the child", holder.grant(page, 4096, m), error.HoldsMsixTable);
+    expectErr("  its frame, which is ours", p.mapDevice(dev, holder.address + page, 4096, e1000e_msgs.table), error.Taken);
+
+    const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
+    const two = try irqs.msi(f.address, irq.thisCore(), n, 2);
+    try p.give(&spawner, n.any(), e1000e_msgs.slot_interrupt, t.seL4_CanRead, child_badge);
+    try Bus.setMsix(config, f, m, .masked);
+    table.maskAll();
+    table.set(0, one.message);
+    table.set(4, two.message);
+    table.mask(0, false);
+    table.mask(4, false);
+    try Bus.setMsix(config, f, m, .on);
+    try p.start();
+
+    try next(ep, 1, e1000e_msgs.label_quiet);
+    const allowed = try Bus.allowAllMemory(config, f);
+    expectEq("the e1000e is quiet, and may reach all memory: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
+    for ([_]Word{ 1, 2, 1 }, [_]Word{ e1000e.receive, e1000e.transmit, e1000e.receive }) |badge, cause| {
+        caps.reply(caps.message(0, 0, 0));
+        try next(ep, 1, e1000e_msgs.label_interrupted);
+        expectEq("  the child waited for an interrupt, with badge", caps.getMR(0), badge);
+        expectEq("  the cause", caps.getMR(1), cause);
+        // What the device repeated arrives meanwhile, and the child drops it.
+        pause(second / 10);
+    }
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 2, t.seL4_Fault_VMFault);
+    const addr = caps.getMR(t.seL4_VMFault_Addr);
+    expectEq("  a fault, writing to the table's page, at", addr, e1000e_msgs.table);
+    expectEq("  its fsr (write, not present)", caps.getMR(t.seL4_VMFault_FSR), 6);
+    _ = try p.mapFrame(&spawner, addr, t.seL4_ReadWrite);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, rt.process.exit_label);
+    expectEq("  the child exited, with", caps.getMR(0), 0);
+
+    table.maskAll();
+    try Bus.setMsix(config, f, m, .off);
+    // The ports as they were: QEMU tells tools/pci-check only of those that
+    // are on.
+    _ = try Bus.setCommand(config, f, found & pci.command.io, pci.command.bus_master);
+    try irqs.release(one);
+    try irqs.release(two);
+}
+
+fn pause(ticks: u64) void {
+    const start = rdtsc();
+    while (rdtsc() - start < ticks) asm volatile ("pause");
+}
+
 /// Where it is in memory. The BAR is one of these.
 fn placeOf(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
     for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
@@ -430,7 +529,7 @@ fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
     return error.WrongMessage;
 }
 
-const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null, e1000e: ?pci.Function = null };
+const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null, e1000e: ?pci.Function = null, second_e1000e: ?pci.Function = null };
 
 /// List the PCI functions.
 fn listPci(config: *Ecam) !Listed {
@@ -447,7 +546,9 @@ fn listPci(config: *Ecam) !Listed {
         // Nothing may be printed while this one sizes the display's.
         var room: [6]pci.Bar = undefined;
         const bars = Bus.bars(config, f, &room);
-        if (found.e1000e == null and f.vendor == 0x8086 and f.device == 0x10d3) found.e1000e = f;
+        if (f.vendor == 0x8086 and f.device == 0x10d3) {
+            if (found.e1000e == null) found.e1000e = f else if (found.second_e1000e == null) found.second_e1000e = f;
+        }
         const a = f.address;
         print("{x:0>2}:{x:0>2}.{d} {x:0>4}:{x:0>4} class {x:0>6} revision {x:0>2}\n", .{ a.bus, a.dev, a.func, f.vendor, f.device, f.class, f.revision });
         if (f.bridge) |b| print("  bridge to buses {d} to {d}{s}\n", .{ b.secondary, b.subordinate, if (b.followed) "" else ", not followed" });
@@ -596,14 +697,14 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     expectEq("of them the same by the ports", try compareWithPorts(&config, ports), found.functions);
 
     // ---- a device for a process ----
+    var irqs: irq.Interrupts = .{ .objects = &objects };
     if (found.edu) |edu| {
         const failed = failures;
-        try eduProcess(&dev, &vspace, &config, edu);
+        try eduProcess(&dev, &vspace, &config, &irqs, edu);
         if (failures == failed) print("ZEL4-EDU-OK\n", .{});
     } else print("no edu to hand to a process\n", .{});
 
     // ---- interrupts ----
-    var irqs: irq.Interrupts = .{ .objects = &objects };
     if (found.second_edu) |edu| {
         const failed = failures;
         try msi(&dev, &vspace, &config, &irqs, edu);
@@ -614,6 +715,11 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         try msix(&dev, &vspace, &config, &irqs, f);
         if (failures == failed) print("ZEL4-MSIX-OK\n", .{});
     } else print("no e1000e to interrupt\n", .{});
+    if (found.second_e1000e) |f| {
+        const failed = failures;
+        try e1000eProcess(&dev, &vspace, &config, &irqs, f);
+        if (failures == failed) print("ZEL4-E1000E-OK\n", .{});
+    } else print("no second e1000e for a process\n", .{});
 
     // ---- frames for one owner, from the top down and from the bottom up ----
     // In the registers of the last 32 buses, which nobody has mapped.

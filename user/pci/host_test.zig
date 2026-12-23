@@ -401,6 +401,63 @@ test "pci: the command register, and BARs with pages of their own" {
     try testing.expect(!b.hasOwnPages());
 }
 
+test "pci: a function for someone else as a bus master" {
+    var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+    devices[0].set(u32, 4, 0xffff_0401);
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    try testing.expectEqual(@as(u16, 0x0407), try Bus.allowAllMemory(&m, f));
+    try testing.expectEqual(@as(u32, 0xffff_0407), devices[0].get(u32, 4));
+}
+
+test "pci: registers without the MSI-X table" {
+    const bar: pci.Bar = .{ .index = 2, .kind = .mem64, .address = 0xfd20_0000, .size = 0x8000 };
+    // 65 entries, 0x410 bytes, over a page's end; 16 bytes of pending bits
+    // that begin a page, and in another case end one.
+    const m: pci.Msix = .{ .at = 0xb0, .entries = 65, .table = .{ .bar = 2, .offset = 0x2c00 }, .pending = .{ .bar = 2, .offset = 0x5000 } };
+    var ends = m;
+    ends.pending.offset = 0x5ff0;
+    // The table ends where a page does.
+    var fills = m;
+    fills.table.offset = 0x2bf0;
+    var elsewhere = m;
+    elsewhere.table.bar = 1;
+    elsewhere.pending.bar = 3;
+    var ports = bar;
+    ports.kind = .io;
+    const Case = struct { b: pci.Bar = bar, offset: u64, len: u64, msix: ?pci.Msix = m, want: pci.GrantError!u64 };
+    for ([_]Case{
+        .{ .offset = 0, .len = 0x2000, .want = 0xfd20_0000 },
+        .{ .offset = 0, .len = 0x3000, .want = error.HoldsMsixTable },
+        .{ .offset = 0x1000, .len = 0x1000, .want = 0xfd20_1000 },
+        .{ .offset = 0x2000, .len = 0x1000, .want = error.HoldsMsixTable },
+        // The last 16 bytes of the table.
+        .{ .offset = 0x3000, .len = 0x1000, .want = error.HoldsMsixTable },
+        .{ .offset = 0x3000, .len = 0x1000, .msix = fills, .want = 0xfd20_3000 },
+        .{ .offset = 0x4000, .len = 0x1000, .want = 0xfd20_4000 },
+        .{ .offset = 0x5000, .len = 0x1000, .want = error.HoldsMsixTable },
+        .{ .offset = 0x5000, .len = 0x1000, .msix = ends, .want = error.HoldsMsixTable },
+        .{ .offset = 0x6000, .len = 0x2000, .want = 0xfd20_6000 },
+        .{ .offset = 0x6000, .len = 0x2000, .msix = ends, .want = 0xfd20_6000 },
+        // Around it.
+        .{ .offset = 0, .len = 0x8000, .want = error.HoldsMsixTable },
+        .{ .offset = 0, .len = 0x8000, .msix = null, .want = 0xfd20_0000 },
+        .{ .offset = 0, .len = 0x8000, .msix = elsewhere, .want = 0xfd20_0000 },
+        .{ .offset = 0, .len = 0, .want = error.NotWholePages },
+        .{ .offset = 0, .len = 0x1800, .want = error.NotWholePages },
+        .{ .offset = 0x800, .len = 0x1000, .want = error.NotWholePages },
+        .{ .offset = 0x7000, .len = 0x2000, .want = error.OutsideBar },
+        .{ .offset = 0x8000, .len = 0x1000, .want = error.OutsideBar },
+        .{ .offset = 0xffff_ffff_ffff_f000, .len = 0x1000, .want = error.OutsideBar },
+        .{ .offset = 0x1000, .len = 0xffff_ffff_ffff_f000, .want = error.OutsideBar },
+        .{ .b = ports, .offset = 0, .len = 0x1000, .want = error.NoOwnPages },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqual(c.want, c.b.grant(c.offset, c.len, c.msix));
+    }
+}
+
 test "pci: MSI" {
     const message: pci.Message = .{ .address = 0xfee0_3000, .data = 0x4031 };
     // Control: 1, 64-bit and maskable; four messages wanted, two in use, on.

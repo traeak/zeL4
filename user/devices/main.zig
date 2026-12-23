@@ -22,8 +22,12 @@
 //   Step 4, taking it back: `edu`'s child is stopped with a transfer under
 //   way, and the `e1000e` goes to a second child, with the same vectors. An
 //   interrupt is sent to each core.
+// M13, DMA memory (user/dma):
+//   Step 1, without an IOMMU: the second `edu` copies from one buffer to
+//   another.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
+// DMA buffers' are not: the kernel decides those.
 // Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
 // if there was another, and ZEL4-MSIX-OK if there was an `e1000e`, and
 // ZEL4-E1000E-OK if there was another.
@@ -40,6 +44,7 @@ const acpi = @import("acpi");
 const pci = @import("pci");
 const proc = @import("proc");
 const irq = @import("irq");
+const dma = @import("dma");
 const msgs = @import("edu_protocol.zig");
 const e1000e = @import("e1000e_registers.zig");
 const e1000e_msgs = @import("e1000e_protocol.zig");
@@ -241,7 +246,121 @@ fn sameVector(irqs: *irq.Interrupts, f: pci.Function, n: caps.Notification, badg
     }
 }
 
+const edu_dma_source = 0x80;
+const edu_dma_destination = 0x88;
+const edu_dma_count = 0x90;
 const edu_dma_command = 0x98;
+/// Its own memory, as its DMA addresses it.
+const edu_buffer = 0x40000;
+const edu_buffer_len = 4096;
+/// QEMU gives it 28 address bits unless told otherwise, and it can't be asked.
+const edu_address_bits = 28;
+
+fn reg64At(p: [*]volatile u8, offset: usize) *volatile u64 {
+    return @ptrCast(@alignCast(p + offset));
+}
+
+/// One transfer of `edu`'s, start to end, between its memory and an address.
+/// It takes 100 ms. QEMU stops if a range is not in the device's memory.
+fn eduTransfer(regs: [*]volatile u8, way: enum { to_device, to_memory }, at: u64, len: u64) void {
+    std.debug.assert(len <= edu_buffer_len);
+    reg64At(regs, edu_dma_source).* = if (way == .to_device) at else edu_buffer;
+    reg64At(regs, edu_dma_destination).* = if (way == .to_device) edu_buffer else at;
+    reg64At(regs, edu_dma_count).* = len;
+    reg64At(regs, edu_dma_command).* = if (way == .to_device) 1 else 3;
+    while (reg64At(regs, edu_dma_command).* & 1 != 0) asm volatile ("pause");
+}
+
+/// Buffers for a device, and it copies one to another.
+fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !void {
+    const Bus = pci.Bus(Ecam);
+    const limits: dma.Limits = .{ .address_bits = edu_address_bits };
+    const slots = vspace.objects.slots;
+    var bits: [1]u64 = undefined;
+    var frames: [64]Word = undefined;
+    var pool: dma.Pool = try .init(vspace, 18, 0x5000_2000_0000, &bits, &frames);
+
+    // Two pages and a bit, so that a copy goes over both ends of pages.
+    const len = 2 * dma.page + 0x100;
+    const a = try pool.alloc(len, limits);
+    const b = try pool.alloc(len, limits);
+    expectEq("DMA buffers: pages in use", pool.range.used, 6);
+    expectEq("  one lies after the other", b.device - a.device, 3 * dma.page);
+    for (0..6) |i| {
+        if (try caps.X86_Page.from(frames[i]).getAddress() != a.device + i * dma.page) fail("page {d} is not where it should be", .{i});
+    }
+    for (a.cpu, 0..) |*x, i| x.* = byteAt(i);
+
+    const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+    _ = try Bus.allowAllMemory(config, edu.function);
+    const at = 0x880;
+    eduTransfer(regs, .to_device, a.device + at, edu_buffer_len);
+    eduTransfer(regs, .to_memory, b.device + at, edu_buffer_len);
+    eduTransfer(regs, .to_device, a.device + len - 0x200, 0x200);
+    eduTransfer(regs, .to_memory, b.device + len - 0x200, 0x200);
+    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
+    var copied: usize = 0;
+    var kept: usize = 0;
+    for (b.cpu, 0..) |x, i| {
+        const in = (at <= i and i < at + edu_buffer_len) or len - 0x200 <= i;
+        if (in and x == byteAt(i)) copied += 1;
+        if (!in and x == 0) kept += 1;
+    }
+    expectEq("  bytes copied by edu, over the ends of pages", copied, edu_buffer_len + 0x200);
+    expectEq("  bytes it was not to write, still 0", kept, len - edu_buffer_len - 0x200);
+
+    // What can't be had.
+    expectErr("a buffer for a device with 24 address bits", pool.alloc(1, .{ .address_bits = 24 }), error.OutOfReach);
+    expectErr("one larger than the pool", pool.alloc(64 * dma.page + 1, limits), error.OutOfReach);
+    expectErr("one that must not cross what it is longer than", pool.alloc(len, .{ .boundary = dma.page }), error.OutOfReach);
+    expectErr("one larger than what is free", pool.alloc(60 * dma.page, limits), error.OutOfPages);
+    const c = try pool.alloc(1, .{ .address_bits = edu_address_bits, .alignment = 0x8000 });
+    expectEq("aligned to 32 KiB", c.device & 0x7fff, 0);
+
+    // Given back and used again: no new frames, and nothing left in them.
+    const used = slots.used;
+    pool.free(b);
+    const again = try pool.alloc(2 * dma.page + 1, limits);
+    expectEq("a buffer given back is used again", @intFromBool(again.device == b.device), 1);
+    expectEq("  slots for it", slots.used - used, 0);
+    var zeros: usize = 0;
+    for (@as([*]volatile u8, again.cpu.ptr)[0 .. 3 * dma.page]) |x| zeros += @intFromBool(x == 0);
+    expectEq("  zeros in its pages", zeros, 3 * dma.page);
+    // Out of slots in the middle: what was made stays usable.
+    {
+        var few_bits = [_]u64{0};
+        var few: mem.Slots = .init(0x1f80, &few_bits);
+        for (0..63) |_| _ = few.alloc();
+        var tight = vspace.objects.*;
+        tight.slots = &few;
+        var tight_vspace = vspace.*;
+        tight_vspace.objects = &tight;
+        // Beside the pool, where the paging structures are there.
+        const beside = pool.vaddr + 64 * dma.page;
+        var small_bits: [1]u64 = undefined;
+        var small_frames: [4]Word = undefined;
+        expectErr("a pool with one slot", dma.Pool.init(&tight_vspace, 14, beside, &small_bits, &small_frames), error.OutOfSlots);
+        expectEq("  slots it left used", few.used, 63);
+        few.free(0x1f80);
+        few.free(0x1f81);
+        var small: dma.Pool = try .init(&tight_vspace, 14, beside, &small_bits, &small_frames);
+        expectErr("three pages with a slot for the second", small.alloc(3 * dma.page, limits), error.OutOfSlots);
+        expectEq("  pages it left in use", small.range.used, 0);
+        const two = try small.alloc(2 * dma.page, limits);
+        two.cpu[dma.page] = 1;
+        expectEq("  two pages", two.cpu.len, 2 * dma.page);
+        small.deinit();
+        expectEq("  slots once it is gone", few.used, 61);
+    }
+    pool.free(again);
+    pool.free(c);
+    pool.free(a);
+    expectEq("pages in use at the end", pool.range.used, 0);
+}
+
+fn byteAt(i: usize) u8 {
+    return @truncate(i *% 7 +% i / 256 +% 1);
+}
 
 /// Give `edu`'s registers to a process, then its interrupt, and hear what it
 /// did with them.
@@ -858,6 +977,13 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         try msi(bi, &dev, &vspace, &config, &irqs, edu);
         if (failures == failed) print("ZEL4-MSI-OK\n", .{});
     } else print("no second edu to interrupt\n", .{});
+    if (t.CONFIG_IOMMU and bi.numIOPTLevels != 0) {
+        print("an IOMMU: no DMA by physical address\n", .{});
+    } else if (found.second_edu) |edu| {
+        const failed = failures;
+        try dmaMemory(&dev, &vspace, &config, edu);
+        if (failures == failed) print("ZEL4-DMAMEM-OK\n", .{});
+    }
     if (found.e1000e) |f| {
         const failed = failures;
         try msix(&dev, &vspace, &config, &irqs, f);

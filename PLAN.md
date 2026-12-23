@@ -3031,7 +3031,24 @@ Not in M13, and what is still open with an IOMMU in use:
   the two are put together. That is kernel work for a milestone of its own.
 - 2 MiB mappings for devices, and DMA into memory a program already has.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-23).*
+- Step 1, DMA memory without an IOMMU: `user/dma`.
+  - `Pool` is one untyped made into frames in order, and nothing else is made
+    from it. So page n is n pages after the first, and a buffer is in one piece
+    for the device. Frames are made and mapped as they are first needed.
+  - `Pool.alloc` takes a length and the device's limits: address bits,
+    alignment, a boundary. `error.OutOfReach` means that no place in the pool
+    will ever do, `error.OutOfPages` that one is taken now. Whole pages are
+    cleared, also behind the buffer's end, when a buffer is given out.
+  - `user/devices`: the second `edu` copies from one buffer to another over the
+    ends of pages, and nothing beside the copy changes. Where there is an IOMMU
+    in use this is left out until step 2. ZEL4-DMAMEM-OK is required in
+    `test-pci`, `test-pci-grub` and `test-ref-smp`.
+  - How many address bits a device has, only its driver knows. For `edu` the
+    test says 28, QEMU's default.
+  - Planted, 24 bugs: 13 for the host tests and 11 for the root task, all
+    caught.
+  - Not tested: a pool above 4 GiB, and a device that skips the caches.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

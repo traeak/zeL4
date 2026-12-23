@@ -137,6 +137,32 @@ pub const Pool = struct {
         if (b.space) |s| try s.unmap(b.io_first, b.cpu.len);
         p.range.free(b.first, b.cpu.len);
     }
+
+    /// Map a buffer into another address space too, a process's, at vaddr.
+    /// The process gets no cap of it. The caller provides a word for each
+    /// page, and gives them to unshare before the buffer is given back.
+    /// Nothing may be there: the kernel would put the buffer in its place.
+    pub fn share(p: *Pool, b: Buffer, to: *mem.VSpace, vaddr: usize, shared: []Word) Error!void {
+        const n = cast(usize, pages.Range.pages(b.cpu.len));
+        if (shared.len != n or vaddr & (page - 1) != 0) return error.InvalidArgument;
+        const objects = p.vspace.objects;
+        var k: usize = 0;
+        errdefer p.unshare(shared[0..k]) catch {};
+        while (k < n) : (k += 1) {
+            // A cap has one mapping only, and the frame's own is ours.
+            const slot = objects.slots.alloc() orelse return error.OutOfSlots;
+            errdefer objects.slots.free(slot);
+            try objects.cnode.copy(slot, 64, objects.cnode, p.frames[b.first + k], 64, t.seL4_AllRights);
+            errdefer objects.cnode.delete(slot, 64) catch {};
+            try to.map(.from(slot), vaddr + k * page, t.seL4_ReadWrite, t.seL4_X86_Default_VMAttributes);
+            shared[k] = slot;
+        }
+    }
+
+    /// Take what share mapped out of that address space again.
+    pub fn unshare(p: *Pool, shared: []const Word) Error!void {
+        for (shared) |slot| try p.vspace.objects.free(slot);
+    }
 };
 
 /// The machine's IOMMUs, which the kernel drives as one.

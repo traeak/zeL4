@@ -2879,6 +2879,12 @@ messages with MSI, and moving an interrupt between cores while in use.
     A real device may keep one until it is a bus master again. So the parent
     looks for one before the next driver is told to begin, and a driver takes
     an interrupt as a hint anyway.
+  - QEMU's `e1000e` does so too: it repeats an interrupt from a timer, once,
+    which on a busy host can be after `Bus.stop`, with MSI-X off, and sets the
+    pending bit again. The check that nothing is pending failed for that in M13
+    step 3's matrix, on the reference (3 of 240 runs with 24 at a time). It now
+    stops the device again while a bit is set, for up to a second: 0 of 240, and
+    with the pending messages not lost, planted, it fails every time.
   - `Bus.stop` reads the command register back. The answer can't overtake what
     the device wrote before, so its memory can be given to others then.
   - `giveBack` revokes the untyped a frame was made from. That unmaps the frame
@@ -3031,7 +3037,7 @@ Not in M13, and what is still open with an IOMMU in use:
   the two are put together. That is kernel work for a milestone of its own.
 - 2 MiB mappings for devices, and DMA into memory a program already has.
 
-*Status: steps 1 and 2 done (2026-12-23).*
+*Status: steps 1 to 3 done (2026-12-23).*
 - Step 1, DMA memory without an IOMMU: `user/dma`.
   - `Pool` is one untyped made into frames in order, and nothing else is made
     from it. So page n is n pages after the first, and a buffer is in one piece
@@ -3082,6 +3088,27 @@ Not in M13, and what is still open with an IOMMU in use:
     not given back, and one domain number for all.
   - Not tested: a conventional PCI bridge other than on the host, and a real
     machine.
+- Step 3, for a process: `Pool.share` maps a buffer into a process too, and
+  `Pool.unshare` takes it out again.
+  - The process gets the pages, and the device's addresses in a message. The
+    caps stay with the parent, a third for each page, because a cap has one
+    mapping.
+  - **The kernel maps a page over another one without a word** (x86, both
+    kernels): the first is then not mapped any more, though its cap says so.
+    `share` can't see that; whoever gives the address must know that it is
+    free. The first version of the test did this by mistake.
+  - `user/devices`: `edu`'s child has the device copy from one buffer to
+    another, asleep until the interrupts. Then it has it write behind its second
+    buffer, where a buffer of the parent's follows, and to a page of the
+    parent's. With an IOMMU neither arrives, without one both do.
+  - Both `edu` go to a child, one after the other, because on the machine with
+    bridges the second one does DMA under the bridge's ID.
+  - `edu` drops address bits above 28, so a write to a page higher up would miss
+    it and prove nothing. The test checks that the parent's page is below that,
+    and that the child's own data did not change.
+  - Planted, 9 bugs, all caught, 5 of them only with an IOMMU.
+  - Not tested: two devices with one ID, handed to two owners. The second is
+    refused, because a second `Space` for an ID is (step 2).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

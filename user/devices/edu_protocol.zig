@@ -21,6 +21,24 @@ pub const label_second_transfer = 0x204;
 /// Words: what the notification had after the child tried to signal it.
 pub const label_signalled = 0x203;
 
+/// The answer to label_transfer has two words: where the device finds the
+/// buffers. Both are of buffer_len bytes, and are mapped by then. The device
+/// may read the first and write the second.
+pub const buffer_out = 0x2000_1000_0000;
+pub const buffer_in = 0x2000_2000_0000;
+pub const buffer_len = 2 * 4096 + 0x100;
+/// What the child has the device copy from one to the other: over the end of a
+/// page.
+pub const copy_at = 0x880;
+pub const copy_len = 4096;
+
+/// Words: the bytes of the second buffer that arrived, those beside them that
+/// are still 0, and how often the child was woken.
+pub const label_copied = 0x205;
+/// The device was told to write behind the second buffer's last page. Words:
+/// as for label_copied, once more.
+pub const label_behind = 0x206;
+
 /// The slot of the notification, which the child has from the answer to
 /// label_transfer on.
 pub const slot_interrupt = 8;

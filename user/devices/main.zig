@@ -25,6 +25,9 @@
 // M13, DMA memory (user/dma):
 //   Step 1, without an IOMMU: the second `edu` copies from one buffer to
 //   another.
+//   Step 2, with one: the same by I/O addresses, and what it must not reach.
+//   Step 3, for a process: `edu`'s child gets buffers and has the device copy
+//   between them. The second `edu` goes to a child too, before the rest.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // DMA buffers' are not: the kernel decides those.
@@ -470,7 +473,7 @@ fn byteAt(i: usize) u8 {
 
 /// Give `edu`'s registers to a process, then its interrupt, and hear what it
 /// did with them.
-fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
+fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu, iommu: ?*dma.Iommu) !void {
     const Bus = pci.Bus(Ecam);
     const objects = vspace.objects;
     if (!edu.bar.hasOwnPages() or edu.bar.size != msgs.registers_len) return error.NotTheBarExpected;
@@ -516,23 +519,71 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
     const i = try irqs.msi(edu.function.address, irq.thisCore(), n, 1);
     try Bus.enableMsi(config, edu.function, m, i.message);
-    const allowed = try Bus.allowAllMemory(config, edu.function);
-    expectEq("edu may interrupt, and reach all memory: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
+
+    // Buffers for the child, and one behind them that it does not hear of.
+    var io_bits: [2]u64 = undefined;
+    var io_frames: [128]Word = undefined;
+    var io_tables: [8]Word = undefined;
+    const before = slotsHeld(vspace, &p);
+    var space: ?dma.Space = if (iommu) |x| try .init(x, edu.function.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
+    const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = if (space) |*s| s else null };
+    var bits: [1]u64 = undefined;
+    var frames: [16]Word = undefined;
+    var pool: dma.Pool = try .init(vspace, 16, 0x5000_2100_0000, &bits, &frames);
+    const out = try pool.alloc(msgs.buffer_len, to, .read);
+    const in = try pool.alloc(msgs.buffer_len, to, .write);
+    // Not for the device, so with an IOMMU it is mapped nowhere for it.
+    const ours = try pool.alloc(dma.page, .{}, .both);
+    @memset(ours.cpu, 0x5a);
+    const in_pages = in.first - out.first;
+    expectEq("our own buffer is behind the child's", ours.first - in.first, in_pages);
+    var out_shared: [3]Word = undefined;
+    var in_shared: [3]Word = undefined;
+    expectErr("a buffer shared at no page's address", pool.share(out, &p.vspace, msgs.buffer_out + 8, &out_shared), error.InvalidArgument);
+    expectErr("  and with too few words", pool.share(out, &p.vspace, msgs.buffer_out, out_shared[0..2]), error.InvalidArgument);
+    try pool.share(out, &p.vspace, msgs.buffer_out, &out_shared);
+    // The last page a process can have, and then one more: the first is not
+    // to stay.
+    const used = slotsHeld(vspace, &p);
+    expectErr("  and past the last address", pool.share(in, &p.vspace, 0x7fff_ffff_e000, &in_shared), error.InvalidArgument);
+    expectEq("  slots that took", slotsHeld(vspace, &p) - used, 0);
+    try pool.share(in, &p.vspace, msgs.buffer_in, &in_shared);
+    const held = slotsHeld(vspace, &p) - before;
+    // The device drops the bits above these, and would write elsewhere.
+    expectEq("our page is within the device's address bits", try caps.X86_Page.from(target).getAddress() >> edu_address_bits, 0);
+
+    const allowed = if (space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
+    expectEq("edu may interrupt, and be a bus master: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
     try p.give(&spawner, n.any(), msgs.slot_interrupt, t.seL4_CanRead, child_badge);
-    caps.reply(caps.message(0, 0, 0));
+    caps.setMR(0, out.device);
+    caps.setMR(1, in.device);
+    caps.reply(caps.message(0, 2, 0));
     try next(ep, 1, msgs.label_interrupted);
     expectEq("  before: no interrupt", caps.getMR(0), 0);
     expectEq("  the child waited for one, with badge", caps.getMR(1), 1);
     expectEq("  the device's reason", caps.getMR(2), 1);
     expectEq("  12 factorial", caps.getMR(3), 479001600);
     caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_copied);
+    expectEq("  its data went through the device and back: bytes", caps.getMR(0), msgs.copy_len);
+    expectEq("  the zeros beside them", caps.getMR(1), msgs.buffer_len - msgs.copy_len);
+    expectEq("  the child was woken, times", caps.getMR(2), 2);
+    expectEq("  we see them too: bytes", copiedBytes(in.cpu), msgs.copy_len);
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, msgs.label_behind);
+    expectEq("  a transfer to behind its buffer; its own data", caps.getMR(0), msgs.copy_len);
+    expectEq("  the zeros beside them", caps.getMR(1), msgs.buffer_len - msgs.copy_len);
+    const reached: usize = if (iommu == null) 8 else 0;
+    expectEq("  bytes it wrote to a buffer of ours", dma.page - countOf(ours.cpu, 0x5a), reached);
+    caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, msgs.label_second_transfer);
     expectEq("  another transfer, under way when the child sleeps", caps.getMR(0), 1);
     expectEq("  the child was woken, with badge", caps.getMR(1), 1);
     expectEq("  the device's reason", caps.getMR(2), 0x100);
     expectEq("  the transfer is under way", caps.getMR(3), 0);
-    // Only an IOMMU would stop this one. Which it is is no failure.
-    print("  it reached our memory: {s}\n", .{if (word.* == pattern) "no" else "yes"});
+    // Only an IOMMU stops this one.
+    expectEq("  it reached our memory", @intFromBool(word.* != pattern), @intFromBool(iommu == null));
+    expectEq("  the child's data is as it was: bytes", copiedBytes(in.cpu), msgs.copy_len);
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, msgs.label_signalled);
     expectEq("  the child cannot signal it itself", caps.getMR(0), 0);
@@ -557,6 +608,32 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     expectEq("  the device's reason", reg32At(regs, edu_interrupt_status).*, 0x100);
     expectEq("  and there is still", word.*, pattern);
     reg32At(regs, edu_acknowledge).* = 0xffff_ffff;
+
+    // The device is no bus master any more, and its transfer is over.
+    const last = slotsHeld(vspace, &p);
+    try pool.unshare(&out_shared);
+    try pool.unshare(&in_shared);
+    try pool.free(out);
+    try pool.free(in);
+    try pool.free(ours);
+    if (space) |*s| try s.deinit();
+    pool.deinit();
+    expectEq("  slots its buffers held, still held", held - (last - slotsHeld(vspace, &p)), 0);
+    try objects.free(target);
+}
+
+/// Slots in use, but for the paging structures of our address space and a
+/// process's, which stay.
+fn slotsHeld(vspace: *const mem.VSpace, p: *const proc.Process) usize {
+    const v = &p.vspace;
+    return vspace.objects.slots.used - vspace.pdpts - vspace.pds - vspace.pts - v.pdpts - v.pds - v.pts;
+}
+
+/// How much of what the child has `edu` copy is in its second buffer.
+fn copiedBytes(in: []const volatile u8) usize {
+    var n: usize = 0;
+    for (msgs.copy_at..msgs.copy_at + msgs.copy_len) |i| n += @intFromBool(in[i] == byteAt(i));
+    return n;
 }
 
 /// The badge of an interrupt, or 0 if none comes for a time: long when one
@@ -804,6 +881,11 @@ fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *ir
 
     _ = try takeBack(dev, config, irqs, &p, .{ .function = f, .address = registers, .len = bars[0].size, .msix = .{ m, table }, .notification = n, .interrupts = &.{ one, two } });
     expectEq("taken back, its command register", try Bus.setCommand(config, f, 0, 0) & 7, pci.command.memory);
+    // The device repeats an interrupt from a timer, once, and that may be late:
+    // when it was stopped already, and then the bit is set again. It is lost
+    // like the others if the device is stopped once more.
+    const taken_back = rdtsc();
+    while (rdtsc() - taken_back < second and (table.isPending(0) or table.isPending(4))) try Bus.stop(config, f, .{ m, table });
     expectEq("  nothing is pending", @intFromBool(table.isPending(0) or table.isPending(4)), 0);
     expectEq("  vectors not given back", irqs.vectors.taken.count() - vectors_before, 0);
     expectEq("  frames not given back", dev.pieces.countTaken() - frames_before, 0);
@@ -1075,7 +1157,13 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     var irqs: irq.Interrupts = .{ .objects = &objects };
     if (found.edu) |edu| {
         const failed = failures;
-        try eduProcess(&dev, &vspace, &config, &irqs, edu);
+        const iommu: ?*dma.Iommu = if (iommus) |*x| x else null;
+        try eduProcess(&dev, &vspace, &config, &irqs, edu, iommu);
+        // The other one may be behind a bridge, and do DMA under its ID.
+        if (found.second_edu) |other| {
+            print("the second edu for a process\n", .{});
+            try eduProcess(&dev, &vspace, &config, &irqs, other, iommu);
+        }
         if (failures == failed) print("ZEL4-EDU-OK\n", .{});
     } else print("no edu to hand to a process\n", .{});
 

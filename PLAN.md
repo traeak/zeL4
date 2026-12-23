@@ -2909,6 +2909,130 @@ messages with MSI, and moving an interrupt between cores while in use.
     the moment its vector is released (it would be reported by the kernel, or
     reach the vector's next owner as a hint).
 
+**M13. DMA memory** (planned 2026-12-23). A driver gets memory its device can
+read and write, and where there is an IOMMU the device gets no other. The last
+part of layer 4 in "Userspace, drivers and the GPU" below, and what every
+driver in M14 needs. By what was tried it needs no kernel change.
+
+What it starts from, tried with throwaway root tasks in QEMU, on the reference
+and on zeL4 (2026-12-23), the same on both unless it says otherwise:
+
+- With no IOMMU a device takes physical addresses and reaches all of memory.
+  Frames made one after the other from one untyped lie one after the other.
+- **A device with fewer address bits writes to the wrong memory.** `edu` has 28
+  bits unless told otherwise. Given an address with a higher bit set, it drops
+  the bit and writes there. Nothing reports it.
+- With an IOMMU nothing gets through until it is mapped, and a page unmapped
+  with a transfer under way is not written.
+- **A device behind a PCI bridge does DMA under another ID.** `edu` at 02:03.0,
+  behind `pcie-pci-bridge` at 01:00.0, goes by the tables of 02:00.0: the
+  bridge's secondary bus, device 0. Tables for its own ID or for the bridge's
+  do nothing. So all devices behind such a bridge share one set of tables. The
+  same with `amd-iommu` on zeL4.
+- The kernel maps 4 KiB frames only for a device; a 2 MiB one is refused. A cap
+  has one mapping, so a page has one cap for the CPU and one for the device.
+- The kernel maps a page at 0xfee00000, but a write there does not reach it, and
+  there is no fault: those addresses are interrupts (M12).
+- Whether there is an IOMMU is seen from the IOSpace cap, which is null without
+  one. `numIOPTLevels` is 0 then in the IOMMU configuration, and all ones in the
+  others.
+- QEMU's `amd-iommu` writes ID 0 into its report for the `edu` behind the
+  bridge, though it translates for 02:00.0 (seen in its trace and in the log's
+  raw words). zeL4 prints what the log says.
+
+**What protects memory without an IOMMU: nothing.** All that is left is to
+keep bus mastering off, or to trust the driver.
+
+| Kernel and machine | Bus mastering off | Bus mastering on |
+|---|---|---|
+| no IOMMU, or a kernel without it | the device reaches nothing | it reaches all of memory: its driver is trusted like the root task |
+| an IOMMU in use | the device reaches nothing | it reaches the pages mapped for it, and can still raise any interrupt |
+
+A trusted driver in a process of its own is still worth having: its stray
+pointers hit its own memory only. Its mistakes with the device don't.
+
+Steps, each with its own commit:
+
+1. **DMA memory without an IOMMU** (`user/dma`). A buffer: contiguous frames,
+   mapped for the CPU, with the address the device uses. The caller says how
+   many address bits the device has, the alignment, and a boundary the buffer
+   may not cross; memory that doesn't fit is refused, not cut short. Buffers
+   given back are used again. *Check: `edu` copies from one buffer to another,
+   over a page's end, on all configurations; a buffer above 28 bits is refused
+   for a device with 28. Host tests of placement and of each refusal.*
+2. **DMA memory through the IOMMU.** The same interface with I/O addresses: an
+   allocator for them, the I/O page tables, and the ID the device goes by, from
+   the walk of the buses. `Bus` gets a call that allows bus mastering for a
+   device that has such a space, and refuses without an IOMMU;
+   `allowAllMemory` stays the only other way. *Check: step 1's test unchanged,
+   with `intel-iommu` and `amd-iommu`; blocked: the page after a buffer, a
+   buffer's physical address, a read-only buffer written to, another device's
+   buffer. `edu` behind the bridge too, and its tables under its own ID as the
+   planted bug. Host tests of the IDs.*
+3. **DMA for a process.** The child gets its buffers in its address space and
+   their device addresses. It gets no IOSpace cap and no frame caps. *Check: a
+   child moves data through `edu`, woken by its interrupt; with an IOMMU its
+   attempts at its parent's memory and at an address it was not given are
+   blocked. Without one the child runs only by `allowAllMemory`, and the test
+   shows it reaches the parent's page.*
+4. **Taking it back.** After `Bus.stop`: the device's mappings, then the
+   child's, then the IOSpace cap; the memory is cleared and free. Without an
+   IOMMU the device still holds the old addresses, so the memory is held back
+   until the device was reset: by a function level reset where it has one,
+   otherwise when its next driver has done it. *Check: a child is stopped with a
+   transfer under way, its memory goes to another owner, bus mastering comes on
+   again, and the memory is as it was. Counts of frames, I/O addresses and
+   slots before and after. The stick's `devices` entry prints whether the
+   firmware reports an IOMMU, and under which ID each function does DMA.*
+
+Decisions proposed:
+
+- Drivers are written once. They get a CPU address and a device address and
+  can't tell which kind it is.
+- The parent maps, the child never does, as with the MSI-X table. The kernel
+  does not check which device an IOSpace cap is made for: whoever holds the
+  master cap can open memory to any device.
+- Devices that share an ID have one owner. Handing over the second one while
+  the first has another owner is refused.
+- I/O addresses start at 1 MiB, so that 0 is never valid, leave a page free
+  after each buffer, so that running over the end is a fault, and never include
+  0xfee00000 to 0xfeefffff. They stay below 4 GiB unless the device says it has
+  more bits.
+- Buffers are normal cached memory. PCI DMA on x86 is coherent; a device told
+  to skip that (the no-snoop bit) is out of scope.
+
+What to watch for:
+
+- An I/O address or a physical address in the output would differ between
+  kernels or configurations. Print outcomes.
+- A refused transfer is reported by the kernel at a time of its own: print
+  nothing between starting one and seeing it end (M9).
+- zeL4 and the reference differ in what an I/O page table holds once it is
+  mapped again (M9). The checks here must not look at it.
+- Firmware may have reserved regions for a device. The kernel maps them before
+  the root task runs, so an address can be in use already: the kernel says
+  "delete first", and the allocator must go past it.
+- A PCI bridge may also pass on the device's own ID, or use its own (PCI
+  bridges that are not PCIe do). Host tests cover the forms; QEMU has one here.
+- Plant: the wrong ID, a mapping left after the memory is given back, a buffer
+  over the boundary, the address bits ignored, read and write swapped, the
+  interrupt addresses given out, memory free before the device was reset.
+
+Not in M13, and what is still open with an IOMMU in use:
+
+- Interrupt remapping, as in M12: a device can raise any vector.
+- Devices behind one switch can reach each other's registers without going
+  through the IOMMU, unless the switch is told not to allow it (ACS).
+- A device allowed to translate addresses itself (ATS) is believed. The kernel
+  doesn't turn that on, and `user/pci` should leave it off.
+- **An IOMMU together with several cores, or with the SKIM window.** Each is a
+  configuration of its own. The stick's kernels have the SKIM window and so no
+  IOMMU; an Intel laptop that needs the window can't have isolated drivers until
+  the two are put together. That is kernel work for a milestone of its own.
+- 2 MiB mappings for devices, and DMA into memory a program already has.
+
+*Status: planned.*
+
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 

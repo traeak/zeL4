@@ -48,6 +48,8 @@ pub const Range = struct {
     /// One bit per page, set when taken.
     bits: []u64,
     used: usize = 0,
+    /// Pages taken behind each buffer, so that no other begins at its end.
+    guard: usize = 0,
 
     pub fn init(base: u64, count: usize, bits: []u64) Range {
         std.debug.assert(base & (page - 1) == 0 and count <= bits.len * 64);
@@ -75,7 +77,8 @@ pub const Range = struct {
     /// Take pages for len bytes, the lowest that will do. Returns the first.
     pub fn alloc(r: *Range, len: u64, limits: Limits) Error!usize {
         if (len == 0 or !limits.valid()) return error.InvalidArgument;
-        const n = pages(len);
+        if (r.count < pages(len)) return error.OutOfReach;
+        const n = pages(len) + r.guard;
         if (r.count < n) return error.OutOfReach;
         var reachable = false;
         // Pages before this one can't be the first: one after them is taken.
@@ -97,10 +100,17 @@ pub const Range = struct {
 
     /// Give back what alloc returned for this length.
     pub fn free(r: *Range, first: usize, len: u64) void {
-        const n: usize = @intCast(pages(len));
+        const n = @as(usize, @intCast(pages(len))) + r.guard;
         for (first..first + n) |i| std.debug.assert(r.taken(i));
         r.flip(first, n);
         r.used -= n;
+    }
+
+    /// Never give out a page that is free now.
+    pub fn exclude(r: *Range, i: usize) void {
+        std.debug.assert(!r.taken(i));
+        r.flip(i, 1);
+        r.used += 1;
     }
 };
 
@@ -180,6 +190,27 @@ test "pages: alignment and boundary, by address and not by page number" {
     try expectEqual(0x11_0000, r.address(try r.alloc(3 * page, .{ .boundary = 0x4000 })));
     // Bytes count, not pages: a buffer may end where the boundary is.
     try expectEqual(0x10_e000, r.address(try r.alloc(2 * page, .{ .boundary = 0x1_0000 })));
+}
+
+test "pages: guards, and pages left out" {
+    var bits: [1]u64 = undefined;
+    var r: Range = .init(0x10_0000, 10, &bits);
+    r.guard = 1;
+    // The guard is not the device's, so its limits don't count for it.
+    try expectEqual(0, try r.alloc(2 * page, .{ .boundary = 0x2000 }));
+    try expectEqual(3, r.used);
+    r.exclude(4);
+    // Page 3 has no room for a guard.
+    try expectEqual(5, try r.alloc(1, .{}));
+    try expectError(error.OutOfPages, r.alloc(3 * page, .{}));
+    try expectEqual(7, try r.alloc(2 * page, .{}));
+    try expectError(error.OutOfPages, r.alloc(1, .{}));
+    r.free(0, 2 * page);
+    r.free(5, 1);
+    r.free(7, 2 * page);
+    try expectEqual(1, r.used);
+    try expectError(error.OutOfReach, r.alloc(10 * page, .{}));
+    try expectError(error.OutOfPages, r.alloc(9 * page, .{}));
 }
 
 test "pages: against a list of owners" {

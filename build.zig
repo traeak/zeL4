@@ -426,7 +426,9 @@ pub fn build(b: *std.Build) void {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
         };
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
-        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices ++ msix_devices)));
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices ++ msix_devices)));
+        // One edu behind a PCI bridge, whose DMA comes from another address (M13).
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ pci_devices)));
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.hda.?, &.{"ZEL4-HDA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ hda_devices)));
     }
 
@@ -763,6 +765,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "vtd", .task = iommu.dma.?, .args = vtd ++ edu_devices },
             .{ .name = "vtd-aw39", .task = iommu.dma.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ edu_devices) },
             .{ .name = "vtd-edu", .task = iommu.devices, .args = vtd ++ edu_devices ++ msix_devices },
+            .{ .name = "vtd-bridges", .task = iommu.devices, .args = vtd ++ pci_devices },
             .{ .name = "vtd", .task = iommu.hda.?, .args = vtd ++ hda_devices },
             .{ .name = "vtd-aw39", .task = iommu.hda.?, .args = &(.{ "-device", "intel-iommu,intremap=off,aw-bits=39" } ++ hda_devices) },
         }) catch @panic("OOM");
@@ -940,6 +943,10 @@ pub fn build(b: *std.Build) void {
     }
     for (cpus) |cpu| {
         test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.dma_clear.?, &.{"ZEL4-DMA-CLEAR-OK"}, &(edu_devices ++ amd_iommu_args[0..2].*)));
+        // M13: DMA memory. Not compared with intel-iommu: the IOMMU is one more
+        // PCI function, and QEMU's reports leave a bridge's bus out.
+        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(edu_devices ++ msix_devices ++ amd_iommu_args[0..2].*)));
+        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(pci_devices ++ amd_iommu_args[0..2].*)));
     }
 
     // M8: checks that the SMP reference fails, on zeL4 alone (PLAN.md, M8
@@ -2564,6 +2571,7 @@ fn configure(
         .imports = &.{
             .{ .name = "sel4", .module = libsel4.sel4 },
             .{ .name = "mem", .module = mem_module },
+            .{ .name = "pci", .module = pci_module },
         },
     }));
     devices_task.root_module.addImport("proc", proc_module);

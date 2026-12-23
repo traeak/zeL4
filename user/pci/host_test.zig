@@ -137,7 +137,7 @@ test "pci: the walk" {
     try testing.expectEqual(@as(usize, 0), m.bad_writes);
     var w: Bus.Walk = .init(&m);
     const f = (try w.next()).?;
-    try testing.expectEqual(pci.Function{ .address = .{ .bus = 0, .dev = 0, .func = 0 }, .vendor = 0x1234, .device = 0x1111, .revision = 1, .class = 0x020000, .header_type = 0, .bridge = null }, f);
+    try testing.expectEqual(pci.Function{ .address = .{ .bus = 0, .dev = 0, .func = 0 }, .requester = .{ .bus = 0, .dev = 0, .func = 0 }, .vendor = 0x1234, .device = 0x1111, .revision = 1, .class = 0x020000, .header_type = 0, .bridge = null }, f);
     try testing.expectEqual(pci.Function.Bridge{ .secondary = 5, .subordinate = 9, .followed = true }, (try w.next()).?.bridge.?);
 
     // A bus that cannot be read is an error once; the others go on.
@@ -209,6 +209,49 @@ test "pci: one device on a link" {
         const want = [_][3]u8{ .{ 0, 1, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 3 }, .{ 1, 1, 0 } };
         try expectWalk(&m, want[0..if (link) 3 else 4]);
     }
+}
+
+test "pci: who DMA seems to come from" {
+    var devices = [_]Machine.Device{
+        device(0, 0, 0, 0x1111_1234, 0),
+        // A root port, a PCI bridge behind it, and one more behind that.
+        express(bridge(0, 1, 0, 1, 3, 1), 4),
+        express(bridge(1, 0, 0, 2, 3, 1), 7),
+        device(2, 0, 0, 0x1111_1234, 0),
+        device(2, 3, 1, 0x1111_1234, 0),
+        bridge(2, 4, 0, 3, 3, 1),
+        device(3, 5, 0, 0x1111_1234, 0),
+        // A switch.
+        express(bridge(0, 2, 0, 4, 6, 1), 4),
+        express(bridge(4, 0, 0, 5, 6, 1), 5),
+        express(bridge(5, 1, 0, 6, 6, 1), 6),
+        device(6, 0, 0, 0x1111_1234, 0),
+        // A conventional bridge, with one back to PCI Express behind it.
+        bridge(0, 3, 0, 7, 9, 1),
+        device(7, 1, 0, 0x1111_1234, 0),
+        express(bridge(7, 2, 0, 8, 9, 1), 8),
+        express(bridge(8, 0, 0, 9, 9, 1), 5),
+        // One from PCI on a root bus.
+        express(bridge(0, 4, 0, 10, 10, 1), 8),
+        device(10, 0, 0, 0x1111_1234, 0),
+    };
+    // Function 0 of 2:3 has to be there.
+    devices[3].at = .{ .bus = 2, .dev = 3, .func = 0 };
+    devices[3].regs[0xe] = 0x80;
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const want = [_][6]u8{
+        .{ 0, 0, 0, 0, 0, 0 }, .{ 0, 1, 0, 0, 1, 0 },  .{ 0, 2, 0, 0, 2, 0 }, .{ 0, 3, 0, 0, 3, 0 }, .{ 0, 4, 0, 0, 4, 0 },
+        .{ 1, 0, 0, 1, 0, 0 }, .{ 2, 3, 0, 2, 0, 0 },  .{ 2, 3, 1, 2, 0, 0 }, .{ 2, 4, 0, 2, 0, 0 }, .{ 3, 5, 0, 2, 0, 0 },
+        .{ 4, 0, 0, 4, 0, 0 }, .{ 5, 1, 0, 5, 1, 0 },  .{ 6, 0, 0, 6, 0, 0 }, .{ 7, 1, 0, 0, 3, 0 }, .{ 7, 2, 0, 0, 3, 0 },
+        .{ 8, 0, 0, 0, 3, 0 }, .{ 10, 0, 0, 0, 4, 0 },
+    };
+    for (want) |a| {
+        const f = (try w.next()) orelse return error.Ended;
+        try testing.expectEqual(Address{ .bus = a[0], .dev = @intCast(a[1]), .func = @intCast(a[2]) }, f.address);
+        try testing.expectEqual(Address{ .bus = a[3], .dev = @intCast(a[4]), .func = @intCast(a[5]) }, f.requester);
+    }
+    try testing.expectEqual(@as(?pci.Function, null), try w.next());
 }
 
 test "pci: BARs and their sizes" {

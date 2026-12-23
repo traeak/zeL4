@@ -3024,14 +3024,14 @@ Not in M13, and what is still open with an IOMMU in use:
 - Devices behind one switch can reach each other's registers without going
   through the IOMMU, unless the switch is told not to allow it (ACS).
 - A device allowed to translate addresses itself (ATS) is believed. The kernel
-  doesn't turn that on, and `user/pci` should leave it off.
+  never allows that in the IOMMU's tables.
 - **An IOMMU together with several cores, or with the SKIM window.** Each is a
   configuration of its own. The stick's kernels have the SKIM window and so no
   IOMMU; an Intel laptop that needs the window can't have isolated drivers until
   the two are put together. That is kernel work for a milestone of its own.
 - 2 MiB mappings for devices, and DMA into memory a program already has.
 
-*Status: step 1 done (2026-12-23).*
+*Status: steps 1 and 2 done (2026-12-23).*
 - Step 1, DMA memory without an IOMMU: `user/dma`.
   - `Pool` is one untyped made into frames in order, and nothing else is made
     from it. So page n is n pages after the first, and a buffer is in one piece
@@ -3049,6 +3049,39 @@ Not in M13, and what is still open with an IOMMU in use:
   - Planted, 24 bugs: 13 for the host tests and 11 for the root task, all
     caught.
   - Not tested: a pool above 4 GiB, and a device that skips the caches.
+- Step 2, through the IOMMU: `Iommu` and `Space` in `user/dma`, and
+  `Function.requester` in `user/pci`.
+  - A `Space` is what the devices behind one requester ID reach. A second one
+    for the same ID is refused. `Pool.alloc` is told who a buffer is for, and
+    what the device may do with it: read, write or both. With a `Space` it maps
+    the buffer and gives the I/O address, without one the physical address.
+  - `Space.allow` lets a device be a bus master, and refuses one with another
+    ID. A `Space` exists only where the kernel uses an IOMMU, so without one
+    `Bus.allowAllMemory` is the only way.
+  - The walk of the buses finds the requester ID. Behind a PCIe-to-PCI bridge
+    it is device 0 of the bus behind it, behind any other PCI bridge that
+    bridge, and of several the one nearest the root counts. Ports and switches
+    don't change it. If a real bridge does otherwise, its devices are blocked.
+  - Each `Space` has a domain number of its own, because the IOMMU keeps
+    translations by it. The lowest are the kernel's if the firmware reserves
+    regions, so refused ones are skipped.
+  - An address the kernel says is in use is left out for good. The test maps a
+    page there itself; no run has a region reserved for an `edu`.
+  - `user/devices` does step 1's copy by I/O addresses and then what must be
+    blocked: writing to a buffer it may only read, past a buffer's end, to a
+    physical address, and to a buffer given back. That another device's buffer
+    is out of reach follows from each having its own tables; the test shows two
+    spaces with the same addresses, but only one device drives DMA there
+    (`user/tests/dma.zig` has two).
+  - `test-ref-iommu` and `test-bootlog-iommu` run it on `test-pci`'s machine too,
+    where that `edu` is behind a PCI bridge, and `test-amd-iommu` runs both
+    machines on zeL4. That one is not compared with `intel-iommu`: the IOMMU is
+    one more PCI function in the list, and QEMU's reports lack the bus.
+  - Planted, 25 bugs, all caught: 9 by the host tests, 16 by the root task. Three
+    were missed at first: a page left mapped when a buffer fails half way, an ID
+    not given back, and one domain number for all.
+  - Not tested: a conventional PCI bridge other than on the host, and a real
+    machine.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

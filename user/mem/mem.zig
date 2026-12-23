@@ -59,6 +59,7 @@ pub fn objectBits(obj_type: Word, size_bits: Word) ?u6 {
         t.seL4_X86_PageDirectoryObject => t.seL4_PageDirBits,
         t.seL4_X86_PDPTObject => t.seL4_PDPTBits,
         t.seL4_X64_PML4Object => t.seL4_PageBits,
+        t.seL4_X86_IOPageTableObject => t.seL4_IOPageTableBits,
         else => return null,
     };
     if (63 < b) return null;

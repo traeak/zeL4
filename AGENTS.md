@@ -63,10 +63,10 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
 | `zig build test-ref-cpus` | each root task on the reference kernel, four CPU models |
 | `zig build test-ref-smp` | M8: each root task of the SMP configuration on the SMP reference kernel (`.ref/build-smp`, `zig build ref-smp`), four CPU models, `-smp` 2, 4 and 8; `devices` also with devices that interrupt each core (M12) |
-| `zig build test-ref-iommu` | M9: each root task of the IOMMU configuration on the IOMMU reference kernel (`.ref/build-iommu`, `zig build ref-iommu`), four CPU models, with and without QEMU's `intel-iommu` |
+| `zig build test-ref-iommu` | M9: each root task of the IOMMU configuration on the IOMMU reference kernel (`.ref/build-iommu`, `zig build ref-iommu`), four CPU models, with and without QEMU's `intel-iommu`; `devices` also on `test-pci`'s machine with bridges (M13) |
 | `zig build test-bootlog-iommu` | M9: the IOMMU kernel's output equals the IOMMU reference's, boot to halt, without an IOMMU, with `intel-iommu`, and with extra DMAR tables (`tools/dmar`) |
 | `zig build test-sel4test-iommu` | M9: `test-sel4test` for the IOMMU configuration, with QEMU's `intel-iommu`, and zeL4 with `amd-iommu` against the same reference run |
-| `zig build test-amd-iommu` | M9: zeL4's output with QEMU's `amd-iommu` equals its output with `intel-iommu`, end of boot to halt, and IVRS tables (`tools/ivrs`) the kernel must refuse |
+| `zig build test-amd-iommu` | M9: zeL4's output with QEMU's `amd-iommu` equals its output with `intel-iommu`, end of boot to halt, and IVRS tables (`tools/ivrs`) the kernel must refuse; and `devices` passes with it, also behind bridges (M13) |
 | `zig build test-clear-iommu` | M9: a device reaches nothing through I/O page tables unmapped and mapped again, where the reference leaves entries (`user/tests/dma_clear.zig`), on zeL4 only |
 | `zig build test-bootlog` | zeL4's output equals the reference's, boot to halt |
 | `zig build test-ref-skim` | each root task on the SKIM-window references (`.ref/build-skim`, `zig build ref-skim`; SMP: `.ref/build-smp-skim`, `zig build ref-smp-skim`, `-smp` 2, 4 and 8), four CPU models, and (KVM) on QEMU's Skylake reporting Meltdown |

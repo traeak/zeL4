@@ -271,28 +271,40 @@ fn eduTransfer(regs: [*]volatile u8, way: enum { to_device, to_memory }, at: u64
     while (reg64At(regs, edu_dma_command).* & 1 != 0) asm volatile ("pause");
 }
 
-/// Buffers for a device, and it copies one to another.
-fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !void {
+/// Buffers for a device, and it copies one to another. With an IOMMU it
+/// reaches nothing else.
+fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iommu: ?*dma.Iommu) !void {
     const Bus = pci.Bus(Ecam);
-    const limits: dma.Limits = .{ .address_bits = edu_address_bits };
     const slots = vspace.objects.slots;
+    var io_bits: [2]u64 = undefined;
+    var io_frames: [128]Word = undefined;
+    var io_tables: [8]Word = undefined;
+    const before = slots.used - vspace.pdpts - vspace.pds - vspace.pts;
+    var space: ?dma.Space = if (iommu) |x| try .init(x, edu.function.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
+    const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = if (space) |*s| s else null };
     var bits: [1]u64 = undefined;
     var frames: [64]Word = undefined;
     var pool: dma.Pool = try .init(vspace, 18, 0x5000_2000_0000, &bits, &frames);
 
     // Two pages and a bit, so that a copy goes over both ends of pages.
     const len = 2 * dma.page + 0x100;
-    const a = try pool.alloc(len, limits);
-    const b = try pool.alloc(len, limits);
+    const a = try pool.alloc(len, to, .read);
+    const b = try pool.alloc(len, to, .write);
     expectEq("DMA buffers: pages in use", pool.range.used, 6);
-    expectEq("  one lies after the other", b.device - a.device, 3 * dma.page);
+    // I/O addresses have a page between buffers.
+    expectEq("  one lies after the other", b.device - a.device, @as(u64, if (iommu == null) 3 else 4) * dma.page);
+    const physical = try caps.X86_Page.from(frames[0]).getAddress();
+    expectEq("  the device has the physical address", @intFromBool(a.device == physical), @intFromBool(iommu == null));
     for (0..6) |i| {
-        if (try caps.X86_Page.from(frames[i]).getAddress() != a.device + i * dma.page) fail("page {d} is not where it should be", .{i});
+        if (try caps.X86_Page.from(frames[i]).getAddress() != physical + i * dma.page) fail("page {d} is not where it should be", .{i});
     }
     for (a.cpu, 0..) |*x, i| x.* = byteAt(i);
 
+    const unmapped = slots.used - vspace.pdpts - vspace.pds - vspace.pts;
     const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
-    _ = try Bus.allowAllMemory(config, edu.function);
+    // They stay mapped.
+    const regs_slots = slots.used - vspace.pdpts - vspace.pds - vspace.pts - unmapped;
+    _ = if (space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
     const at = 0x880;
     eduTransfer(regs, .to_device, a.device + at, edu_buffer_len);
     eduTransfer(regs, .to_memory, b.device + at, edu_buffer_len);
@@ -310,17 +322,18 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !vo
     expectEq("  bytes it was not to write, still 0", kept, len - edu_buffer_len - 0x200);
 
     // What can't be had.
-    expectErr("a buffer for a device with 24 address bits", pool.alloc(1, .{ .address_bits = 24 }), error.OutOfReach);
-    expectErr("one larger than the pool", pool.alloc(64 * dma.page + 1, limits), error.OutOfReach);
-    expectErr("one that must not cross what it is longer than", pool.alloc(len, .{ .boundary = dma.page }), error.OutOfReach);
-    expectErr("one larger than what is free", pool.alloc(60 * dma.page, limits), error.OutOfPages);
-    const c = try pool.alloc(1, .{ .address_bits = edu_address_bits, .alignment = 0x8000 });
+    expectErr("a buffer for a device with 20 address bits", pool.alloc(1, .{ .limits = .{ .address_bits = 20 }, .space = to.space }, .both), error.OutOfReach);
+    expectErr("one larger than the pool", pool.alloc(64 * dma.page + 1, to, .both), error.OutOfReach);
+    expectErr("one that must not cross what it is longer than", pool.alloc(len, .{ .limits = .{ .boundary = dma.page }, .space = to.space }, .both), error.OutOfReach);
+    expectErr("one larger than what is free", pool.alloc(60 * dma.page, to, .both), error.OutOfPages);
+    expectEq("  pages in use after that", pool.range.used, 6);
+    const c = try pool.alloc(1, .{ .limits = .{ .address_bits = edu_address_bits, .alignment = 0x8000 }, .space = to.space }, .both);
     expectEq("aligned to 32 KiB", c.device & 0x7fff, 0);
 
     // Given back and used again: no new frames, and nothing left in them.
     const used = slots.used;
-    pool.free(b);
-    const again = try pool.alloc(2 * dma.page + 1, limits);
+    try pool.free(b);
+    const again = try pool.alloc(2 * dma.page + 1, to, .write);
     expectEq("a buffer given back is used again", @intFromBool(again.device == b.device), 1);
     expectEq("  slots for it", slots.used - used, 0);
     var zeros: usize = 0;
@@ -344,18 +357,111 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !vo
         few.free(0x1f80);
         few.free(0x1f81);
         var small: dma.Pool = try .init(&tight_vspace, 14, beside, &small_bits, &small_frames);
-        expectErr("three pages with a slot for the second", small.alloc(3 * dma.page, limits), error.OutOfSlots);
+        expectErr("three pages with a slot for the second", small.alloc(3 * dma.page, .{}, .both), error.OutOfSlots);
         expectEq("  pages it left in use", small.range.used, 0);
-        const two = try small.alloc(2 * dma.page, limits);
+        const two = try small.alloc(2 * dma.page, .{}, .both);
         two.cpu[dma.page] = 1;
         expectEq("  two pages", two.cpu.len, 2 * dma.page);
         small.deinit();
         expectEq("  slots once it is gone", few.used, 61);
     }
-    pool.free(again);
-    pool.free(c);
-    pool.free(a);
+    try pool.free(again);
+    try pool.free(c);
+    if (space) |*s| try confined(config, regs, edu, iommu.?, s, &pool, a);
+    try pool.free(a);
     expectEq("pages in use at the end", pool.range.used, 0);
+    if (space) |*s| try s.deinit();
+    pool.deinit();
+    expectEq("slots left over", slots.used - vspace.pdpts - vspace.pds - vspace.pts - before - regs_slots, 0);
+}
+
+/// What the device can't reach. `a` is a buffer it may only read. The kernel
+/// reports each refusal, so nothing is printed while a transfer is under way.
+fn confined(config: *Ecam, regs: [*]volatile u8, edu: Edu, iommu: *dma.Iommu, space: *dma.Space, pool: *dma.Pool, a: dma.Buffer) !void {
+    if (!t.CONFIG_IOMMU) unreachable;
+    const objects = iommu.objects;
+    const Bus = pci.Bus(Ecam);
+    const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = space };
+    // Any other's: only its owner may let a device in.
+    var other = edu.function;
+    other.requester.dev ^= 1;
+    if (space.allow(config, other)) |_| fail("another device let in", .{}) else |e| print("another device let in: error.{s}\n", .{@errorName(e)});
+    {
+        var bits: [1]u64 = undefined;
+        var frames: [64]Word = undefined;
+        var tables: [1]Word = undefined;
+        expectErr("a second space for the device", dma.Space.init(iommu, edu.function.requester, 0x10_0000, &bits, &frames, &tables), error.Taken);
+        expectErr("a space with address 0", dma.Space.init(iommu, other.requester, 0, &bits, &frames, &tables), error.InvalidArgument);
+        expectErr("one that ends in the interrupts' addresses", dma.Space.init(iommu, other.requester, 0xfedc_1000, &bits, &frames, &tables), error.InvalidArgument);
+        expectErr("one that begins there", dma.Space.init(iommu, other.requester, 0xfeef_f000, &bits, &frames, &tables), error.InvalidArgument);
+        expectErr("one past the last address", dma.Space.init(iommu, other.requester, @as(u64, 1) << 48, &bits, &frames, &tables), error.InvalidArgument);
+        // The same addresses for another device, and a table too few.
+        var s: dma.Space = try .init(iommu, other.requester, 0x10_0000, &bits, &frames, &tables);
+        const used = .{ objects.slots.used, pool.range.used };
+        expectErr("a buffer without room for its tables", pool.alloc(1, .{ .space = &s }, .both), error.OutOfTables);
+        expectEq("  slots and pages it left used", objects.slots.used - used[0] + pool.range.used - used[1], 1);
+        expectEq("  another domain than the first's", @intFromBool(s.domain != space.domain), 1);
+        try s.deinit();
+        s = try .init(iommu, other.requester, 0x10_0000, &bits, &frames, &tables);
+        try s.deinit();
+    }
+
+    const pattern = 0x5a;
+    const b = try pool.alloc(dma.page, to, .both);
+    const c = try pool.alloc(dma.page, to, .both);
+    _ = try space.allow(config, edu.function);
+    // Its memory gets bytes that are nowhere else.
+    @memset(c.cpu, 0xc3);
+    eduTransfer(regs, .to_device, c.device, 0x100);
+    @memset(b.cpu, pattern);
+    @memset(c.cpu, pattern);
+    eduTransfer(regs, .to_memory, b.device, 0x100);
+    expectEq("a buffer: bytes written", countOf(b.cpu, 0xc3), 0x100);
+    @memset(b.cpu, pattern);
+    @memset(a.cpu, pattern);
+    eduTransfer(regs, .to_memory, a.device, 8);
+    expectEq("one it may only read: bytes written", a.cpu.len - countOf(a.cpu, pattern), 0);
+    eduTransfer(regs, .to_memory, b.device + dma.page, 8);
+    eduTransfer(regs, .to_memory, pool.range.address(b.first), 8);
+    expectEq("past a buffer's end, and its physical address: bytes written", 2 * dma.page - countOf(b.cpu, pattern) - countOf(c.cpu, pattern), 0);
+    const freed = b.device;
+    const cpu = b.cpu;
+    try pool.free(b);
+    eduTransfer(regs, .to_memory, freed, 8);
+    expectEq("a buffer given back: bytes written", dma.page - countOf(cpu, pattern), 0);
+    eduTransfer(regs, .to_memory, c.device, 8);
+    expectEq("the one behind it: bytes written", countOf(c.cpu, 0xc3), 8);
+    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
+
+    // An address in use that we did not give out, as with a region that the
+    // firmware reserves: the next buffer goes past it.
+    const taken = try objects.alloc(t.seL4_X86_4K, 0);
+    try caps.X86_Page.from(taken).mapIO(.from(space.cap), t.seL4_CanRead, freed);
+    const past = try pool.alloc(dma.page, to, .both);
+    // Nor does it fit between that one and `c`, two pages on.
+    expectEq("an address in use is gone past: pages", (past.device - freed) / dma.page, 4);
+    try objects.free(taken);
+    // The second page of two: the first is mapped by then, and is not to stay.
+    const second_page = past.device + 3 * dma.page;
+    const other_page = try objects.alloc(t.seL4_X86_4K, 0);
+    try caps.X86_Page.from(other_page).mapIO(.from(space.cap), t.seL4_CanRead, second_page);
+    const used = objects.slots.used;
+    const two = try pool.alloc(2 * dma.page, to, .both);
+    expectEq("the same for the second page of two: pages", (two.device - past.device) / dma.page, 4);
+    expectEq("  slots for it", objects.slots.used - used, 2);
+    try objects.free(other_page);
+    const free_page = try objects.alloc(t.seL4_X86_4K, 0);
+    try caps.X86_Page.from(free_page).mapIO(.from(space.cap), t.seL4_CanRead, second_page - dma.page);
+    try objects.free(free_page);
+    try pool.free(two);
+    try pool.free(past);
+    try pool.free(c);
+}
+
+fn countOf(s: []const volatile u8, what: u8) usize {
+    var n: usize = 0;
+    for (s) |x| n += @intFromBool(x == what);
+    return n;
 }
 
 fn byteAt(i: usize) u8 {
@@ -963,6 +1069,8 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     print("PCI functions: {d}\n", .{found.functions});
     expectEq("of them the same by the ports", try compareWithPorts(&config, ports), found.functions);
 
+    var iommus: ?dma.Iommu = .init(&objects, bi);
+
     // ---- a device for a process ----
     var irqs: irq.Interrupts = .{ .objects = &objects };
     if (found.edu) |edu| {
@@ -977,11 +1085,11 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         try msi(bi, &dev, &vspace, &config, &irqs, edu);
         if (failures == failed) print("ZEL4-MSI-OK\n", .{});
     } else print("no second edu to interrupt\n", .{});
-    if (t.CONFIG_IOMMU and bi.numIOPTLevels != 0) {
-        print("an IOMMU: no DMA by physical address\n", .{});
-    } else if (found.second_edu) |edu| {
+    if (found.second_edu) |edu| {
         const failed = failures;
-        try dmaMemory(&dev, &vspace, &config, edu);
+        const iommu: ?*dma.Iommu = if (iommus) |*x| x else null;
+        print("DMA by {s} addresses\n", .{if (iommu == null) "physical" else "I/O"});
+        try dmaMemory(&dev, &vspace, &config, edu, iommu);
         if (failures == failed) print("ZEL4-DMAMEM-OK\n", .{});
     }
     if (found.e1000e) |f| {

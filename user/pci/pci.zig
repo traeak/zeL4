@@ -141,6 +141,10 @@ pub fn Ecam(comptime Mapper: type) type {
 
 pub const Function = struct {
     address: Address,
+    /// Where an IOMMU takes the function's DMA to come from. Behind a bridge
+    /// to conventional PCI that is not its own address, and all functions
+    /// there have the same: what one of them may reach, all may.
+    requester: Address,
     vendor: u16,
     device: u16,
     revision: u8,
@@ -631,6 +635,9 @@ pub fn Bus(comptime Config: type) type {
             links: std.StaticBitSet(256) = .empty,
             /// The last bus behind the bridge that a bus is behind.
             limit: [256]u8 = @splat(255),
+            /// Who DMA from a bus seems to come from, if not from each
+            /// function itself.
+            requester: [256]?Address = @splat(null),
 
             pub fn init(config: *Config) Walk {
                 var first: std.StaticBitSet(256) = .empty;
@@ -675,6 +682,7 @@ pub fn Bus(comptime Config: type) type {
                 const class = try w.config.read(u32, a, reg.class);
                 var f: Function = .{
                     .address = a,
+                    .requester = w.requester[a.bus] orelse a,
                     .vendor = @truncate(id),
                     .device = @intCast(id >> 16),
                     .revision = @truncate(class),
@@ -692,21 +700,32 @@ pub fn Bus(comptime Config: type) type {
                     w.seen.set(secondary);
                     w.pending.set(secondary);
                     w.limit[secondary] = subordinate;
-                    if (try leadsToLink(w.config, f)) w.links.set(secondary);
+                    const kind = try expressKind(w.config, f);
+                    // The other end of a root or downstream port's link is
+                    // device 0, and some answer as every device.
+                    if (kind == .root_port or kind == .downstream_port) w.links.set(secondary);
+                    w.requester[secondary] = w.requester[a.bus] orelse switch (kind) {
+                        // Express carries the function's own address on.
+                        .root_port, .upstream_port, .downstream_port => null,
+                        // Conventional PCI has none to carry on: this bridge
+                        // puts in the bus behind it, device 0.
+                        .to_pci => .{ .bus = secondary, .dev = 0, .func = 0 },
+                        // And others put in themselves.
+                        else => a,
+                    };
                 }
                 return f;
             }
 
-            /// Whether the bridge is a PCI Express root or downstream port.
-            /// The other end of its link is device 0, and some answer as
-            /// every device.
-            fn leadsToLink(config: *Config, f: Function) Config.Error!bool {
+            /// The device/port type of a PCI Express bridge.
+            const Kind = enum(u5) { root_port = 4, upstream_port = 5, downstream_port = 6, to_pci = 7, from_pci = 8, none = 16, _ };
+
+            fn expressKind(config: *Config, f: Function) Config.Error!Kind {
                 const at = findCapability(config, f, cap.pci_express) catch |e| switch (e) {
-                    error.BadPointer, error.Endless => return false,
+                    error.BadPointer, error.Endless => return .none,
                     else => |x| return x,
-                } orelse return false;
-                const kind = try config.read(u16, f.address, @as(u12, at) + 2) >> 4 & 0xf;
-                return kind == 4 or kind == 6;
+                } orelse return .none;
+                return @fromBackingInt(@intCast(try config.read(u16, f.address, @as(u12, at) + 2) >> 4 & 0xf));
             }
         };
     };

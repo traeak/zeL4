@@ -13,9 +13,12 @@
 //   tools/pci-check reads the list.
 //   Step 4, a device for a process: the registers of QEMU's `edu`, if there
 //   is one, go to a child (edu.zig), and nothing else does.
+// M12, interrupts:
+//   Step 1, MSI (user/irq): a second `edu` interrupts this task.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
-// Marker ZEL4-DEVICES-OK, and ZEL4-EDU-OK if there was an `edu`.
+// Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
+// if there was another.
 //
 // Built with `paged`, for a real machine's screen, it waits after each
 // page of output, for a photograph.
@@ -28,6 +31,7 @@ const mem = @import("mem");
 const acpi = @import("acpi");
 const pci = @import("pci");
 const proc = @import("proc");
+const irq = @import("irq");
 const msgs = @import("edu_protocol.zig");
 const options = @import("options");
 const caps = sel4.caps;
@@ -235,6 +239,88 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu) !v
     expectEq("  the child exited, with", caps.getMR(0), 0);
 }
 
+/// The badge of an interrupt, or 0 if none comes for a time: long when one
+/// is wanted, short when not. It is polled for, so that one that does not
+/// come is a failure and no hang.
+fn interrupt(n: caps.Notification, wanted: bool) Word {
+    const start = rdtsc();
+    const patience = if (wanted) 5 * second else second / 10;
+    while (rdtsc() - start < patience) {
+        const badge = n.poll();
+        if (badge != 0) return badge;
+        asm volatile ("pause");
+    }
+    return 0;
+}
+
+const edu_interrupt_status = 0x24;
+const edu_raise = 0x60;
+const edu_acknowledge = 0x64;
+
+/// Have an `edu` interrupt us.
+fn msi(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
+    const Bus = pci.Bus(Ecam);
+    const objects = vspace.objects;
+    const f = edu.function;
+    const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+    const m = try Bus.msi(config, f) orelse return error.NoMsi;
+    print("MSI of {x:0>2}:{x:0>2}.{d}: {d}-bit address, {s}\n", .{ f.address.bus, f.address.dev, f.address.func, @as(u32, if (m.wide) 64 else 32), if (m.maskable) "can be masked" else "no mask" });
+
+    const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    const slots = objects.slots.used;
+    const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
+    const two = try irqs.msi(f.address, irq.thisCore(), n, 2);
+    print("messages: 0x{x} to 0x{x}, 0x{x} to 0x{x}\n", .{ one.message.data, one.message.address, two.message.data, two.message.address });
+
+    _ = try Bus.setCommand(config, f, pci.command.memory | pci.command.bus_master, 0);
+    try Bus.enableMsi(config, f, m, one.message);
+    const raise = reg32At(regs, edu_raise);
+    const acknowledge = reg32At(regs, edu_acknowledge);
+    raise.* = 1;
+    expectEq("an interrupt, with badge", interrupt(n, true), 1);
+    expectEq("  the device's reason", reg32At(regs, edu_interrupt_status).*, 1);
+    raise.* = 2;
+    expectEq("another, the first not acknowledged to the kernel", interrupt(n, true), 1);
+    expectEq("  the device's reasons", reg32At(regs, edu_interrupt_status).*, 3);
+    acknowledge.* = 3;
+    expectEq("  and once it is told", reg32At(regs, edu_interrupt_status).*, 0);
+    expectEq("no other", interrupt(n, false), 0);
+
+    // An MSI is a write to memory.
+    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
+    raise.* = 1;
+    expectEq("not a bus master: none", interrupt(n, false), 0);
+    _ = try Bus.setCommand(config, f, pci.command.bus_master, 0);
+    expectEq("a bus master again: that one is lost", interrupt(n, false), 0);
+    acknowledge.* = 1;
+
+    try Bus.enableMsi(config, f, m, two.message);
+    raise.* = 1;
+    expectEq("with the other message, badge", interrupt(n, true), 2);
+    acknowledge.* = 1;
+    try Bus.disableMsi(config, f, m);
+    raise.* = 1;
+    expectEq("turned off: none", interrupt(n, false), 0);
+    acknowledge.* = 1;
+    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
+    try irqs.release(one);
+    try irqs.release(two);
+
+    // Every vector the kernel has, and then none.
+    var all: [irq.Interrupts.count]irq.Interrupt = undefined;
+    for (&all) |*i| i.* = try irqs.msi(f.address, 0, n, 1);
+    expectErr("one interrupt too many", irqs.msi(f.address, 0, n, 1), error.OutOfVectors);
+    const spare = objects.slots.alloc() orelse return error.OutOfSlots;
+    expectErr("the kernel's own limit", irqs.control.getMSI(objects.cnode, spare, 64, 0, 0, 0, 0, all.len), error.RangeError);
+    objects.slots.free(spare);
+    for (all) |i| try irqs.release(i);
+    expectEq("slots left over", objects.slots.used - slots, 0);
+}
+
+fn reg32At(p: [*]volatile u8, offset: usize) *volatile u32 {
+    return @ptrCast(@alignCast(p + offset));
+}
+
 /// The next message, which must be this one.
 fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
     const m = ep.recv();
@@ -243,7 +329,7 @@ fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
     return error.WrongMessage;
 }
 
-const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null };
+const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null };
 
 /// List the PCI functions.
 fn listPci(config: *Ecam) !Listed {
@@ -275,8 +361,10 @@ fn listPci(config: *Ecam) !Listed {
                 b.address,
                 b.size,
             });
-            if (found.edu == null and f.vendor == 0x1234 and f.device == 0x11e8 and list.len != 0)
-                found.edu = .{ .function = f, .bar = list[0] };
+            if (f.vendor == 0x1234 and f.device == 0x11e8 and list.len != 0) {
+                const edu: Edu = .{ .function = f, .bar = list[0] };
+                if (found.edu == null) found.edu = edu else if (found.second_edu == null) found.second_edu = edu;
+            }
         } else |e| print("  BARs: error.{s}\n", .{@errorName(e)});
         var express = false;
         var it = try Bus.capabilities(config, f);
@@ -412,6 +500,14 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         if (failures == failed) print("ZEL4-EDU-OK\n", .{});
     } else print("no edu to hand to a process\n", .{});
 
+    // ---- interrupts ----
+    var irqs: irq.Interrupts = .{ .objects = &objects };
+    if (found.second_edu) |edu| {
+        const failed = failures;
+        try msi(&dev, &vspace, &config, &irqs, edu);
+        if (failures == failed) print("ZEL4-MSI-OK\n", .{});
+    } else print("no second edu to interrupt\n", .{});
+
     // ---- frames for one owner, from the top down and from the bottom up ----
     // In the registers of the last 32 buses, which nobody has mapped.
     const top_bus = window.last_bus & 0xe0;
@@ -464,11 +560,8 @@ fn run(bi: *const t.seL4_BootInfo) !void {
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {
-    if (options.paged) {
-        const id = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ);
-        const mhz: u64 = if (id) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
-        second = mhz * 1_000_000;
-    }
+    const mhz: u64 = if (extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ)) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
+    second = mhz * 1_000_000;
     print("ZEL4-DEVICES-BEGIN\n", .{});
     run(bi) catch |e| fail("error.{s}", .{@errorName(e)});
     print("ZEL4-DEVICES-END failures={d}\n", .{failures});

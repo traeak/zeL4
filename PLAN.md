@@ -2704,7 +2704,7 @@ PCI segment (reported), AML, and drivers.
   - Not tested: a real machine (the stick entry waits for one), a BAR large
     enough for 2 MiB frames, and the SMP configuration with an `edu`.
 
-**M12. MSI and MSI-X** (planned 2026-12-22). A device's interrupts reach the
+**M12. MSI and MSI-X** (started 2026-12-22). A device's interrupts reach the
 process that drives it. The other half of layer 4's "PCIe" in "Userspace,
 drivers and the GPU" below; DMA memory is M13. It needs no kernel change.
 
@@ -2794,7 +2794,27 @@ Not in M12: interrupt remapping (a kernel feature upstream lacks; worth its
 own milestone if untrusted drivers are wanted), DMA memory (M13), several
 messages with MSI, and moving an interrupt between cores while in use.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-22).*
+- Step 1, MSI: `user/irq`, and the capability in `user/pci`.
+  - `irq.Interrupts.msi` gives a vector, its handler cap, a badged copy of the
+    caller's notification, and the message; `release` takes them back. A
+    vector given back is the last to be given out again, since an interrupt
+    may still be on its way.
+  - `Bus.msi`, `enableMsi` and `disableMsi` handle all four forms of the
+    capability. The message changes only while it is off, and one message is
+    in use, whatever the firmware left.
+  - The kernel takes vectors 0 to 107. libsel4's `VECTOR_MAX` (upstream's
+    header too) is 109: 108 and 109 are refused with a range error. zeL4 keeps
+    both as they are, and `user/irq` has its own count.
+  - `user/devices` has a second `edu` interrupt it: `test-pci` and
+    `test-pci-grub`, where it is behind a root port and a PCI bridge,
+    `test-ref-iommu` and `test-bootlog-iommu` require ZEL4-MSI-OK. It also
+    takes every vector the kernel has, and gives them back.
+  - The bridges on the way must be bus masters too. SeaBIOS and OVMF make
+    them so; the library does not check.
+  - Planted, 19 bugs, all caught: 9 by the host tests, 10 by the root task.
+  - Not tested: a function whose MSI has a mask register, other than on the
+    host (QEMU's `edu` has none), and a core other than the first (step 4).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

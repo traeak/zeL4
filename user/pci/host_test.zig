@@ -25,6 +25,8 @@ const Machine = struct {
         regs: [4096]u8 = @splat(0),
         /// Per BAR, the bits that can be set.
         masks: [6]u32 = @splat(0),
+        /// Where an MSI capability is that can be written.
+        msi: ?u8 = null,
 
         fn set(d: *Device, comptime T: type, r: u12, v: T) void {
             std.mem.writeInt(T, d.regs[r..][0..@sizeOf(T)], v, .little);
@@ -49,6 +51,12 @@ const Machine = struct {
     pub fn write(m: *Machine, comptime T: type, a: Address, r: u12, v: T) Error!void {
         const d = m.find(a) orelse return;
         if (T == u16 and r == 4) return d.set(u16, r, v);
+        if (d.msi) |at| if (at + 2 <= r and r + @sizeOf(T) <= @as(u12, at) + 0x14) {
+            const control = d.get(u16, at + 2);
+            if (r == at + 2 and T == u16) return d.set(u16, r, (control & ~@as(u16, 0x71)) | (v & 0x71));
+            // The rest only while it is off.
+            if (r != at + 2 and control & 1 == 0) return d.set(T, r, v);
+        };
         const bars: u12 = if (d.regs[0xe] & 0x7f == 1) 2 else 6;
         if (T != u32 or r < 0x10 or 0x10 + 4 * bars <= r or d.get(u16, 4) & 3 != 0) {
             m.bad_writes += 1;
@@ -349,12 +357,15 @@ test "pci: QEMU's devices" {
     const sata = (try w.next()).?;
     try testing.expectEqual([2]u16{ 0x8086, 0x2922 }, [2]u16{ sata.vendor, sata.device });
     try expectCaps(&m, sata, &.{ .{ 0x80, 0x05 }, .{ 0xa8, 0x12 } });
+    // lspci: MSI: Enable- Count=1/1 Maskable- 64bit+
+    try testing.expectEqual(pci.Msi{ .at = 0x80, .wide = true, .maskable = false }, (try Bus.msi(&m, sata)).?);
 
     const net = (try w.next()).?;
     try testing.expectEqual([2]u16{ 0x1af4, 0x1041 }, [2]u16{ net.vendor, net.device });
     try expectCaps(&m, net, &.{ .{ 0xdc, 0x11 }, .{ 0xc8, 9 }, .{ 0xb4, 9 }, .{ 0xa4, 9 }, .{ 0x94, 9 }, .{ 0x84, 9 }, .{ 0x7c, 1 }, .{ 0x40, 0x10 } });
     try testing.expectEqual(@as(?u8, 0xdc), try Bus.findCapability(&m, net, pci.cap.msix));
     try testing.expectEqual(@as(?u8, null), try Bus.findCapability(&m, net, pci.cap.msi));
+    try testing.expectEqual(@as(?pci.Msi, null), try Bus.msi(&m, net));
     var none = Bus.extendedCapabilities(&m, net);
     try testing.expectEqual(@as(?Ext, null), try none.next());
 }
@@ -384,6 +395,76 @@ test "pci: the command register, and BARs with pages of their own" {
     try testing.expect(!b.hasOwnPages());
     b.size = 0x2000;
     try testing.expect(!b.hasOwnPages());
+}
+
+test "pci: MSI" {
+    const message: pci.Message = .{ .address = 0xfee0_3000, .data = 0x4031 };
+    // Control: 1, 64-bit and maskable; four messages wanted, two in use, on.
+    for ([_]struct { control: u16, want: []const u8 }{
+        .{ .control = 0x0015, .want = &hex("0030e0fe" ++ "3140ffff" ++ "ffffffff" ++ "ffffffff" ++ "ffffffff") },
+        .{ .control = 0x0095, .want = &hex("0030e0fe" ++ "00000000" ++ "3140ffff" ++ "ffffffff" ++ "ffffffff") },
+        .{ .control = 0x0115, .want = &hex("0030e0fe" ++ "3140ffff" ++ "feffffff" ++ "ffffffff" ++ "ffffffff") },
+        .{ .control = 0x0195, .want = &hex("0030e0fe" ++ "00000000" ++ "3140ffff" ++ "feffffff" ++ "ffffffff") },
+    }) |c| {
+        var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+        const d = &devices[0];
+        d.set(u16, 6, 0x10);
+        d.regs[0x34] = 0x50;
+        @memset(d.regs[0x50..0x68], 0xff);
+        d.set(u16, 0x50, 0x0005);
+        d.set(u16, 0x52, c.control);
+        d.msi = 0x50;
+        const before = devices[0];
+        var m: Machine = .{ .devices = &devices };
+        var w: Bus.Walk = .init(&m);
+        const f = (try w.next()).?;
+        const msi = (try Bus.msi(&m, f)).?;
+        try testing.expectEqual(pci.Msi{ .at = 0x50, .wide = c.control & 0x80 != 0, .maskable = c.control & 0x100 != 0 }, msi);
+
+        if (!msi.wide) {
+            try testing.expectError(error.AddressTooHigh, Bus.enableMsi(&m, f, msi, .{ .address = 0x1_fee0_0000, .data = 1 }));
+            try testing.expectEqualSlices(u8, &before.regs, &d.regs);
+        }
+        try Bus.enableMsi(&m, f, msi, message);
+        var want = before;
+        want.regs[0x54..0x68].* = c.want[0..0x14].*;
+        want.set(u16, 0x52, (c.control & ~@as(u16, 0x70)) | 1);
+        try testing.expectEqualSlices(u8, &want.regs, &d.regs);
+        // Again while it is on, with another message.
+        try Bus.enableMsi(&m, f, msi, .{ .address = 0xfee0_0000, .data = 0x30 });
+        try testing.expectEqual(@as(u32, 0xfee0_0000), d.get(u32, 0x54));
+        try testing.expectEqual(@as(u16, 0x30), d.get(u16, if (msi.wide) 0x5c else 0x58));
+        try testing.expectEqual(@as(u16, 1), d.get(u16, 0x52) & 1);
+        try Bus.disableMsi(&m, f, msi);
+        try testing.expectEqual(c.control & ~@as(u16, 0x71), d.get(u16, 0x52));
+        if (msi.wide) {
+            try Bus.enableMsi(&m, f, msi, .{ .address = 0x12_fee0_0000, .data = 1 });
+            try testing.expectEqual(@as(u32, 0x12), d.get(u32, 0x58));
+        }
+        try testing.expectEqual(@as(usize, 0), m.bad_writes);
+    }
+
+    // The last places where each form fits.
+    for ([_]struct { control: u16, last: u8 }{
+        .{ .control = 0, .last = 0xf4 },
+        .{ .control = 0x80, .last = 0xf0 },
+        .{ .control = 0x100, .last = 0xec },
+        .{ .control = 0x180, .last = 0xe8 },
+    }) |c| {
+        for ([_]u8{ c.last, c.last + 4 }) |at| {
+            var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+            devices[0].set(u16, 6, 0x10);
+            devices[0].regs[0x34] = at;
+            devices[0].set(u16, at, 5);
+            devices[0].set(u16, at + 2, c.control);
+            var m: Machine = .{ .devices = &devices };
+            var w: Bus.Walk = .init(&m);
+            const f = (try w.next()).?;
+            if (at == c.last) {
+                try testing.expectEqual(at, (try Bus.msi(&m, f)).?.at);
+            } else try testing.expectError(error.BadMsi, Bus.msi(&m, f));
+        }
+    }
 }
 
 test "pci: broken capability lists" {
@@ -495,6 +576,7 @@ test "pci: no registers make it panic" {
             while (it.next() catch null) |_| {}
             var ext = Bus.extendedCapabilities(&m, f);
             while (ext.next() catch null) |_| {}
+            _ = Bus.msi(&m, f) catch {};
         }
         try testing.expect(n <= devices.len);
         try testing.expectEqual(@as(usize, 0), m.bad_writes);

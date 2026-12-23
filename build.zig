@@ -422,7 +422,7 @@ pub fn build(b: *std.Build) void {
             test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, task, c.markers, &.{ "-device", "intel-iommu,intremap=off" }));
         };
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
-        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.hda.?, &.{"ZEL4-HDA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ hda_devices)));
     }
 
@@ -1233,18 +1233,20 @@ pub fn build(b: *std.Build) void {
     // M11: the PCI functions user/devices finds are QEMU's, by its monitor
     // (tools/pci-check), and both kernels print the same: on the machine the
     // other steps use, and on one with a device behind each kind of bridge.
-    // There a process also gets the registers of QEMU's edu.
+    // There a process also gets the registers of QEMU's edu (step 4), and
+    // another edu, behind the PCI bridge, interrupts (M12).
     const test_pci = b.step("test-pci", "Compare the PCI functions user/devices lists with QEMU's, on both kernels (M11)");
-    for ([_]struct { name: []const u8, args: []const []const u8, least: []const u8, marker: []const u8 }{
-        .{ .name = "plain", .args = &.{}, .least = "5", .marker = "ZEL4-DEVICES-OK" },
-        .{ .name = "bridges", .args = &pci_devices, .least = "15", .marker = "ZEL4-EDU-OK" },
+    for ([_]struct { name: []const u8, args: []const []const u8, least: []const u8, markers: []const []const u8 }{
+        .{ .name = "plain", .args = &.{}, .least = "5", .markers = &.{} },
+        .{ .name = "bridges", .args = &pci_devices, .least = "15", .markers = &.{ "ZEL4-EDU-OK", "ZEL4-MSI-OK" } },
     }) |c| {
         const end_marker = "Kernel entry via";
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]std.Build.LazyPath{ ref_kernel32, kernel32 }, [_][]const u8{ "ref", "zel4" }, 0..) |k, kind, i| {
             const run = b.addRunArtifact(qemu_check);
             run.setName(b.fmt("pci {s} {s}", .{ c.name, kind }));
-            run.addArgs(&.{ "--expect", "ZEL4-DEVICES-OK", "--expect", c.marker, "--expect", end_marker, "--timeout", "120", "--linger-ms", "500", "--monitor", "info pci" });
+            for (c.markers) |marker| run.addArgs(&.{ "--expect", marker });
+            run.addArgs(&.{ "--expect", "ZEL4-DEVICES-OK", "--expect", end_marker, "--timeout", "120", "--linger-ms", "500", "--monitor", "info pci" });
             logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("pci-{s}-{s}.log", .{ c.name, kind }));
             const monitor = run.addPrefixedOutputFileArg("--monitor-save=", b.fmt("pci-{s}-{s}.monitor", .{ c.name, kind }));
             run.addArgs(&.{ "--", "qemu-system-x86_64" });
@@ -1324,7 +1326,7 @@ pub fn build(b: *std.Build) void {
         grub_pci.qemu_extra = &pci_devices;
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]bool{ true, false }, [_][]const u8{ "ref", "zel4" }, 0..) |is_ref, kind, i| {
-            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", end_marker }, .{
+            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", end_marker }, .{
                 .name = b.fmt("grub-pci-{s}.log", .{kind}),
                 .linger_ms = "500",
                 .monitor_name = b.fmt("grub-pci-{s}.monitor", .{kind}),
@@ -2184,6 +2186,13 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
+    // M12: interrupt vectors, user/irq.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/irq/vectors.zig"),
+        .target = host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pci", .module = b.createModule(.{ .root_source_file = b.path("user/pci/pci.zig") }) }},
+    }) })).step);
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2526,7 +2535,16 @@ fn configure(
     devices_task.root_module.addImport("rt", rt_module);
     devices_task.root_module.addImport("mem", mem_module);
     devices_task.root_module.addImport("acpi", b.createModule(.{ .root_source_file = b.path("user/acpi/acpi.zig") }));
-    devices_task.root_module.addImport("pci", b.createModule(.{ .root_source_file = b.path("user/pci/pci.zig") }));
+    const pci_module = b.createModule(.{ .root_source_file = b.path("user/pci/pci.zig") });
+    devices_task.root_module.addImport("pci", pci_module);
+    devices_task.root_module.addImport("irq", b.createModule(.{
+        .root_source_file = b.path("user/irq/irq.zig"),
+        .imports = &.{
+            .{ .name = "sel4", .module = libsel4.sel4 },
+            .{ .name = "mem", .module = mem_module },
+            .{ .name = "pci", .module = pci_module },
+        },
+    }));
     devices_task.root_module.addImport("proc", proc_module);
     const edu_child = userImage(b, b.fmt("edu-child{s}", .{suffix}), "user/devices/edu.zig", user_target, optimize);
     edu_child.root_module.strip = true;

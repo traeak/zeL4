@@ -2,8 +2,8 @@
 //
 // PCI configuration space (M11 step 3), written from the PCI Local Bus, PCI
 // Express Base and PCI-to-PCI Bridge specifications: the functions a machine
-// has, found through its bridges, their BARs with sizes, and their
-// capability lists.
+// has, found through its bridges, their BARs with sizes, their capability
+// lists, and message signalled interrupts (M12).
 //
 // What the registers hold is the devices' and the firmware's: bus numbers
 // and list pointers are checked, and no loop can go on for ever.
@@ -196,6 +196,47 @@ pub const CapError = error{
     Endless,
 };
 
+/// What a device writes, and where, to interrupt: to a processor's local
+/// APIC, which takes 16 bits.
+pub const Message = struct { address: u64, data: u16 };
+
+pub const MsiError = error{
+    /// The capability goes past the end of its 256 bytes.
+    BadMsi,
+    /// The function has 32 bits for an address that needs more.
+    AddressTooHigh,
+};
+
+/// A function's MSI capability.
+pub const Msi = struct {
+    at: u8,
+    /// The address has 64 bits, and what follows is 4 bytes further on.
+    wide: bool,
+    /// It has a mask register.
+    maskable: bool,
+
+    pub const enable: u16 = 1 << 0;
+    /// How many messages are in use, as a power of two.
+    pub const in_use: u16 = 7 << 4;
+
+    fn control(m: Msi) u12 {
+        return @as(u12, m.at) + 2;
+    }
+    fn address(m: Msi) u12 {
+        return @as(u12, m.at) + 4;
+    }
+    fn data(m: Msi) u12 {
+        return @as(u12, m.at) + @as(u12, if (m.wide) 12 else 8);
+    }
+    fn mask(m: Msi) u12 {
+        return m.data() + 4;
+    }
+    /// The first byte behind it (behind the mask are the pending bits).
+    fn end(m: Msi) u12 {
+        return if (m.maskable) m.mask() + 8 else m.data() + 2;
+    }
+};
+
 /// The walk, sizes and lists, over one Config.
 pub fn Bus(comptime Config: type) type {
     return struct {
@@ -279,6 +320,35 @@ pub fn Bus(comptime Config: type) type {
             // 16 bits, as in bars.
             try config.write(u16, f.address, reg.command, (old & ~clear) | set);
             return config.read(u16, f.address, reg.command);
+        }
+
+        /// The function's MSI capability, or null.
+        pub fn msi(config: *Config, f: Function) (Config.Error || CapError || MsiError)!?Msi {
+            const at = try findCapability(config, f, cap.msi) orelse return null;
+            const control = try config.read(u16, f.address, @as(u12, at) + 2);
+            const m: Msi = .{ .at = at, .wide = control & 1 << 7 != 0, .maskable = control & 1 << 8 != 0 };
+            return if (m.end() <= reg.extended_capabilities) m else error.BadMsi;
+        }
+
+        /// Have the function interrupt with this message, and no other. It
+        /// is a write to memory, so the function must be a bus master.
+        pub fn enableMsi(config: *Config, f: Function, m: Msi, message: Message) (Config.Error || MsiError)!void {
+            const high: u32 = @intCast(message.address >> 32);
+            if (!m.wide and high != 0) return error.AddressTooHigh;
+            // Off while the message changes.
+            try disableMsi(config, f, m);
+            try config.write(u32, f.address, m.address(), @truncate(message.address));
+            if (m.wide) try config.write(u32, f.address, m.address() + 4, high);
+            try config.write(u16, f.address, m.data(), message.data);
+            // A set bit is a masked message, and the first is ours.
+            if (m.maskable) try config.write(u32, f.address, m.mask(), try config.read(u32, f.address, m.mask()) & ~@as(u32, 1));
+            const control = try config.read(u16, f.address, m.control());
+            try config.write(u16, f.address, m.control(), (control & ~Msi.in_use) | Msi.enable);
+        }
+
+        pub fn disableMsi(config: *Config, f: Function, m: Msi) Config.Error!void {
+            const control = try config.read(u16, f.address, m.control());
+            try config.write(u16, f.address, m.control(), control & ~Msi.enable);
         }
 
         /// The BARs the function has, with their sizes. A BAR is sized by

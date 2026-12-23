@@ -15,10 +15,11 @@
 //   is one, go to a child (edu.zig), and nothing else does.
 // M12, interrupts:
 //   Step 1, MSI (user/irq): a second `edu` interrupts this task.
+//   Step 2, MSI-X: so does an `e1000e`, by two entries of its table.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
-// if there was another.
+// if there was another, and ZEL4-MSIX-OK if there was an `e1000e`.
 //
 // Built with `paged`, for a real machine's screen, it waits after each
 // page of output, for a photograph.
@@ -317,6 +318,106 @@ fn msi(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrup
     expectEq("slots left over", objects.slots.used - slots, 0);
 }
 
+// Registers of Intel's 82574 network controller, from its datasheet. Its
+// interrupts have causes: each has a bit in these, and in `vectors` an
+// entry of the MSI-X table.
+const e1000e = struct {
+    /// What has been raised. Reading it clears it. Until then the controller
+    /// may interrupt for the same cause a second time, from a timer.
+    const causes = 0x00c0;
+    /// Raises causes, as if they had happened.
+    const raise = 0x00c8;
+    const enable = 0x00d0;
+    const disable = 0x00d8;
+    const vectors = 0x00e4;
+    const receive: u32 = 1 << 20;
+    const transmit: u32 = 1 << 22;
+    /// Receive queue 0 by entry 0, transmit queue 0 by entry 4.
+    const receive_by_0_transmit_by_4: u32 = (8 | 0) | (8 | 4) << 8;
+};
+
+/// The causes of the interrupts so far, after which there are no more of
+/// them, nor any on their way.
+fn settle(causes: *volatile u32, n: caps.Notification) u32 {
+    const c = causes.*;
+    _ = interrupt(n, false);
+    return c & (e1000e.receive | e1000e.transmit);
+}
+
+/// Have an `e1000e` interrupt us by MSI-X. Its registers are in its first
+/// BAR, the table in another.
+fn msix(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
+    const Bus = pci.Bus(Ecam);
+    const objects = vspace.objects;
+    const all = t.seL4_AllRights;
+    const uc = t.seL4_X86_Uncacheable;
+    var room: [6]pci.Bar = undefined;
+    const bars = try Bus.bars(config, f, &room);
+    const m = try Bus.msix(config, f, bars) orelse return error.NoMsix;
+    print("MSI-X of {x:0>2}:{x:0>2}.{d}: {d} entries in BAR {d} at 0x{x}, pending bits in BAR {d} at 0x{x}\n", .{ f.address.bus, f.address.dev, f.address.func, m.entries, m.table.bar, m.table.offset, m.pending.bar, m.pending.offset });
+    if (m.entries != 5) return error.NotTheTableExpected;
+    const regs = try dev.map(bars[0].address, bars[0].size, all, uc);
+    const table: pci.MsixTable = .{
+        .entries = m.entries,
+        .table = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.table), 16 * @as(u64, m.entries), all, uc))),
+        .pending = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.pending), 8, all, uc))),
+    };
+
+    const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
+    const two = try irqs.msi(f.address, irq.thisCore(), n, 2);
+    _ = try Bus.setCommand(config, f, pci.command.memory | pci.command.bus_master, 0);
+    try Bus.setMsix(config, f, m, .masked);
+    table.maskAll();
+    table.set(0, one.message);
+    table.set(4, two.message);
+
+    const raise = reg32At(regs, e1000e.raise);
+    const causes = reg32At(regs, e1000e.causes);
+    reg32At(regs, e1000e.vectors).* = e1000e.receive_by_0_transmit_by_4;
+    _ = causes.*;
+    reg32At(regs, e1000e.enable).* = e1000e.receive | e1000e.transmit;
+
+    table.mask(0, false);
+    raise.* = e1000e.receive;
+    expectEq("with everything masked: none", interrupt(n, false), 0);
+    expectEq("  entry 0 is pending", @intFromBool(table.isPending(0)), 1);
+    try Bus.setMsix(config, f, m, .on);
+    expectEq("unmasked, entry 0's badge", interrupt(n, true), 1);
+    expectEq("  entry 0 is pending", @intFromBool(table.isPending(0)), 0);
+    expectEq("  the cause", settle(causes, n), e1000e.receive);
+
+    raise.* = e1000e.transmit;
+    expectEq("entry 4, masked: none", interrupt(n, false), 0);
+    expectEq("  entries 0 and 4 are pending", @as(u64, @intFromBool(table.isPending(0))) << 1 | @intFromBool(table.isPending(4)), 1);
+    table.mask(4, false);
+    expectEq("unmasked, entry 4's badge", interrupt(n, true), 2);
+    expectEq("  the cause", settle(causes, n), e1000e.transmit);
+
+    raise.* = e1000e.receive;
+    expectEq("entry 0 again, badge", interrupt(n, true), 1);
+    expectEq("  the cause", settle(causes, n), e1000e.receive);
+    // The two change places.
+    table.set(0, two.message);
+    table.mask(0, false);
+    raise.* = e1000e.receive;
+    expectEq("with entry 4's message, badge", interrupt(n, true), 2);
+    expectEq("  the cause", settle(causes, n), e1000e.receive);
+
+    reg32At(regs, e1000e.disable).* = 0xffff_ffff;
+    table.maskAll();
+    try Bus.setMsix(config, f, m, .off);
+    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
+    try irqs.release(one);
+    try irqs.release(two);
+}
+
+/// Where it is in memory. The BAR is one of these.
+fn placeOf(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
+    for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
+    unreachable;
+}
+
 fn reg32At(p: [*]volatile u8, offset: usize) *volatile u32 {
     return @ptrCast(@alignCast(p + offset));
 }
@@ -329,7 +430,7 @@ fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
     return error.WrongMessage;
 }
 
-const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null };
+const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null, e1000e: ?pci.Function = null };
 
 /// List the PCI functions.
 fn listPci(config: *Ecam) !Listed {
@@ -346,6 +447,7 @@ fn listPci(config: *Ecam) !Listed {
         // Nothing may be printed while this one sizes the display's.
         var room: [6]pci.Bar = undefined;
         const bars = Bus.bars(config, f, &room);
+        if (found.e1000e == null and f.vendor == 0x8086 and f.device == 0x10d3) found.e1000e = f;
         const a = f.address;
         print("{x:0>2}:{x:0>2}.{d} {x:0>4}:{x:0>4} class {x:0>6} revision {x:0>2}\n", .{ a.bus, a.dev, a.func, f.vendor, f.device, f.class, f.revision });
         if (f.bridge) |b| print("  bridge to buses {d} to {d}{s}\n", .{ b.secondary, b.subordinate, if (b.followed) "" else ", not followed" });
@@ -507,6 +609,11 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         try msi(&dev, &vspace, &config, &irqs, edu);
         if (failures == failed) print("ZEL4-MSI-OK\n", .{});
     } else print("no second edu to interrupt\n", .{});
+    if (found.e1000e) |f| {
+        const failed = failures;
+        try msix(&dev, &vspace, &config, &irqs, f);
+        if (failures == failed) print("ZEL4-MSIX-OK\n", .{});
+    } else print("no e1000e to interrupt\n", .{});
 
     // ---- frames for one owner, from the top down and from the bottom up ----
     // In the registers of the last 32 buses, which nobody has mapped.

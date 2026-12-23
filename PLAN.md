@@ -2794,7 +2794,7 @@ Not in M12: interrupt remapping (a kernel feature upstream lacks; worth its
 own milestone if untrusted drivers are wanted), DMA memory (M13), several
 messages with MSI, and moving an interrupt between cores while in use.
 
-*Status: step 1 done (2026-12-22).*
+*Status: steps 1 and 2 done (2026-12-22).*
 - Step 1, MSI: `user/irq`, and the capability in `user/pci`.
   - `irq.Interrupts.msi` gives a vector, its handler cap, a badged copy of the
     caller's notification, and the message; `release` takes them back. A
@@ -2815,6 +2815,25 @@ messages with MSI, and moving an interrupt between cores while in use.
   - Planted, 19 bugs, all caught: 9 by the host tests, 10 by the root task.
   - Not tested: a function whose MSI has a mask register, other than on the
     host (QEMU's `edu` has none), and a core other than the first (step 4).
+- Step 2, MSI-X: `Bus.msix`, `Bus.setMsix` and `MsixTable` in `user/pci`.
+  - The capability is refused if it goes past the end of its 256 bytes, or if
+    the table or the pending bits are not inside a memory BAR that has an
+    address. That the two overlap each other is not checked.
+  - The function's own mask bit covers the time the table is written: MSI-X
+    goes from off to masked, every entry is masked, and only then on.
+    `MsixTable.set` masks its entry first and leaves it masked.
+  - `user/devices` has an `e1000e` interrupt it by entries 0 and 4, with a
+    badge each: none while the function is masked, none while the entry is,
+    pending meanwhile, delivered once unmasked, and entry 0 again with entry
+    4's message. `test-pci`, `test-pci-grub`, `test-ref-iommu` and
+    `test-bootlog-iommu` require ZEL4-MSIX-OK.
+  - `e1000e` repeats an interrupt, from its throttling timer, until its cause
+    register is read, on both kernels. So the test reads the causes after each
+    interrupt and drops a repeated one before it goes on.
+  - Planted, 15 bugs, all caught, one only after a host test was tightened
+    (the end of the capability not checked).
+  - Not tested: a table of more than 5 entries other than on the host, and a
+    real device.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

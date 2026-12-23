@@ -237,6 +237,89 @@ pub const Msi = struct {
     }
 };
 
+pub const MsixError = error{
+    /// The capability goes past the end of its 256 bytes, or a table is not
+    /// inside one of the function's memory BARs.
+    BadMsix,
+};
+
+/// A function's MSI-X capability.
+pub const Msix = struct {
+    at: u8,
+    /// Entries in the table, 1 to 2048.
+    entries: u16,
+    table: Place,
+    /// A bit for each entry that waits to be unmasked.
+    pending: Place,
+
+    pub const Place = struct {
+        /// The index of a BAR.
+        bar: u3,
+        offset: u32,
+    };
+
+    pub const State = enum(u16) {
+        off = 0,
+        /// On, and every entry masked, whatever its own mask.
+        masked = 3 << 14,
+        on = 2 << 14,
+    };
+
+    fn control(m: Msix) u12 {
+        return @as(u12, m.at) + 2;
+    }
+
+    fn place(v: u32) Place {
+        return .{ .bar = @intCast(v & 7), .offset = v & ~@as(u32, 7) };
+    }
+
+    fn fits(p: Place, bars: []const Bar, len: u64) bool {
+        for (bars) |b| if (b.index == p.bar)
+            return b.kind != .io and b.address != 0 and p.offset + len <= b.size;
+        return false;
+    }
+};
+
+/// An MSI-X table that is mapped, uncached. Whoever writes to it has the
+/// device write anything anywhere. The function's memory decoding is on.
+pub const MsixTable = struct {
+    entries: u16,
+    /// 4 words each: address, its upper half, data, and control.
+    table: [*]volatile u32,
+    pending: [*]const volatile u32,
+
+    const masked: u32 = 1;
+
+    /// Mask every entry.
+    pub fn maskAll(t: MsixTable) void {
+        for (0..t.entries) |i| t.mask(@intCast(i), true);
+    }
+
+    pub fn mask(t: MsixTable, entry: u16, on: bool) void {
+        std.debug.assert(entry < t.entries);
+        const c = &t.table[4 * @as(usize, entry) + 3];
+        // The other bits are reserved.
+        const old = c.*;
+        c.* = if (on) old | masked else old & ~masked;
+    }
+
+    /// The entry's message. It is masked afterwards.
+    pub fn set(t: MsixTable, entry: u16, message: Message) void {
+        // An entry may change only while it is masked.
+        t.mask(entry, true);
+        const e = t.table + 4 * @as(usize, entry);
+        e[0] = @truncate(message.address);
+        e[1] = @intCast(message.address >> 32);
+        e[2] = message.data;
+    }
+
+    /// Whether the entry was raised while masked. It is sent once unmasked.
+    pub fn isPending(t: MsixTable, entry: u16) bool {
+        std.debug.assert(entry < t.entries);
+        return t.pending[entry / 32] >> @intCast(entry % 32) & 1 != 0;
+    }
+};
+
 /// The walk, sizes and lists, over one Config.
 pub fn Bus(comptime Config: type) type {
     return struct {
@@ -349,6 +432,29 @@ pub fn Bus(comptime Config: type) type {
         pub fn disableMsi(config: *Config, f: Function, m: Msi) Config.Error!void {
             const control = try config.read(u16, f.address, m.control());
             try config.write(u16, f.address, m.control(), control & ~Msi.enable);
+        }
+
+        /// The function's MSI-X capability, or null. Both tables are inside
+        /// these BARs, which are the function's.
+        pub fn msix(config: *Config, f: Function, list: []const Bar) (Config.Error || CapError || MsixError)!?Msix {
+            const at = try findCapability(config, f, cap.msix) orelse return null;
+            if (reg.extended_capabilities < @as(u12, at) + 12) return error.BadMsix;
+            const m: Msix = .{
+                .at = at,
+                .entries = (try config.read(u16, f.address, @as(u12, at) + 2) & 0x7ff) + 1,
+                .table = Msix.place(try config.read(u32, f.address, @as(u12, at) + 4)),
+                .pending = Msix.place(try config.read(u32, f.address, @as(u12, at) + 8)),
+            };
+            if (!Msix.fits(m.table, list, 16 * @as(u64, m.entries))) return error.BadMsix;
+            // Whole 64-bit words of bits.
+            if (!Msix.fits(m.pending, list, 8 * ((@as(u64, m.entries) + 63) / 64))) return error.BadMsix;
+            return m;
+        }
+
+        /// MSI must be off if this is not to be.
+        pub fn setMsix(config: *Config, f: Function, m: Msix, state: Msix.State) Config.Error!void {
+            const old = try config.read(u16, f.address, m.control());
+            try config.write(u16, f.address, m.control(), (old & 0x3fff) | @backingInt(state));
         }
 
         /// The BARs the function has, with their sizes. A BAR is sized by

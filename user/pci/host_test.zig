@@ -27,6 +27,8 @@ const Machine = struct {
         masks: [6]u32 = @splat(0),
         /// Where an MSI capability is that can be written.
         msi: ?u8 = null,
+        /// The same for MSI-X.
+        msix: ?u8 = null,
 
         fn set(d: *Device, comptime T: type, r: u12, v: T) void {
             std.mem.writeInt(T, d.regs[r..][0..@sizeOf(T)], v, .little);
@@ -57,6 +59,8 @@ const Machine = struct {
             // The rest only while it is off.
             if (r != at + 2 and control & 1 == 0) return d.set(T, r, v);
         };
+        if (d.msix) |at| if (r == at + 2 and T == u16)
+            return d.set(u16, r, (d.get(u16, r) & 0x3fff) | (v & 0xc000));
         const bars: u12 = if (d.regs[0xe] & 0x7f == 1) 2 else 6;
         if (T != u32 or r < 0x10 or 0x10 + 4 * bars <= r or d.get(u16, 4) & 3 != 0) {
             m.bad_writes += 1;
@@ -467,6 +471,101 @@ test "pci: MSI" {
     }
 }
 
+test "pci: MSI-X" {
+    var devices = [_]Machine.Device{.{ .at = .{ .bus = 0, .dev = 0, .func = 0 } }};
+    const d = &devices[0];
+    d.regs[0..256].* = virtio_net;
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    // lspci: MSI-X: Enable+ Count=4 Masked-, table BAR=1 offset 00000000,
+    // PBA BAR=1 offset 00000800.
+    const bar1: pci.Bar = .{ .index = 1, .kind = .mem32, .address = 0xfe44_0000, .size = 0x1000 };
+    const bar4: pci.Bar = .{ .index = 4, .kind = .mem64, .address = 0xfd20_0000, .size = 0x4000 };
+    const msix = (try Bus.msix(&m, f, &.{ bar1, bar4 })).?;
+    try testing.expectEqual(pci.Msix{ .at = 0xdc, .entries = 4, .table = .{ .bar = 1, .offset = 0 }, .pending = .{ .bar = 1, .offset = 0x800 } }, msix);
+
+    // Only the two bits change.
+    d.msix = 0xdc;
+    d.set(u16, 0xde, 0x3803);
+    const before = devices[0];
+    for ([_]pci.Msix.State{ .masked, .on, .off }, [_]u16{ 0xf803, 0xb803, 0x3803 }) |state, control| {
+        try Bus.setMsix(&m, f, msix, state);
+        try testing.expectEqual(control, d.get(u16, 0xde));
+    }
+    try testing.expectEqualSlices(u8, &before.regs, &d.regs);
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+
+    // What the tables may be. 65 entries: 0x410 bytes and 16.
+    d.set(u16, 0xde, 64);
+    const Case = struct { table: u32, pending: u32, bars: []const pci.Bar, ok: bool };
+    var small = bar1;
+    small.size = 0x800;
+    var none = bar1;
+    none.address = 0;
+    var ports = bar1;
+    ports.kind = .io;
+    for ([_]Case{
+        .{ .table = 0xbf9, .pending = 1, .bars = &.{ bar4, bar1 }, .ok = false },
+        .{ .table = 0xbf1, .pending = 1, .bars = &.{ bar4, bar1 }, .ok = true },
+        .{ .table = 0x3bfc, .pending = 0xff1, .bars = &.{ bar4, bar1 }, .ok = false },
+        .{ .table = 0x3bf4, .pending = 0xff1, .bars = &.{ bar4, bar1 }, .ok = true },
+        .{ .table = 1, .pending = 0xff9, .bars = &.{bar1}, .ok = false },
+        .{ .table = 0xffff_fff9, .pending = 1, .bars = &.{bar1}, .ok = false },
+        .{ .table = 1, .pending = 0xffff_fff9, .bars = &.{bar1}, .ok = false },
+        .{ .table = 1, .pending = 0x7f1, .bars = &.{small}, .ok = true },
+        .{ .table = 1, .pending = 0x801, .bars = &.{small}, .ok = false },
+        .{ .table = 2, .pending = 1, .bars = &.{ bar1, bar4 }, .ok = false },
+        .{ .table = 1, .pending = 7, .bars = &.{ bar1, bar4 }, .ok = false },
+        .{ .table = 1, .pending = 0x801, .bars = &.{none}, .ok = false },
+        .{ .table = 1, .pending = 0x801, .bars = &.{ports}, .ok = false },
+        .{ .table = 1, .pending = 0x801, .bars = &.{}, .ok = false },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        d.set(u32, 0xe0, c.table);
+        d.set(u32, 0xe4, c.pending);
+        if (c.ok) {
+            const x = (try Bus.msix(&m, f, c.bars)).?;
+            try testing.expectEqual(@as(u16, 65), x.entries);
+            try testing.expectEqual(pci.Msix.Place{ .bar = @intCast(c.table & 7), .offset = c.table & ~@as(u32, 7) }, x.table);
+            try testing.expectEqual(pci.Msix.Place{ .bar = @intCast(c.pending & 7), .offset = c.pending & ~@as(u32, 7) }, x.pending);
+        } else try testing.expectError(error.BadMsix, Bus.msix(&m, f, c.bars));
+    }
+
+    // The capability's last place, and one behind it.
+    d.regs[0x34] = 0xf4;
+    @memset(d.regs[0xf4..0x100], 0);
+    d.set(u16, 0xf4, 0x11);
+    d.set(u32, 0xf8, 1);
+    d.set(u32, 0xfc, 0x801);
+    try testing.expectEqual(@as(u16, 1), (try Bus.msix(&m, f, &.{bar1})).?.entries);
+    d.regs[0x34] = 0xf8;
+    d.set(u16, 0xf8, 0x11);
+    // What is behind it would do.
+    d.set(u32, 0x100, 0x801);
+    try testing.expectError(error.BadMsix, Bus.msix(&m, f, &.{bar1}));
+    d.regs[0x34] = 0;
+    try testing.expectEqual(@as(?pci.Msix, null), try Bus.msix(&m, f, &.{bar1}));
+}
+
+test "pci: an MSI-X table" {
+    var words: [4 * 40]u32 = @splat(0xabcd_0000);
+    var bits = [_]u32{ 1 << 31, 1 << 7 };
+    const t: pci.MsixTable = .{ .entries = 40, .table = &words, .pending = &bits };
+    var want = words;
+    t.maskAll();
+    for (0..40) |i| want[4 * i + 3] |= 1;
+    try testing.expectEqualSlices(u32, &want, &words);
+    t.mask(39, false);
+    want[159] = 0xabcd_0000;
+    try testing.expectEqualSlices(u32, &want, &words);
+    // It was not masked, and is afterwards.
+    t.set(39, .{ .address = 0x12_fee0_3000, .data = 0x31 });
+    want[156..160].* = .{ 0xfee0_3000, 0x12, 0x31, 0xabcd_0001 };
+    try testing.expectEqualSlices(u32, &want, &words);
+    for (0..40) |i| try testing.expectEqual(i == 31 or i == 39, t.isPending(@intCast(i)));
+}
+
 test "pci: broken capability lists" {
     var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
     const d = &devices[0];
@@ -577,6 +676,7 @@ test "pci: no registers make it panic" {
             var ext = Bus.extendedCapabilities(&m, f);
             while (ext.next() catch null) |_| {}
             _ = Bus.msi(&m, f) catch {};
+            _ = Bus.msix(&m, f, Bus.bars(&m, f, &out) catch &.{}) catch {};
         }
         try testing.expect(n <= devices.len);
         try testing.expectEqual(@as(usize, 0), m.bad_writes);

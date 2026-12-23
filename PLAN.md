@@ -2794,7 +2794,7 @@ Not in M12: interrupt remapping (a kernel feature upstream lacks; worth its
 own milestone if untrusted drivers are wanted), DMA memory (M13), several
 messages with MSI, and moving an interrupt between cores while in use.
 
-*Status: steps 1 to 3 done (2026-12-22).*
+*Status: done (2026-12-22 to 2026-12-23), steps 1 to 4.*
 - Step 1, MSI: `user/irq`, and the capability in `user/pci`.
   - `irq.Interrupts.msi` gives a vector, its handler cap, a badged copy of the
     caller's notification, and the message; `release` takes them back. A
@@ -2867,6 +2867,47 @@ messages with MSI, and moving an interrupt between cores while in use.
     `grant` can't know. With bus mastering that gives it nothing new.
   - Not tested: a table that shares its BAR with registers, other than on the
     host (`e1000e` has a BAR for it), and a real device.
+- Step 4, taking it back: `Bus.stop` in `user/pci`, `Device.pieces.giveBack`
+  in `user/mem`, and `takeBack` in `user/devices`, which does all of it: stop
+  the thread, stop the device, release the interrupts, revoke the
+  notification, take the registers.
+  - **A pending MSI-X message outlives MSI-X being turned off, and the driver's
+    reset of the device**, and is then delivered to whoever has the vector next
+    (QEMU's `e1000e`, both kernels). So `Bus.stop` turns bus mastering off
+    first: what is raised from then on is lost and does not wait behind a mask.
+    Then it unmasks each entry that is pending, whose message is lost too.
+    A real device may keep one until it is a bus master again. So the parent
+    looks for one before the next driver is told to begin, and a driver takes
+    an interrupt as a hint anyway.
+  - `Bus.stop` reads the command register back. The answer can't overtake what
+    the device wrote before, so its memory can be given to others then.
+  - `giveBack` revokes the untyped a frame was made from. That unmaps the frame
+    wherever it is and deletes every cap of it. The pieces an untyped was split
+    into are not put together again. A process's own memory still stays used.
+  - What "sees nothing of the first's" covers: interrupts, and transfers into
+    memory. **The device keeps its own state** (registers, buffers, transfers it
+    was told to do): the next driver resets it before it may be a bus master.
+    There is no reset from outside (function level reset) yet.
+  - `edu`'s child is stopped in a fault, with a transfer under way: the device
+    finishes it, and the parent's page is as it was. The second `e1000e` is
+    left interrupting, with one message pending, and goes to a second child
+    with the same vectors. The parent has it interrupt in between: nothing.
+    Vectors and frames are counted before and after.
+  - With SMP, one interrupt goes to each core, by the ID the core itself gives,
+    and one to an ID no processor has, which is lost. User level can't see which
+    core took one, only that it arrived.
+  - No SMP run had an `edu` or an `e1000e`. `test-ref-smp` now has them, with the
+    markers required, at `-smp` 2, 4 and 8, and `test-bootlog-smp` at 1, 2, 4
+    and 8.
+  - The list of functions has two more kinds of line: how many messages a
+    function's MSI can have, and MSI-X's entries and where its tables are.
+  - Planted, 25 bugs: 15 for the host tests and 10 for the root task. Three were
+    missed at first. One showed that `Bus.stop` masked the entries twice; the
+    other two (bus mastering turned off last, the thread not stopped) got a
+    check of their own.
+  - Not tested: a real device, and an interrupt on its way to another core at
+    the moment its vector is released (it would be reported by the kernel, or
+    reach the vector's next owner as a hint).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

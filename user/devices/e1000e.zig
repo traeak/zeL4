@@ -4,7 +4,8 @@
 // QEMU's `e1000e` and a notification it can wait on, and sleeps until the
 // device interrupts. The interrupts are its parent's: which vector they are,
 // the handler, and the MSI-X table that says what the device writes, and
-// where. It then tries to write to that table, a fault its parent gets.
+// where. It then leaves the device interrupting, for its parent to stop (M12
+// step 4), and tries to write to that table, a fault its parent gets.
 
 const sel4 = @import("sel4");
 const rt = @import("rt");
@@ -48,8 +49,9 @@ fn sleep(cause: u32) void {
 }
 
 pub fn main(_: Word) void {
+    const before = interrupt.poll();
     regs.reset(msgs.registers);
-    call(msgs.label_quiet, &.{});
+    call(msgs.label_quiet, &.{before});
 
     reg(regs.vectors).* = regs.receive_by_0_transmit_by_4;
     reg(regs.enable).* = regs.receive | regs.transmit;
@@ -57,7 +59,8 @@ pub fn main(_: Word) void {
         reg(regs.raise).* = cause;
         sleep(cause);
     }
-    reg(regs.disable).* = 0xffff_ffff;
+    call(msgs.label_leaving, &.{});
+    reg(regs.raise).* = regs.receive | regs.transmit;
 
     // Its parent maps a page there, and it goes on, to its end.
     @as(*volatile u32, @ptrFromInt(msgs.table)).* = 0;

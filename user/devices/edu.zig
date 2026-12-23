@@ -8,8 +8,9 @@
 // is the physical address), which its parent has kept the device from.
 // Then its parent gives it the device's interrupt (M12 step 3), a
 // notification: it sleeps until the device has an answer, and tries to signal
-// the notification itself. Last it reads past the registers, a fault its
-// parent gets.
+// the notification itself. Last it starts a transfer and reads past the
+// registers, a fault its parent gets, which then takes the device back (M12
+// step 4).
 //
 // The registers are from QEMU's docs/specs/edu.rst.
 
@@ -100,6 +101,7 @@ pub fn main(memory: Word) void {
     interrupt.signal();
     call(msgs.label_signalled, &.{interrupt.poll()});
 
-    // Its parent maps a page there, and it goes on, to its end.
+    // This is as far as it gets: its parent stops it here, and the device.
+    reg(u64, dma_command).* = dma_start | dma_to_memory | dma_interrupt_when_done;
     _ = reg(u32, msgs.registers_len).*;
 }

@@ -24,8 +24,8 @@
 //
 // Single-threaded, as user/mem: the thread that owns the Objects does
 // all of this. The objects, frames and paging structures of a process
-// stay in the parent's CSpace (and its memory with them): nothing is
-// given back yet.
+// stay in the parent's CSpace (and its memory with them): only device
+// memory can be taken back (mapDevice).
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -154,8 +154,8 @@ pub const Process = struct {
 
     /// Hand the child device memory: whole pages from paddr, mapped at
     /// vaddr, uncached. The frames are taken, so nobody else can map them;
-    /// they must not be mapped already. An error on the way leaves the pages
-    /// before it mapped.
+    /// they must not be mapped already. dev.pieces.giveBack takes them away
+    /// again. An error on the way leaves the pages before it mapped.
     pub fn mapDevice(p: *Process, dev: *mem.Device, paddr: Word, len: Word, vaddr: Word) mem.Device.Error!void {
         const large = 1 << 21;
         if (len == 0 or (paddr | len | vaddr) % elf.page_size != 0) return error.InvalidArgument;

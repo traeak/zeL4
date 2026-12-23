@@ -19,6 +19,9 @@
 //   Step 3, interrupts for a process: the first `edu`'s child sleeps until
 //   its device interrupts, and a second `e1000e` goes to a child of its own
 //   (e1000e.zig), without its MSI-X table.
+//   Step 4, taking it back: `edu`'s child is stopped with a transfer under
+//   way, and the `e1000e` goes to a second child, with the same vectors. An
+//   interrupt is sent to each core.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
@@ -199,6 +202,47 @@ const scratch = 0x5000_4000_0000;
 /// The badge of the child's own cap of its notification, which cannot signal.
 const child_badge = 0x40;
 
+/// What a process has of a device, for takeBack.
+const Handed = struct {
+    function: pci.Function,
+    /// Its registers.
+    address: u64,
+    len: u64,
+    msix: ?struct { pci.Msix, pci.MsixTable } = null,
+    notification: caps.Notification,
+    interrupts: []const irq.Interrupt,
+};
+
+/// Stop a process and its device, and take the device back. Returns when the
+/// device had stopped.
+fn takeBack(dev: *mem.Device, config: *Ecam, irqs: *irq.Interrupts, p: *proc.Process, h: Handed) !u64 {
+    // One that has sent its exit message is not suspended yet.
+    try p.stop();
+    try pci.Bus(Ecam).stop(config, h.function, if (h.msix) |x| .{ x[0], x[1] } else null);
+    const stopped = rdtsc();
+    for (h.interrupts) |i| try irqs.release(i);
+    // The child's copy goes too.
+    try irqs.objects.cnode.revoke(h.notification.cptr(), 64);
+    try irqs.objects.free(h.notification.cptr());
+    try dev.pieces.giveBack(h.address, h.len);
+    return stopped;
+}
+
+/// An interrupt with this vector, though it would be the last to be given out.
+fn sameVector(irqs: *irq.Interrupts, f: pci.Function, n: caps.Notification, badge: Word, vector: u8) !irq.Interrupt {
+    var others: [irq.Interrupts.count]irq.Interrupt = undefined;
+    var k: usize = 0;
+    defer for (others[0..k]) |i| irqs.release(i) catch |e| fail("release: error.{s}", .{@errorName(e)});
+    while (true) {
+        const i = try irqs.msi(f.address, irq.thisCore(), n, badge);
+        if (i.vector == vector) return i;
+        others[k] = i;
+        k += 1;
+    }
+}
+
+const edu_dma_command = 0x98;
+
 /// Give `edu`'s registers to a process, then its interrupt, and hear what it
 /// did with them.
 fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
@@ -267,18 +311,27 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, msgs.label_signalled);
     expectEq("  the child cannot signal it itself", caps.getMR(0), 0);
-    try Bus.disableMsi(config, edu.function, m);
-    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
-    try irqs.release(i);
+
+    // It starts the transfer once more, and is stopped by a fault. Nothing
+    // may be printed before the device is stopped too: that takes time.
+    word.* = pattern;
+    const start = rdtsc();
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 2, t.seL4_Fault_VMFault);
     const addr = caps.getMR(t.seL4_VMFault_Addr);
+    const fsr = caps.getMR(t.seL4_VMFault_FSR);
+    const stopped = try takeBack(dev, config, irqs, &p, .{ .function = edu.function, .address = edu.bar.address, .len = edu.bar.size, .notification = n, .interrupts = &.{i} });
+    const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
     expectEq("  a fault, reading past the registers, at", addr, msgs.registers + msgs.registers_len);
-    expectEq("  its fsr (read, not present)", caps.getMR(t.seL4_VMFault_FSR), 4);
-    _ = try p.mapFrame(&spawner, addr, t.seL4_CanRead);
-    caps.reply(caps.message(0, 0, 0));
-    try next(ep, 1, rt.process.exit_label);
-    expectEq("  the child exited, with", caps.getMR(0), 0);
+    expectEq("  its fsr (read, not present)", fsr, 4);
+    expectEq("taken back, edu's command register", try Bus.setCommand(config, edu.function, 0, 0) & 7, pci.command.memory);
+    // The transfer takes 100 ms from when the child started it.
+    expectEq("  it was stopped with the transfer under way", @intFromBool(stopped - start < 90 * (second / 1000)), 1);
+    pause(second / 5);
+    expectEq("  its registers are ours: the transfer is over", reg32At(regs, edu_dma_command).* & 1, 0);
+    expectEq("  the device's reason", reg32At(regs, edu_interrupt_status).*, 0x100);
+    expectEq("  and there is still", word.*, pattern);
+    reg32At(regs, edu_acknowledge).* = 0xffff_ffff;
 }
 
 /// The badge of an interrupt, or 0 if none comes for a time: long when one
@@ -295,12 +348,22 @@ fn interrupt(n: caps.Notification, wanted: bool) Word {
     return 0;
 }
 
+/// The local APIC's ID of one of the kernel's cores.
+fn apicOf(core: Word) !u8 {
+    if (!t.CONFIG_ENABLE_SMP_SUPPORT) return irq.thisCore();
+    const self: caps.TCB = .from(t.seL4_CapInitThreadTCB);
+    try self.setAffinity(core);
+    const id = irq.thisCore();
+    try self.setAffinity(0);
+    return id;
+}
+
 const edu_interrupt_status = 0x24;
 const edu_raise = 0x60;
 const edu_acknowledge = 0x64;
 
 /// Have an `edu` interrupt us.
-fn msi(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
+fn msi(bi: *const t.seL4_BootInfo, dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu) !void {
     const Bus = pci.Bus(Ecam);
     const objects = vspace.objects;
     const f = edu.function;
@@ -340,6 +403,32 @@ fn msi(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrup
     raise.* = 1;
     expectEq("with the other message, badge", interrupt(n, true), 2);
     acknowledge.* = 1;
+
+    // To each core. Only that it arrives is seen here, and that one for a
+    // processor that is not there does not.
+    const cores: Word = if (t.CONFIG_ENABLE_SMP_SUPPORT) bi.numNodes else 1;
+    var last: ?u8 = null;
+    for (0..cores) |core| {
+        const apic = try apicOf(core);
+        if (last == apic) fail("core {d} is the one before it", .{core});
+        last = apic;
+        const i = try irqs.msi(f.address, apic, n, 16 + core);
+        try Bus.enableMsi(config, f, m, i.message);
+        print("to core {d}: 0x{x} to 0x{x}\n", .{ core, i.message.data, i.message.address });
+        raise.* = 1;
+        expectEq("  badge", interrupt(n, true), 16 + core);
+        acknowledge.* = 1;
+        try Bus.disableMsi(config, f, m);
+        try irqs.release(i);
+    }
+    const nowhere = try irqs.msi(f.address, 0xfe, n, 3);
+    try Bus.enableMsi(config, f, m, nowhere.message);
+    raise.* = 1;
+    expectEq("to no processor: none", interrupt(n, false), 0);
+    acknowledge.* = 1;
+    try irqs.release(nowhere);
+
+    try Bus.enableMsi(config, f, m, two.message);
     try Bus.disableMsi(config, f, m);
     raise.* = 1;
     expectEq("turned off: none", interrupt(n, false), 0);
@@ -440,7 +529,7 @@ fn mapTable(dev: *mem.Device, bars: []const pci.Bar, m: pci.Msix) !pci.MsixTable
 }
 
 /// Give an `e1000e`'s registers and interrupts to a process, but not its
-/// MSI-X table.
+/// MSI-X table. Then take it all back, and give it to another.
 fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
     const Bus = pci.Bus(Ecam);
     const objects = vspace.objects;
@@ -454,11 +543,15 @@ fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *ir
     const found = try Bus.setCommand(config, f, 0, 0);
     _ = try Bus.setCommand(config, f, pci.command.memory, pci.command.io | pci.command.bus_master);
     const table = try mapTable(dev, bars, m);
+    const registers = try bars[0].grant(0, bars[0].size, m);
+    const vectors_before = irqs.vectors.taken.count();
+    const frames_before = dev.pieces.countTaken();
 
     const ep: caps.Endpoint = .from(try objects.alloc(t.seL4_EndpointObject, 0));
     var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
-    var p: proc.Process = try .create(&spawner, .{ .image = e1000e_child, .endpoint = ep, .badge = 1, .fault_badge = 2, .priority = 100 });
-    try p.mapDevice(dev, try bars[0].grant(0, bars[0].size, m), bars[0].size, e1000e_msgs.registers);
+    const p_config: proc.Config = .{ .image = e1000e_child, .endpoint = ep, .badge = 1, .fault_badge = 2, .priority = 100 };
+    var p: proc.Process = try .create(&spawner, p_config);
+    try p.mapDevice(dev, registers, bars[0].size, e1000e_msgs.registers);
     const page = m.table.offset & ~@as(u64, 4095);
     expectErr("the MSI-X table's page for the child", holder.grant(page, 4096, m), error.HoldsMsixTable);
     expectErr("  its frame, which is ours", p.mapDevice(dev, holder.address + page, 4096, e1000e_msgs.table), error.Taken);
@@ -467,26 +560,11 @@ fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *ir
     const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
     const two = try irqs.msi(f.address, irq.thisCore(), n, 2);
     try p.give(&spawner, n.any(), e1000e_msgs.slot_interrupt, t.seL4_CanRead, child_badge);
-    try Bus.setMsix(config, f, m, .masked);
-    table.maskAll();
-    table.set(0, one.message);
-    table.set(4, two.message);
-    table.mask(0, false);
-    table.mask(4, false);
-    try Bus.setMsix(config, f, m, .on);
+    try arm(config, f, m, table, one, two);
     try p.start();
-
-    try next(ep, 1, e1000e_msgs.label_quiet);
-    const allowed = try Bus.allowAllMemory(config, f);
-    expectEq("the e1000e is quiet, and may reach all memory: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
-    for ([_]Word{ 1, 2, 1 }, [_]Word{ e1000e.receive, e1000e.transmit, e1000e.receive }) |badge, cause| {
-        caps.reply(caps.message(0, 0, 0));
-        try next(ep, 1, e1000e_msgs.label_interrupted);
-        expectEq("  the child waited for an interrupt, with badge", caps.getMR(0), badge);
-        expectEq("  the cause", caps.getMR(1), cause);
-        // What the device repeated arrives meanwhile, and the child drops it.
-        pause(second / 10);
-    }
+    try e1000eChild(config, f, ep, n, .{ 1, 2 });
+    // It leaves interrupts of both kinds, one held by the mask.
+    table.mask(4, true);
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 2, t.seL4_Fault_VMFault);
     const addr = caps.getMR(t.seL4_VMFault_Addr);
@@ -496,14 +574,78 @@ fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *ir
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, rt.process.exit_label);
     expectEq("  the child exited, with", caps.getMR(0), 0);
+    expectEq("  it left an interrupt", interrupt(n, true), 1);
+    expectEq("  and one that is pending", @intFromBool(table.isPending(4)), 1);
 
-    table.maskAll();
-    try Bus.setMsix(config, f, m, .off);
+    _ = try takeBack(dev, config, irqs, &p, .{ .function = f, .address = registers, .len = bars[0].size, .msix = .{ m, table }, .notification = n, .interrupts = &.{ one, two } });
+    expectEq("taken back, its command register", try Bus.setCommand(config, f, 0, 0) & 7, pci.command.memory);
+    expectEq("  nothing is pending", @intFromBool(table.isPending(0) or table.isPending(4)), 0);
+    expectEq("  vectors not given back", irqs.vectors.taken.count() - vectors_before, 0);
+    expectEq("  frames not given back", dev.pieces.countTaken() - frames_before, 0);
+
+    // For the next: another notification, the same vectors.
+    const n2: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    const three = try sameVector(irqs, f, n2, 4, one.vector);
+    const four = try sameVector(irqs, f, n2, 8, two.vector);
+    expectEq("the same vectors again", @intFromBool(three.vector == one.vector and four.vector == two.vector), 1);
+    try arm(config, f, m, table, three, four);
+    // The device is as the first child left it. We have it interrupt.
+    const regs_at = 0x5000_1000_0000;
+    const frame = try dev.pieces.take(registers, 12);
+    try vspace.map(.from(frame), regs_at, t.seL4_ReadWrite, t.seL4_X86_Uncacheable);
+    e1000e.reg(regs_at, e1000e.raise).* = e1000e.receive | e1000e.transmit;
+    expectEq("an interrupt before the next child has it: none", interrupt(n2, false), 0);
+    try dev.pieces.giveBack(registers, 4096);
+
+    var q: proc.Process = try .create(&spawner, p_config);
+    try q.mapDevice(dev, registers, bars[0].size, e1000e_msgs.registers);
+    try q.give(&spawner, n2.any(), e1000e_msgs.slot_interrupt, t.seL4_CanRead, child_badge);
+    try q.start();
+    try e1000eChild(config, f, ep, n2, .{ 4, 8 });
+    _ = try takeBack(dev, config, irqs, &q, .{ .function = f, .address = registers, .len = bars[0].size, .msix = .{ m, table }, .notification = n2, .interrupts = &.{ three, four } });
+    expectEq("taken back, vectors not given back", irqs.vectors.taken.count() - vectors_before, 0);
+    expectEq("  frames not given back", dev.pieces.countTaken() - frames_before, 0);
+    // It waits for an answer, and would go on to its registers, a fault. It
+    // gets our priority, or it would never run while we wait.
+    try q.tcb.setPriority(spawner.authority, 255);
+    caps.reply(caps.message(0, 0, 0));
+    pause(second / 10);
+    expectEq("  the child is stopped: nothing from it", ep.nbRecv().badge, 0);
     // The ports as they were: QEMU tells tools/pci-check only of those that
     // are on.
-    _ = try Bus.setCommand(config, f, found & pci.command.io, pci.command.bus_master);
-    try irqs.release(one);
-    try irqs.release(two);
+    _ = try Bus.setCommand(config, f, found & pci.command.io, 0);
+}
+
+/// Entry 0 raises one, entry 4 the other, once it may be a bus master.
+fn arm(config: *Ecam, f: pci.Function, m: pci.Msix, table: pci.MsixTable, one: irq.Interrupt, two: irq.Interrupt) !void {
+    const Bus = pci.Bus(Ecam);
+    try Bus.setMsix(config, f, m, .masked);
+    table.maskAll();
+    table.set(0, one.message);
+    table.set(4, two.message);
+    table.mask(0, false);
+    table.mask(4, false);
+    try Bus.setMsix(config, f, m, .on);
+}
+
+/// Hear a child that was started out, up to its last message, which is not
+/// answered.
+fn e1000eChild(config: *Ecam, f: pci.Function, ep: caps.Endpoint, n: caps.Notification, badges: [2]Word) !void {
+    try next(ep, 1, e1000e_msgs.label_quiet);
+    expectEq("the child finds no interrupt", caps.getMR(0), 0);
+    const allowed = try pci.Bus(Ecam).allowAllMemory(config, f);
+    expectEq("the e1000e is quiet, and may reach all memory: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
+    expectEq("  and interrupt: none before it is told to", interrupt(n, false), 0);
+    for ([_]Word{ badges[0], badges[1], badges[0] }, [_]Word{ e1000e.receive, e1000e.transmit, e1000e.receive }) |badge, cause| {
+        caps.reply(caps.message(0, 0, 0));
+        try next(ep, 1, e1000e_msgs.label_interrupted);
+        expectEq("  the child waited for an interrupt, with badge", caps.getMR(0), badge);
+        expectEq("  the cause", caps.getMR(1), cause);
+        // What the device repeated arrives meanwhile, and the child drops it.
+        pause(second / 10);
+    }
+    caps.reply(caps.message(0, 0, 0));
+    try next(ep, 1, e1000e_msgs.label_leaving);
 }
 
 fn pause(ticks: u64) void {
@@ -568,7 +710,13 @@ fn listPci(config: *Ecam) !Listed {
                 const edu: Edu = .{ .function = f, .bar = list[0] };
                 if (found.edu == null) found.edu = edu else if (found.second_edu == null) found.second_edu = edu;
             }
+            if (Bus.msix(config, f, list)) |has| {
+                if (has) |m| print("  MSI-X: {d} entries in BAR {d} at 0x{x}, pending bits in BAR {d} at 0x{x}\n", .{ m.entries, m.table.bar, m.table.offset, m.pending.bar, m.pending.offset });
+            } else |e| print("  MSI-X: error.{s}\n", .{@errorName(e)});
         } else |e| print("  BARs: error.{s}\n", .{@errorName(e)});
+        if (Bus.msi(config, f)) |has| {
+            if (has) |m| print("  MSI: up to {d} messages, {d}-bit address, {s}\n", .{ m.messages, @as(u32, if (m.wide) 64 else 32), if (m.maskable) "can be masked" else "no mask" });
+        } else |e| print("  MSI: error.{s}\n", .{@errorName(e)});
         var express = false;
         var it = try Bus.capabilities(config, f);
         var some = false;
@@ -707,7 +855,7 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     // ---- interrupts ----
     if (found.second_edu) |edu| {
         const failed = failures;
-        try msi(&dev, &vspace, &config, &irqs, edu);
+        try msi(bi, &dev, &vspace, &config, &irqs, edu);
         if (failures == failed) print("ZEL4-MSI-OK\n", .{});
     } else print("no second edu to interrupt\n", .{});
     if (found.e1000e) |f| {
@@ -765,6 +913,29 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         expectEq("slots used by then", few.used, 63);
         const f = try dev.pieces.take(top + 0x1000000, 12);
         expectEq("frame at", try caps.X86_Page.from(f).getAddress(), top + 0x1000000);
+    }
+
+    // ---- a frame given back, and every cap of it gone ----
+    {
+        const at = top + 0x405000;
+        // This one has been split off, so there is only the frame to make.
+        try dev.pieces.giveBack(top + 0x404000, 4096);
+        const used = slots.used;
+        const old = try dev.pieces.take(top + 0x404000, 12);
+        expectEq("slots for a frame", slots.used - used, 1);
+        const second_cap = slots.alloc().?;
+        try root.copy(second_cap, 64, root, old, 64, t.seL4_AllRights);
+        try dev.pieces.giveBack(top + 0x404000, 4096);
+        // An empty slot can be copied to.
+        if (root.copy(second_cap, 64, root, port_slot, 64, t.seL4_AllRights)) |_| {
+            try objects.free(second_cap);
+        } else |e| fail("the copy is there: error.{s}", .{@errorName(e)});
+        expectEq("  and once it is given back", slots.used - used, 0);
+        try dev.pieces.giveBack(at, 4096);
+        expectErr("  twice", dev.pieces.giveBack(at, 4096), error.NotTaken);
+        const f = try dev.pieces.take(at, 12);
+        expectEq("frame again at", try caps.X86_Page.from(f).getAddress(), at);
+        expectErr("a mapped one given back", dev.pieces.giveBack(cfg, 2 << 20), error.NotTaken);
     }
 
     var small = dev;

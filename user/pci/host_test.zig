@@ -17,6 +17,8 @@ const Machine = struct {
     /// What the walk looked at.
     reads: usize = 0,
     broken_bus: ?u8 = null,
+    /// Interrupts of a bus master's are not to be changed.
+    stopping: bool = false,
 
     pub const Error = error{Broken};
 
@@ -53,6 +55,7 @@ const Machine = struct {
     pub fn write(m: *Machine, comptime T: type, a: Address, r: u12, v: T) Error!void {
         const d = m.find(a) orelse return;
         if (T == u16 and r == 4) return d.set(u16, r, v);
+        if (m.stopping and d.get(u16, 4) & 4 != 0) m.bad_writes += 1;
         if (d.msi) |at| if (at + 2 <= r and r + @sizeOf(T) <= @as(u12, at) + 0x14) {
             const control = d.get(u16, at + 2);
             if (r == at + 2 and T == u16) return d.set(u16, r, (control & ~@as(u16, 0x71)) | (v & 0x71));
@@ -480,7 +483,7 @@ test "pci: MSI" {
         var w: Bus.Walk = .init(&m);
         const f = (try w.next()).?;
         const msi = (try Bus.msi(&m, f)).?;
-        try testing.expectEqual(pci.Msi{ .at = 0x50, .wide = c.control & 0x80 != 0, .maskable = c.control & 0x100 != 0 }, msi);
+        try testing.expectEqual(pci.Msi{ .at = 0x50, .wide = c.control & 0x80 != 0, .maskable = c.control & 0x100 != 0, .messages = 4 }, msi);
 
         if (!msi.wide) {
             try testing.expectError(error.AddressTooHigh, Bus.enableMsi(&m, f, msi, .{ .address = 0x1_fee0_0000, .data = 1 }));
@@ -603,6 +606,46 @@ test "pci: MSI-X" {
     try testing.expectError(error.BadMsix, Bus.msix(&m, f, &.{bar1}));
     d.regs[0x34] = 0;
     try testing.expectEqual(@as(?pci.Msix, null), try Bus.msix(&m, f, &.{bar1}));
+}
+
+test "pci: a function that is stopped" {
+    var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
+    const d = &devices[0];
+    d.set(u16, 4, 0x0107);
+    d.set(u16, 6, 0x10);
+    d.regs[0x34] = 0x50;
+    d.set(u32, 0x50, 0x0001_7005); // MSI, on, then MSI-X at 0x70, on
+    d.set(u32, 0x70, 0x8004_0011);
+    d.msi = 0x50;
+    d.msix = 0x70;
+    var words: [4 * 5]u32 = @splat(0);
+    var bits = [_]u32{ 1 << 3, 0 };
+    const table: pci.MsixTable = .{ .entries = 5, .table = &words, .pending = &bits };
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    const msix: pci.Msix = .{ .at = 0x70, .entries = 5, .table = .{ .bar = 0, .offset = 0 }, .pending = .{ .bar = 0, .offset = 0x800 } };
+    // Memory and ports stay, and MSI-X that is not known of.
+    m.stopping = true;
+    try Bus.stop(&m, f, null);
+    try testing.expectEqual(@as(u16, 0x0503), d.get(u16, 4));
+    try testing.expectEqual(@as(u16, 0), d.get(u16, 0x52));
+    try testing.expectEqual(@as(u16, 0x8004), d.get(u16, 0x72));
+    d.set(u16, 4, 0x0107);
+    try Bus.stop(&m, f, .{ msix, table });
+    try testing.expectEqual(@as(u16, 0x0004), d.get(u16, 0x72));
+    for (0..5) |i| try testing.expectEqual(@as(u32, 1), words[4 * i + 3]);
+    // One with neither.
+    d.regs[0x34] = 0;
+    d.set(u16, 4, 0x0006);
+    try Bus.stop(&m, f, null);
+    try testing.expectEqual(@as(u16, 0x0402), d.get(u16, 4));
+    // Not a bus master, whatever its capabilities are like.
+    d.set(u16, 4, 0x0006);
+    d.regs[0x34] = 0x10;
+    try testing.expectError(error.BadPointer, Bus.stop(&m, f, null));
+    try testing.expectEqual(@as(u16, 0x0402), d.get(u16, 4));
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
 }
 
 test "pci: an MSI-X table" {

@@ -5,7 +5,9 @@
 // start up (place.zig). To make a frame at a chosen physical address, the
 // untyped it is in is split in halves down to the frame's size; the other
 // halves are kept for later requests. So a request can come in any order,
-// and each frame is made once.
+// and each frame is made once. A frame with one owner can be given back: its
+// untyped is revoked, which unmaps the frame everywhere and deletes every cap
+// of it, and is free again. Halves are not put together again.
 //
 // A frame is either taken (one owner, who may give it away) or shared (made
 // for mappings, any number of them, all with the same attributes: x86 does
@@ -20,6 +22,8 @@
 //                                         2^half_bits bytes, in address
 //                                         order; on an error, none
 //     fn frame(self, cap, bits) Error!u64  a frame that fills the untyped
+//     fn revoke(self, cap, frame) Error!void  undo that: no cap of the frame
+//                                         is left
 
 const std = @import("std");
 const cast = @import("sel4_cast").cast;
@@ -42,6 +46,8 @@ pub const Error = error{
     OtherAttributes,
     /// The caller's piece list is full.
     OutOfPieces,
+    /// Not a whole frame with one owner.
+    NotTaken,
 };
 
 pub fn Pieces(comptime Backend: type) type {
@@ -52,6 +58,8 @@ pub fn Pieces(comptime Backend: type) type {
         pub const Piece = struct {
             /// An untyped if free, else the frame that fills it.
             cap: u64,
+            /// Of a frame, the untyped it fills.
+            untyped: u64 = 0,
             paddr: u64,
             bits: u6,
             state: enum { free, taken, shared } = .free,
@@ -98,7 +106,9 @@ pub fn Pieces(comptime Backend: type) type {
                 self.n += 1;
                 p.* = .{ .cap = caps[upper], .paddr = p.paddr + (@as(u64, upper) << half), .bits = half };
             }
-            p.cap = try self.backend.frame(p.cap, bits);
+            const made = try self.backend.frame(p.cap, bits);
+            p.untyped = p.cap;
+            p.cap = made;
             return p;
         }
 
@@ -107,6 +117,38 @@ pub fn Pieces(comptime Backend: type) type {
             const p = try self.carve(paddr, bits);
             p.state = .taken;
             return p.cap;
+        }
+
+        /// Take back the frames of these bytes, each of them whole and taken.
+        /// Whoever had them has them no more, mapped or not. What the device
+        /// has in them stays. If one of them is not taken, nothing is
+        /// changed; if the kernel refuses, those before it are free.
+        pub fn giveBack(self: *Self, paddr: u64, len: u64) AnyError!void {
+            if (len == 0) return error.NotTaken;
+            const last = std.math.add(u64, paddr, len - 1) catch return error.NotTaken;
+            for ([_]bool{ false, true }) |now| {
+                var at = paddr;
+                while (true) {
+                    const p = try self.find(at);
+                    const end = p.paddr + ((@as(u64, 1) << p.bits) - 1);
+                    if (now) {
+                        try self.backend.revoke(p.untyped, p.cap);
+                        p.cap = p.untyped;
+                        p.state = .free;
+                    } else if (p.state != .taken or p.paddr != at or last < end) return error.NotTaken;
+                    if (last <= end) break;
+                    at = end + 1;
+                }
+            }
+        }
+
+        /// How many frames have one owner.
+        pub fn countTaken(self: *const Self) usize {
+            var n: usize = 0;
+            for (self.list[0..self.n]) |p| {
+                if (p.state == .taken) n += 1;
+            }
+            return n;
         }
 
         pub const Shared = struct { cap: u64, paddr: u64, bits: u6, fresh: bool };
@@ -186,6 +228,15 @@ const SimBackend = struct {
         std.debug.assert(bits == o.bits);
         return b.sim.new(.{ .paddr = o.paddr, .bits = bits, .kind = .frame });
     }
+    pub fn revoke(b: SimBackend, cap: u64, made: u64) Sim.Error!void {
+        if (b.sim.left == 0) return error.Refused;
+        b.sim.left -= 1;
+        const o = &b.sim.objs[cap];
+        const f = &b.sim.objs[made];
+        std.debug.assert(o.kind == .used and f.kind == .frame and o.paddr == f.paddr and o.bits == f.bits);
+        o.kind = .untyped;
+        f.kind = .used;
+    }
 };
 const TestPieces = Pieces(SimBackend);
 
@@ -257,6 +308,50 @@ test "device: refusals change nothing" {
     sim.left = 1000;
     _ = try p.take(0x8000_0000, page_bits);
     try testWhole(&p, (1 << 30) + (1 << 10));
+}
+
+test "device: frames given back" {
+    var sim: Sim = .{};
+    var list: [64]TestPieces.Piece = undefined;
+    var p: TestPieces = .{ .backend = .{ .sim = &sim }, .list = &list };
+    try testAdd(&p, 0x8000_0000, 30);
+    // A large frame and two pages behind it.
+    _ = try p.take(0x8020_0000, large_bits);
+    _ = try p.take(0x8040_0000, page_bits);
+    _ = try p.take(0x8040_1000, page_bits);
+    _ = try p.share(0x8040_3000, 0x8040_3fff, 3);
+    try std.testing.expectEqual(@as(usize, 3), p.countTaken());
+    // Not whole, a free page, a shared one, nothing, past the end, and not
+    // there: refused, and nothing changed.
+    for ([_][2]u64{
+        .{ 0x8020_0000, 0x1000 },       .{ 0x8020_1000, 0x1ff000 }, .{ 0x8040_0000, 0xfff },
+        .{ 0x8040_0800, 0x1800 },       .{ 0x8040_0000, 0x3000 },   .{ 0x8040_3000, 0x1000 },
+        .{ 0x8040_0000, 0 },            .{ 0x8040_1000, 0x1001 },   .{ 0x8020_0000, 0x20_1fff },
+        .{ 0x8040_0000, ~@as(u64, 0) },
+    }) |r| {
+        try std.testing.expectError(error.NotTaken, p.giveBack(r[0], r[1]));
+        try std.testing.expectEqual(@as(usize, 3), p.countTaken());
+        try testWhole(&p, 1 << 30);
+    }
+    try std.testing.expectError(error.NoUntyped, p.giveBack(0x7fff_f000, 0x1000));
+    // The kernel refuses the second of three.
+    const left = sim.left;
+    sim.left = 1;
+    try std.testing.expectError(error.Refused, p.giveBack(0x8020_0000, 0x20_2000));
+    sim.left = left;
+    try std.testing.expectEqual(@as(usize, 2), p.countTaken());
+    try testWhole(&p, 1 << 30);
+    try p.giveBack(0x8040_0000, 0x2000);
+    try std.testing.expectEqual(@as(usize, 0), p.countTaken());
+    try testWhole(&p, 1 << 30);
+    // For the next owner, in either way.
+    const n = p.n;
+    const f = try p.take(0x8020_0000, large_bits);
+    try std.testing.expectEqual(Sim.Obj{ .paddr = 0x8020_0000, .bits = large_bits, .kind = .frame }, sim.objs[f]);
+    try std.testing.expect((try p.share(0x8040_0000, 0x8040_0fff, 3)).fresh);
+    try std.testing.expectError(error.Taken, p.take(0x8040_0000, page_bits));
+    try std.testing.expectEqual(n, p.n);
+    try testWhole(&p, 1 << 30);
 }
 
 test "device: sharing" {

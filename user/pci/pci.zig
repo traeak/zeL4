@@ -46,6 +46,8 @@ pub const command = struct {
     pub const io: u16 = 1 << 0;
     pub const memory: u16 = 1 << 1;
     pub const bus_master: u16 = 1 << 2;
+    /// No interrupts by a pin.
+    pub const no_pin: u16 = 1 << 10;
 };
 
 pub const cap = struct {
@@ -239,6 +241,8 @@ pub const Msi = struct {
     wide: bool,
     /// It has a mask register.
     maskable: bool,
+    /// How many messages it can have. Only one is ever used.
+    messages: u8 = 1,
 
     pub const enable: u16 = 1 << 0;
     /// How many messages are in use, as a power of two.
@@ -348,6 +352,19 @@ pub const MsixTable = struct {
         e[2] = message.data;
     }
 
+    /// Have every pending message sent, and leave every entry masked. For a
+    /// function with MSI-X on that is not a bus master: the messages are
+    /// lost. Neither turning MSI-X off nor resetting the device need do that.
+    fn losePending(t: MsixTable) void {
+        t.maskAll();
+        for (0..t.entries) |i| {
+            const entry: u16 = @intCast(i);
+            if (!t.isPending(entry)) continue;
+            t.mask(entry, false);
+            t.mask(entry, true);
+        }
+    }
+
     /// Whether the entry was raised while masked. It is sent once unmasked.
     pub fn isPending(t: MsixTable, entry: u16) bool {
         std.debug.assert(entry < t.entries);
@@ -449,11 +466,35 @@ pub fn Bus(comptime Config: type) type {
             return setCommand(config, f, command.memory | command.bus_master, 0);
         }
 
+        /// Stop the function, when whoever had its registers has them no
+        /// longer or can't use them: it writes no more memory and interrupts
+        /// nobody, and no interrupt waits for whoever has it next. If it has
+        /// MSI-X in use, its table is needed for that. Once this returns, what
+        /// it wrote before has arrived, and its interrupts and memory can be
+        /// given to others.
+        ///
+        /// The device itself goes on with what it was told to do: its next
+        /// driver has to reset it before it may be a bus master again.
+        pub fn stop(config: *Config, f: Function, x: ?struct { Msix, MsixTable }) (Config.Error || CapError || MsiError)!void {
+            // First of all, so that whatever it raises from now on is lost and
+            // does not wait behind a mask.
+            // This reads the register back, and the answer can't overtake
+            // what the function wrote before.
+            _ = try setCommand(config, f, command.no_pin, command.bus_master);
+            if (x) |v| {
+                const m, const table = v;
+                try setMsix(config, f, m, .on);
+                table.losePending();
+                try setMsix(config, f, m, .off);
+            }
+            if (try msi(config, f)) |m| try disableMsi(config, f, m);
+        }
+
         /// The function's MSI capability, or null.
         pub fn msi(config: *Config, f: Function) (Config.Error || CapError || MsiError)!?Msi {
             const at = try findCapability(config, f, cap.msi) orelse return null;
             const control = try config.read(u16, f.address, @as(u12, at) + 2);
-            const m: Msi = .{ .at = at, .wide = control & 1 << 7 != 0, .maskable = control & 1 << 8 != 0 };
+            const m: Msi = .{ .at = at, .wide = control & 1 << 7 != 0, .maskable = control & 1 << 8 != 0, .messages = @as(u8, 1) << @intCast(control >> 1 & 7) };
             return if (m.end() <= reg.extended_capabilities) m else error.BadMsi;
         }
 

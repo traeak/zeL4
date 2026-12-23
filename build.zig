@@ -409,6 +409,10 @@ pub fn build(b: *std.Build) void {
         for (cpus) |cpu| for (checks, smp_tasks) |c, task| for ([_][]const u8{ "2", "4", "8" }) |n| {
             test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, task, c.markers, &.{ "-smp", n }));
         };
+        // An interrupt to each core (M12).
+        for (cpus) |cpu| for ([_][]const u8{ "2", "4", "8" }) |n| {
+            test_ref_smp.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_smp_kernel32, smp.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-smp", n } ++ edu_devices ++ msix_devices)));
+        };
     }
 
     // M9: the IOMMU configuration's root tasks on its reference, without an
@@ -674,17 +678,21 @@ pub fn build(b: *std.Build) void {
     const test_bootlog_smp = b.step("test-bootlog-smp", "Compare zeL4's SMP kernel with the SMP reference, boot log to halt, -smp 1, 2, 4 and 8 (M8)");
     test_bootlog_smp.dependOn(test_bootlog_smp1);
     for ([_][]const u8{ "1", "2", "4", "8" }) |n| {
-        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.devices, smp.kwindow }) |task| {
+        // The last one again, with devices to interrupt each core (M12).
+        for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.tests, smp.hello, smp.caps, smp.alloc, smp.spawn, smp.kwindow, smp.devices, smp.devices }, 0..) |task, at| {
+            const with = at == 9;
+            const name = if (with) b.fmt("{s}-pci", .{task.name}) else task.name;
             const end_marker = "Kernel entry via";
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ ref_smp_kernel32, kernel_smp32 }, 0..) |k, i| {
                 const run = b.addRunArtifact(qemu_check);
-                run.setName(b.fmt("{s} smp{s} log {s}", .{ task.name, n, if (i == 0) "reference" else "zeL4" }));
+                run.setName(b.fmt("{s} smp{s} log {s}", .{ name, n, if (i == 0) "reference" else "zeL4" }));
                 run.addArgs(&.{ "--expect", end_marker, "--timeout", "120", "--linger-ms", "500" });
-                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-smp{s}-{s}.log", .{ task.name, n, if (i == 0) "ref" else "zel4" }));
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-smp{s}-{s}.log", .{ name, n, if (i == 0) "ref" else "zel4" }));
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(qemu_cpu, kvm));
                 run.addArgs(&.{ "-smp", n });
+                if (with) run.addArgs(&(edu_devices ++ msix_devices));
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -692,7 +700,7 @@ pub fn build(b: *std.Build) void {
                 run.has_side_effects = true;
             }
             const diff = b.addRunArtifact(bootlog_diff);
-            diff.setName(b.fmt("bootlog-diff smp{s} {s}", .{ n, task.name }));
+            diff.setName(b.fmt("bootlog-diff smp{s} {s}", .{ n, name }));
             diff.addArg(end_marker);
             diff.addFileArg(logs[0]);
             diff.addFileArg(logs[1]);

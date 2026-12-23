@@ -204,10 +204,15 @@ pub const DeviceBackend = struct {
         try b.retype(cap, if (bits == device.large_bits) t.seL4_X86_LargePageObject else t.seL4_X86_4K, 0, slot);
         return slot;
     }
+
+    pub fn revoke(b: DeviceBackend, cap: u64, made: u64) DeviceBackend.Error!void {
+        try b.objects.cnode.revoke(cap, 64);
+        b.objects.slots.free(made);
+    }
 };
 
 /// Device memory by physical address: `pieces.take` for a frame with one
-/// owner, `map` to see a range of it. Nothing is unmapped.
+/// owner until `pieces.giveBack`, `map` to see a range of it, for good.
 pub const Device = struct {
     pub const Pieces = device.Pieces(DeviceBackend);
     pub const Error = Pieces.AnyError || Outer || error{

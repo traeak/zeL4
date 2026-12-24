@@ -3243,7 +3243,7 @@ What to watch for:
 Not in M14: xHCI, partitions and file systems, TCP/IP, several queues, power
 management, and disks or network cards of real machines.
 
-*Status: steps 1 and 2 done (2026-12-23).*
+*Status: steps 1 to 3 done (2026-12-24).*
 - Step 1, virtio and reading a disk: `user/virtio` and `user/disk`.
   - `Queue` keeps what the driver goes by, which entries are free and what was
     asked, beside the memory the device can write. An answer to nothing, one given
@@ -3288,6 +3288,26 @@ management, and disks or network cards of real machines.
   - Planted, 15 bugs, all caught, one only after a check was added for it.
   - Not covered: a driver that hangs rather than crashes (nobody has a time limit),
     several clients, and requests side by side in a process.
+- Step 3, NVMe: `user/nvme` (`queue.zig` a pair of queues and lists of pages, pure;
+  `nvme.zig` a controller with one pair for namespace 1) and
+  `user/disk/nvme_driver.zig`.
+  - Step 2's test runs on it unchanged, with the same client: `serve.zig` is what
+    both drivers have in common, and `Target` in `main.zig` what their parent
+    needs to know of a disk.
+  - The firmware leaves the controller on, with its queues in memory it chose. The
+    root task takes it over in that state, by switching it off through its
+    registers; before a driver process gets it, it has a function level reset.
+  - Blocks other than 512 bytes, or with metadata, are refused.
+  - **An error from the device.** QEMU's `blkdebug` fails reads of one sector
+    (4003, in `build.zig` and `pattern.zig`). The client is told `io_error`, and
+    the sector before it can still be read.
+  - A read whose data the IOMMU stopped is reported as done, so the test looks at
+    the memory.
+  - Planted, 28 bugs, 27 caught, two of them only after tests were added: old
+    completions in the queue's memory, and one list of pages for all commands.
+    The other one: not waiting until the controller is off. QEMU's is off at once.
+  - Not tested: a real NVMe disk, a controller that is slow to start or fails, and
+    a doorbell stride other than 4 bytes.
 - **One refused transfer, reported twice** (2026-12-24). Step 3's first matrix
   failed in one comparison: the reference had reported a blocked write twice, zeL4
   once. QEMU's `intel-iommu` does that now and then on a busy host, on either

@@ -45,6 +45,9 @@ pub const label_written = 0x312;
 pub const label_refused = 0x313;
 /// Words: the status of a flush.
 pub const label_flushed = 0x314;
+/// Words: the status of reading the sector that some disks can't read, and of
+/// the one before it.
+pub const label_unreadable = 0x315;
 
 /// What it reads, and what of that it writes.
 pub const read_first = 96;

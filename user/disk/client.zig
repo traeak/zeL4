@@ -82,5 +82,6 @@ pub fn main(_: Word) void {
         ask(.write, 0, 1, ~@as(u64, 0)),
         ask(@fromBackingInt(0x3ff), 0, 1, 0),
     });
+    tell(msgs.label_unreadable, &.{ ask(.read, pattern.unreadable, 1, 0), ask(.read, pattern.unreadable - 1, 1, 0) });
     tell(msgs.label_flushed, &.{ask(.flush, 0, 0, 0)});
 }

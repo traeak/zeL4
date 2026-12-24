@@ -768,6 +768,11 @@ pub fn build(b: *std.Build) void {
                 run.addArg("-drive");
                 run.addPrefixedFileArg("format=raw,if=none,id=disk0,snapshot=on,file=", image);
                 run.addArgs(&.{ "-device", if (c.platform) "virtio-blk-pci,drive=disk0,bus=rp0,disable-legacy=on,iommu_platform=on" else "virtio-blk-pci,drive=disk0,bus=rp0" });
+                // The same image on an NVMe disk, but for a sector that can't
+                // be read (pattern.zig).
+                run.addArg("-drive");
+                run.addPrefixedFileArg("driver=raw,if=none,id=disk1,snapshot=on,file.driver=blkdebug,file.inject-error.0.event=none,file.inject-error.0.iotype=read,file.inject-error.0.sector=4003,file.inject-error.0.errno=5,file.image.driver=file,file.image.filename=", image);
+                run.addArgs(&.{ "-device", "nvme,drive=disk1,serial=zel4" });
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -2293,6 +2298,11 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/nvme/nvme.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2674,14 +2684,17 @@ fn configure(
         .imports = &.{.{ .name = "pci", .module = pci_module }},
     });
     disk_task.root_module.addImport("virtio", virtio_module);
+    const nvme_module = b.createModule(.{ .root_source_file = b.path("user/nvme/nvme.zig") });
+    disk_task.root_module.addImport("nvme", nvme_module);
     for ([_][]const u8{ "irq", "proc" }) |name| disk_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
-    // The driver in a process, and its client.
-    for ([_][]const u8{ "driver", "client" }) |name| {
+    // The drivers in processes, and their client.
+    for ([_][]const u8{ "driver", "nvme_driver", "client" }) |name| {
         const child = userImage(b, b.fmt("disk-{s}{s}", .{ name, suffix }), b.fmt("user/disk/{s}.zig", .{name}), user_target, optimize);
         child.root_module.strip = true;
         child.root_module.addImport("sel4", libsel4.sel4);
         child.root_module.addImport("rt", rt_module);
         if (std.mem.eql(u8, name, "driver")) child.root_module.addImport("virtio", virtio_module);
+        if (std.mem.eql(u8, name, "nvme_driver")) child.root_module.addImport("nvme", nvme_module);
         disk_task.root_module.addAnonymousImport(b.fmt("disk_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
     }
     // The same for a real machine's screen, a page at a time.

@@ -8,6 +8,8 @@ const std = @import("std");
 pub const sector = 512;
 /// Not a round number, so that the last read of many is a short one.
 pub const sectors = 4096 + 24;
+/// QEMU is told to fail reads of this one, on the NVMe disk (build.zig).
+pub const unreadable = 4003;
 
 pub fn byteAt(number: u64, i: usize) u8 {
     if (i < 8) return @truncate(number >> @intCast(8 * i));

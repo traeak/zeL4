@@ -15,6 +15,7 @@ pub const Done = queue.Done;
 pub const queueBytes = queue.bytes;
 
 pub const blk = @import("blk.zig");
+pub const gpu = @import("gpu.zig");
 
 pub const vendor = 0x1af4;
 

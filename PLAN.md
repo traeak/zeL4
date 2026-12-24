@@ -3407,7 +3407,24 @@ To decide by the user, not needed for these steps:
 
 Not covered: a real GPU, more than one screen, and what a display server would add.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-24).*
+- Step 1, a picture on the screen: `user/virtio/gpu.zig`, the root task `user/gpu`,
+  and `tools/screen-check`. `zig build test-gpu`.
+  - The root task shows one picture on all of the screen, writes another one over all
+    of the memory, and has one rectangle of it copied. Then come eleven commands of
+    which nine are refused. `screen-check` computes the same pixels
+    (`user/gpu/picture.zig`) and compares all of them, on a screen of 1280x800 and,
+    with the SKIM window, of 800x600.
+  - Both kernels print the same and show the same, in all configurations.
+  - **Only the screen shows most mistakes.** With the colours swapped, a wrong
+    offset, or a column missing, the device said ok to every command.
+  - The memory is detached before the end, so that nothing of ours is read when
+    the picture is looked at.
+  - Planted, 17 bugs, 16 caught, one of them (a command written behind the memory of
+    a small queue) only after a test was added. The other one is a missing flush:
+    QEMU's screendump shows what was copied without it.
+  - Not tested: a real device, a screen that changes its size, more than one screen,
+    and memory in several pieces.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -231,6 +231,67 @@ test "a disk's requests and answers" {
     _ = try d.flush();
 }
 
+test "a GPU's commands and answers" {
+    var s: Still = .{};
+    s.common.device_feature = 0b1;
+    s.common.num_queues = 2;
+    s.common.queue_size = 64;
+    const Gpu = virtio.gpu.Gpu(8);
+    var room: [virtio.gpu.bytes(8)]u8 align(16) = @splat(0xee);
+    try expectError(error.BadSize, Gpu.init(s.device(), room[1 * 16 ..], 0x1000, 8, virtio.no_vector));
+    var g: Gpu = try .init(s.device(), &room, 0x1000, 8, virtio.no_vector);
+    try expectEqual(1 | 2 | 4 | 8, s.common.device_status);
+
+    const Case = struct { command: virtio.gpu.Command, words: []const u32, written: u32 = 24, kind: u32 = 0x1100, is: virtio.gpu.Status = .ok };
+    const part: virtio.gpu.Rectangle = .{ .x = 1, .y = 2, .width = 3, .height = 4 };
+    for ([_]Case{
+        .{ .command = .{ .create = .{ .resource = 7, .width = 640, .height = 480 } }, .words = &.{ 0x101, 0, 0, 0, 0, 0, 7, 2, 640, 480 } },
+        .{ .command = .{ .attach = .{ .resource = 7, .address = 0x12_3456_7000, .len = 99 } }, .words = &.{ 0x106, 0, 0, 0, 0, 0, 7, 1, 0x3456_7000, 0x12, 99, 0 } },
+        .{ .command = .{ .show = .{ .screen = 5, .resource = 7, .part = part } }, .words = &.{ 0x103, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7 }, .kind = 0x1202, .is = .no_such_screen },
+        .{ .command = .{ .copy = .{ .resource = 7, .part = part, .offset = 0x9_8765_4320 } }, .words = &.{ 0x105, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0x8765_4320, 9, 7, 0 }, .kind = 0x1205, .is = .bad_parameter },
+        .{ .command = .{ .flush = .{ .resource = 7, .part = part } }, .words = &.{ 0x104, 0, 0, 0, 0, 0, 1, 2, 3, 4, 7, 0 }, .kind = 0x1203, .is = .bad_resource },
+        .{ .command = .{ .detach = .{ .resource = 7 } }, .words = &.{ 0x107, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0x1200, .is = .failed },
+        .{ .command = .{ .destroy = .{ .resource = 7 } }, .words = &.{ 0x102, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0x1201, .is = .out_of_memory },
+        // Answers that are none.
+        .{ .command = .{ .detach = .{ .resource = 7 } }, .words = &.{ 0x107, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0, .is = .unknown },
+        .{ .command = .{ .detach = .{ .resource = 7 } }, .words = &.{ 0x107, 0, 0, 0, 0, 0, 7, 0 }, .written = 23, .is = .unknown },
+        .{ .command = .{ .detach = .{ .resource = 7 } }, .words = &.{ 0x107, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0x1101, .is = .unknown },
+        .{ .command = .screens, .words = &.{ 0x100, 0, 0, 0, 0, 0 }, .is = .unknown },
+        .{ .command = .screens, .words = &.{ 0x100, 0, 0, 0, 0, 0 }, .kind = 0x1101, .written = 407, .is = .unknown },
+        .{ .command = .screens, .words = &.{ 0x100, 0, 0, 0, 0, 0 }, .kind = 0x1101, .written = 408, .is = .ok },
+    }, 0..) |c, i| {
+        const token = try g.ask(c.command);
+        try expectEqual(null, try g.take());
+        const desc = room[@as(usize, token) * 16 ..];
+        const at = std.mem.readInt(u64, desc[0..8], .little) - 0x1000;
+        try expectEqual(4 * c.words.len, std.mem.readInt(u32, desc[8..12], .little));
+        for (c.words, 0..) |w, k| try expectEqual(w, std.mem.readInt(u32, room[at + 4 * k ..][0..4], .little));
+        try expectEqual(0, std.mem.readInt(u32, room[at + 64 ..][0..4], .little));
+        std.mem.writeInt(u32, room[at + 64 ..][0..4], c.kind, .little);
+        // Two screens, of which the second is on.
+        for ([_]u32{ 0, 0, 5, 5, 0, 0, 10, 20, 800, 600, 1, 0 }, 0..) |w, k| std.mem.writeInt(u32, room[at + 64 + 24 + 4 * k ..][0..4], w, .little);
+        std.mem.writeInt(u32, room[156 + 8 * (i % 8) ..][0..4], token, .little);
+        std.mem.writeInt(u32, room[160 + 8 * (i % 8) ..][0..4], c.written, .little);
+        std.mem.writeInt(u16, room[154..156], @intCast(i + 1), .little);
+        try expectEqual(virtio.gpu.Answer{ .token = token, .status = c.is }, (try g.take()).?);
+        if (i != 12) try expectEqual(null, g.screen(1));
+    }
+    try expectEqual(null, g.screen(0));
+    try expectEqual(virtio.gpu.Rectangle{ .x = 10, .y = 20, .width = 800, .height = 600 }, g.screen(1).?);
+    try expectEqual(null, g.screen(16));
+    // A command has two entries, and a place of its own.
+    for (0..4) |_| _ = try g.ask(.screens);
+    try expectError(error.Full, g.ask(.screens));
+
+    // A queue smaller than it could be: nothing behind its memory is touched.
+    @memset(&room, 0xee);
+    const small = comptime virtio.gpu.bytes(4);
+    g = try .init(s.device(), room[0..small], 0x1000, 4, virtio.no_vector);
+    for (0..2) |_| _ = try g.ask(.screens);
+    try expectError(error.Full, g.ask(.screens));
+    for (room[small..]) |x| try expectEqual(0xee, x);
+}
+
 test {
     _ = virtio;
 }

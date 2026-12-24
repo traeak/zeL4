@@ -845,6 +845,65 @@ pub fn build(b: *std.Build) void {
         };
     }
 
+    // M15: user/gpu on QEMU's virtio-gpu, whose screen has to show its picture.
+    const test_gpu = b.step("test-gpu", "A display (user/gpu) on QEMU's virtio-gpu, on both kernels in each configuration, and what is on its screen (M15)");
+    {
+        const screen_check = b.addExecutable(.{ .name = "screen-check", .root_module = screenCheck(b, fbcon_check_mod, host) });
+        const GpuCase = struct {
+            name: []const u8,
+            task: *std.Build.Step.Compile,
+            /// Null: only zeL4 runs it.
+            ref: ?std.Build.LazyPath,
+            zel4: std.Build.LazyPath,
+            args: []const []const u8 = &.{},
+            platform: bool = false,
+            size: [2][]const u8 = .{ "1280", "800" },
+        };
+        const halt = "Kernel entry via";
+        for ([_]GpuCase{
+            .{ .name = "plain", .task = up.gpu, .ref = ref_kernel32, .zel4 = kernel32 },
+            .{ .name = "skim", .task = up.gpu, .ref = ref_skim_kernel32, .zel4 = kernel_skim32, .size = .{ "800", "600" } },
+            .{ .name = "smp", .task = smp.gpu, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" } },
+            .{ .name = "no-iommu", .task = iommu.gpu, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
+            .{ .name = "vtd", .task = iommu.gpu, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true },
+            .{ .name = "amd", .task = iommu.gpu, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .platform = true },
+        }) |c| for (cpus) |cpu| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
+                const k = maybe orelse continue;
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("gpu {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
+                run.addArgs(&.{ "--expect", "ZEL4-GPU-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("gpu-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
+                const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("gpu-{s}-{s}-{s}.ppm", .{ c.name, cpu, which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(cpu, kvm));
+                run.addArgs(c.args);
+                run.addArgs(&.{ "-vga", "none", "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0" });
+                run.addArgs(&.{ "-device", b.fmt("virtio-gpu-pci,bus=rp0,xres={s},yres={s}{s}", .{ c.size[0], c.size[1], if (c.platform) ",disable-legacy=on,iommu_platform=on" else "" }) });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+                const look = b.addRunArtifact(screen_check);
+                look.setName(b.fmt("screen-check {s} {s} {s}", .{ c.name, cpu, which }));
+                look.addFileArg(screen);
+                look.addArgs(&c.size);
+                look.has_side_effects = true;
+                test_gpu.dependOn(&look.step);
+            }
+            if (c.ref == null) continue;
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff gpu {s} {s}", .{ c.name, cpu }));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_gpu.dependOn(&diff.step);
+        };
+    }
+
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
     {
         const dmar = b.addExecutable(.{
@@ -2364,6 +2423,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }) })).step);
     }
+    // M15: what is on user/gpu's screen, and the tool that looks at it.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/gpu/picture.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = screenCheck(b, fbcon_check_mod, host) })).step);
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2514,6 +2580,8 @@ const Configured = struct {
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
     net: *std.Build.Step.Compile,
+    /// M15: the root task that drives a display.
+    gpu: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2771,6 +2839,10 @@ fn configure(
     net_driver.root_module.addImport("rt", rt_module);
     net_driver.root_module.addImport("e1000e", e1000e_module);
     net_task.root_module.addAnonymousImport("net_driver_elf", .{ .root_source_file = net_driver.getEmittedBin() });
+    // gpu: M15, a display. For QEMU only.
+    const gpu_task = userImage(b, b.fmt("gpu-roottask{s}", .{suffix}), "user/gpu/main.zig", user_target, optimize);
+    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| gpu_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    gpu_task.root_module.addImport("virtio", virtio_module);
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -2844,6 +2916,7 @@ fn configure(
         .devices_paged = devices_paged,
         .disk = disk_task,
         .net = net_task,
+        .gpu = gpu_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,
@@ -2950,6 +3023,19 @@ fn pciCheck(b: *std.Build, pci_check: *std.Build.Step.Compile, name: []const u8,
     check.addArg(least);
     check.has_side_effects = true;
     return &check.step;
+}
+
+/// tools/screen-check, with user/gpu's picture.
+fn screenCheck(b: *std.Build, ppm: *std.Build.Module, host: std.Build.ResolvedTarget) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tools/screen-check/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "picture", .module = b.createModule(.{ .root_source_file = b.path("user/gpu/picture.zig") }) },
+            .{ .name = "ppm", .module = ppm },
+        },
+    });
 }
 
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {

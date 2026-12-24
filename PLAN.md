@@ -3336,6 +3336,79 @@ management, and disks or network cards of real machines.
   - Not tested: a real card, a link that goes down, checksums and segmentation
     done by the card, multicast, VLANs, and a card shared by several clients.
 
+**M15. A display** (planned 2026-12-23). What a program needs to show something: a
+`virtio-gpu` driven in 2D, as a process, and text on it. The first part of the GPU
+in "Userspace, drivers and the GPU" below. It needs no kernel change and no new
+kind of configuration.
+
+Not in it: 3D. Neither QEMU's Vulkan (Venus) nor a real GPU; both need plans of
+their own, and the second one a choice of card.
+
+What was tried first, with a throwaway root task on QEMU 11.1.3 (2026-12-23):
+
+- `virtio-gpu-pci` works with `user/virtio` as it is: two queues (64 and 16
+  entries), one screen, 1280x800 unless told otherwise. With `iommu_platform=on`
+  it is confined like the other virtio devices.
+- A picture takes five commands: make a resource, attach memory to it, make it the
+  screen's, copy, and flush. `screendump` shows it with `-display none`, every
+  pixel as drawn. So a test can look at the screen, on any host.
+- Wrong commands are answered with errors: an unknown command, an unknown resource,
+  a rectangle outside, an identifier used twice.
+- **"Done" does not mean that it could read the memory.** When the IOMMU stopped it
+  from reading a small buffer it reported success, and for one of a screen's size
+  an error. Only the screen tells.
+- **It goes on reading memory that was taken from it, IOMMU or not.** A buffer was
+  attached, unmapped from the IOMMU, and changed: the next copy showed the change.
+  QEMU translates the addresses once, when the memory is attached, and keeps the
+  result. A real IOMMU would stop a real device here. So memory given to this
+  device is free again only after it was detached or the device was reset, and
+  `dma.Pool.takeBack`, which holds that with an IOMMU it is free at once, must be
+  told of such devices.
+- `virtio-gpu-gl-pci` with `venus=on` did not answer a single command. Why is not
+  known. Without Venus it answered, but there was no screendump, and it accepts
+  some of the wrong commands. It also depends on the host's GPU.
+
+Steps, each with its own commit:
+
+1. **A picture on the screen** (`user/virtio/gpu.zig`, root task `user/gpu`). The
+   commands and their answers, the screen's size from the device, and a picture
+   drawn by us. *Check: a tool compares QEMU's screendump with the same picture,
+   pixel for pixel, on all configurations; the colours can't be swapped unnoticed;
+   an update of one rectangle changes that one and nothing else; each wrong command
+   gets its error; host tests with a device that answers wrongly.*
+2. **A display driver in a process.** The driver has the registers, its interrupt
+   and its queue; the client has a buffer to draw in and asks for rectangles to be
+   shown. *Check: the client's picture is on the screen; rectangles outside are
+   refused; the driver is stopped and a second one goes on for the same client;
+   memory is given back only after a reset, and what is written there afterwards
+   does not show.*
+3. **Text, and whole frames.** A terminal as a client: the font of the kernel's
+   console, lines that scroll, and two buffers in turns, so that no half-drawn frame
+   is shown. *Check: the text read back from the screendump, as `tools/fbcon-check`
+   does, is what was written, after scrolling too.*
+
+Decisions proposed:
+
+- 2D only, and `virtio-gpu-pci` only: the tests must run on both hosts and without
+  a GPU.
+- The picture is made by one module, for the root task and for the tool that checks
+  it, as the disk's sectors in M14. The tool has its own tests.
+- A new step `test-gpu`, with the configurations and CPU models of `test-disk`. The
+  screen is compared with the picture on both kernels, the output with each other.
+- One client and one screen. No cursor, no change of size, no input devices.
+
+To decide by the user, not needed for these steps:
+
+- **Who owns the boot loader's framebuffer.** The kernel's console draws there on a
+  real machine. A userspace driver for the same screen needs the console to stop
+  first, and there is no call for that. In QEMU they don't meet.
+- **What comes after:** Venus, which would let a backend for `zig-nographicsapi` be
+  written before there is a native driver, or a native driver, and for which card.
+
+Not covered: a real GPU, more than one screen, and what a display server would add.
+
+*Status: planned.*
+
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 

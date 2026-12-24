@@ -20,7 +20,10 @@
 //     The dropped untypeds normally reach that first common address. They
 //     may instead end short of it, at the same address in both logs, when a
 //     memory hole follows (under UEFI, OVMF's firmware memory at 0x800000):
-//     past a hole both kernels' untypeds restart at the same region start.
+//     past a hole both kernels' untypeds restart at the same region start;
+//   - a report of refused DMA that is the same as the one just before it is
+//     dropped, once: on a busy host QEMU's intel-iommu now and then reports
+//     one transfer twice, on either kernel (PLAN.md, M14 step 3).
 //
 // Before comparing, each log's userland image move ("Moving loaded userland
 // images ... from= to= size=") is checked against the RAM regions the kernel
@@ -335,6 +338,23 @@ fn extract(arena: std.mem.Allocator, text: []const u8, end_marker: []const u8) !
     return error.EndMarkerNotFound;
 }
 
+/// Where a report of refused DMA is there twice in a row, drop one of the two.
+/// A third is kept: a kernel that reports the same thing on and on is wrong.
+fn dropSecondReports(arena: std.mem.Allocator, lines: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var may_drop = false;
+    for (lines, 0..) |l, i| {
+        const again = 0 < i and std.mem.startsWith(u8, l, "IOMMU: DMA ") and std.mem.eql(u8, l, lines[i - 1]);
+        if (again and may_drop) {
+            may_drop = false;
+            continue;
+        }
+        if (!again) may_drop = true;
+        try out.append(arena, l);
+    }
+    return out.items;
+}
+
 const boot_end = "Booting all finished";
 const dma_report = " page fault from ";
 
@@ -410,8 +430,8 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("bootlog-diff: {s}\n", .{@errorName(err)});
             return 1;
         };
-        ref = try maskReserved(arena, ref);
-        zel = try maskReserved(arena, zel);
+        ref = try dropSecondReports(arena, try maskReserved(arena, ref));
+        zel = try dropSecondReports(arena, try maskReserved(arena, zel));
     }
 
     var mismatches: usize = 0;
@@ -461,6 +481,17 @@ test "logs with different IOMMUs" {
     try std.testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
     try std.testing.expectError(error.BootNotFinished, normalizeIommu(arena, &.{"IOMMU"}));
+}
+
+test "a second report of the same refused DMA is dropped, not a third" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = "IOMMU: DMA write page fault from 0x18 (bus: 0x0/dev: 0x3/fun: 0x0) on address 0x0:1246000 with reason code 0x5";
+    const b = "IOMMU: DMA write page fault from 0x18 (bus: 0x0/dev: 0x3/fun: 0x0) on address 0x0:1247000 with reason code 0x5";
+    const got = try dropSecondReports(arena_state.allocator(), &.{ a, a, "x", "x", a, b, b, a, a, a, a });
+    const want = [_][]const u8{ a, "x", "x", a, b, a, a, a };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
 }
 
 test "address values are normalised" {

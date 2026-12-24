@@ -3288,6 +3288,17 @@ management, and disks or network cards of real machines.
   - Planted, 15 bugs, all caught, one only after a check was added for it.
   - Not covered: a driver that hangs rather than crashes (nobody has a time limit),
     several clients, and requests side by side in a process.
+- **One refused transfer, reported twice** (2026-12-24). Step 3's first matrix
+  failed in one comparison: the reference had reported a blocked write twice, zeL4
+  once. QEMU's `intel-iommu` does that now and then on a busy host, on either
+  kernel, with the virtio disk too. With 20 machines at a time 24 of 200 runs on
+  the reference and 23 of 200 on zeL4 had such a pair, with 2 at a time none of 60
+  on each; never more than two in a row.
+  - `bootlog-diff` therefore drops the second of two equal reports in a row, in
+    both logs, and keeps a third. Of the 200 pairs of logs 44 differed before, none
+    does now; a missing report and another reason code still differ.
+  - What it no longer sees: a kernel that reports each refused transfer exactly
+    twice.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

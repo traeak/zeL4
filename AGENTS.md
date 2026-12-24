@@ -37,6 +37,7 @@ tools/qemu-check              headless QEMU run that passes on marker strings
 tools/bootlog-diff            compares zeL4's output with the reference's (--iommus: with zeL4's on another kind of IOMMU)
 tools/fbcon-check             decodes a screenshot of zeL4's framebuffer console against the serial log
 tools/pci-check               compares user/devices's list of PCI functions with QEMU's (test-pci)
+tools/diskimg                 writes the image of the disk that user/disk drives in QEMU (test-disk)
 tools/dmar                    writes ACPI DMAR tables for QEMU (test-bootlog-iommu)
 tools/ivrs                    writes ACPI IVRS tables for QEMU (test-amd-iommu)
 tools/sel4test-diff           compares sel4test results test by test
@@ -48,7 +49,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates; cast.zig the numeric conversions (sel4.cast: cast(u32, x))
-user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), acpi (ACPI tables), pci (PCI functions), irq (interrupts from devices), dma (DMA memory), alloc and devices (what the machine has, a device for a child process, and interrupts), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), acpi (ACPI tables), pci (PCI functions), irq (interrupts from devices), dma (DMA memory), virtio (virtio devices, and disks), disk (drives QEMU's disk; not for the USB stick), alloc and devices (what the machine has, a device for a child process, and interrupts), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -57,7 +58,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | Command | What it checks |
 |---|---|
 | `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
-| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/acpi, user/pci, user/irq, user/dma, user/proc's ELF reader), and `check-style` |
+| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/acpi, user/pci, user/irq, user/dma, user/virtio, user/disk's image, user/proc's ELF reader), and `check-style` |
 | `zig build check-style` | the comparison rule, in sources and generated code (`tools/cmpcheck`) |
 | `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config), and the typed libsel4 layer against the stubs |
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
@@ -78,6 +79,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-fastpath` | an IPC keeps the registers written to a waiting thread, where the reference's fastpath loses some (`user/tests/regs.zig`), on zeL4 only, all four configurations (PLAN.md, "IPC fastpath") |
 | `zig build test-sel4test-smp` | M8: `test-sel4test` for the SMP configuration on four cores |
 | `zig build test-pci` | M11: the PCI functions `user/devices` lists are those QEMU has (`info pci`), on both kernels, on the plain machine and on one with bridges and a switch, where one process drives QEMU's `edu` and two, one after the other, an `e1000e`, by their interrupts, and the root task takes interrupts from one more of each (M12) and has that `edu` copy between DMA buffers, as the processes do, and resets a `virtio-net-pci` (M13) |
+| `zig build test-disk` | M14: `user/disk` drives QEMU's `virtio-blk`, whose image `tools/diskimg` writes: both kernels print the same, in each configuration (the IOMMU one also behind `intel-iommu`, and zeL4 behind `amd-iommu`), four CPU models |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast, and ReleaseSafe and ReleaseFast in the release configuration, without `CONFIG_DEBUG_BUILD`) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's SKIM-window kernel with `devices` (a page of output at a time), `tests`, `kwindow` and the patched sel4test, its SMP one with those and `races`, and the IPC benchmark on its two kernels without `CONFIG_DEBUG_BUILD`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`, after removing `zig-out/usb` (installing leaves old files). `-Dusb-all` (also for `test-usb`) has those first, then zeL4's IOMMU configuration with each root task and `hda`, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and a submenu with the IPC benchmark on all the kernels of `bench-ipc` (the reference's with the console: `.ref/build-patched-fb-bench*`); use it when a change touches the console, SMP or the IOMMU |

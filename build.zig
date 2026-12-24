@@ -719,6 +719,73 @@ pub fn build(b: *std.Build) void {
     // with entries the kernels refuse; and tests with 39-bit I/O addresses and
     // with reserved regions; and dma, which has two of QEMU's edu devices do
     // DMA. Two cases stop the boot: their logs are compared up to the reason.
+    // M14: user/disk on QEMU's virtio-blk, on every configuration: both
+    // kernels, whose output must be the same, on each CPU model, and zeL4 with
+    // amd-iommu. The image is written by tools/diskimg, and QEMU keeps what is
+    // written to it for itself (snapshot=on), so that runs can share it.
+    const test_disk = b.step("test-disk", "The disk drivers (user/disk) on QEMU's disks, on both kernels in each configuration (M14)");
+    {
+        const diskimg = b.addExecutable(.{
+            .name = "diskimg",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/diskimg/main.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{.{ .name = "pattern", .module = b.createModule(.{ .root_source_file = b.path("user/disk/pattern.zig") }) }},
+            }),
+        });
+        const write_image = b.addRunArtifact(diskimg);
+        const image = write_image.addOutputFileArg("disk.img");
+        const DiskCase = struct {
+            name: []const u8,
+            task: *std.Build.Step.Compile,
+            /// Null: only zeL4 runs it.
+            ref: ?std.Build.LazyPath,
+            zel4: std.Build.LazyPath,
+            args: []const []const u8 = &.{},
+            platform: bool = false,
+        };
+        const halt = "Kernel entry via";
+        for ([_]DiskCase{
+            .{ .name = "plain", .task = up.disk, .ref = ref_kernel32, .zel4 = kernel32 },
+            .{ .name = "skim", .task = up.disk, .ref = ref_skim_kernel32, .zel4 = kernel_skim32 },
+            .{ .name = "smp", .task = smp.disk, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" } },
+            .{ .name = "no-iommu", .task = iommu.disk, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
+            .{ .name = "vtd", .task = iommu.disk, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true },
+            .{ .name = "amd", .task = iommu.disk, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .platform = true },
+        }) |c| for (cpus) |cpu| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
+                const k = maybe orelse continue;
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("disk {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
+                run.addArgs(&.{ "--expect", "ZEL4-DISK-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("disk-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(cpu, kvm));
+                run.addArgs(c.args);
+                run.addArgs(&.{ "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0" });
+                run.addArg("-drive");
+                run.addPrefixedFileArg("format=raw,if=none,id=disk0,snapshot=on,file=", image);
+                run.addArgs(&.{ "-device", if (c.platform) "virtio-blk-pci,drive=disk0,bus=rp0,disable-legacy=on,iommu_platform=on" else "virtio-blk-pci,drive=disk0,bus=rp0" });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+                test_disk.dependOn(&run.step);
+            }
+            if (c.ref == null) continue;
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff disk {s} {s}", .{ c.name, cpu }));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_disk.dependOn(&diff.step);
+        };
+    }
+
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
     {
         const dmar = b.addExecutable(.{
@@ -2214,6 +2281,18 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
+    // M14: virtio devices, user/virtio, and what is on user/disk's disk.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/virtio/host_test.zig"),
+        .target = host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pci", .module = b.createModule(.{ .root_source_file = b.path("user/pci/pci.zig") }) }},
+    }) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/disk/pattern.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) })).step);
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2360,6 +2439,8 @@ const Configured = struct {
     /// M11: the root task that finds the machine's devices.
     devices: *std.Build.Step.Compile,
     devices_paged: *std.Build.Step.Compile,
+    /// M14: the root task that drives a disk.
+    disk: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2585,6 +2666,13 @@ fn configure(
     e1000e_child.root_module.addImport("sel4", libsel4.sel4);
     e1000e_child.root_module.addImport("rt", rt_module);
     devices_task.root_module.addAnonymousImport("e1000e_child_elf", .{ .root_source_file = e1000e_child.getEmittedBin() });
+    // disk: M14, drivers for disks. For QEMU only: it takes over the disk.
+    const disk_task = userImage(b, b.fmt("disk-roottask{s}", .{suffix}), "user/disk/main.zig", user_target, optimize);
+    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| disk_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    disk_task.root_module.addImport("virtio", b.createModule(.{
+        .root_source_file = b.path("user/virtio/virtio.zig"),
+        .imports = &.{.{ .name = "pci", .module = pci_module }},
+    }));
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -2656,6 +2744,7 @@ fn configure(
         .spawn_child = spawn_child,
         .devices = devices_task,
         .devices_paged = devices_paged,
+        .disk = disk_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,

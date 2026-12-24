@@ -3243,7 +3243,28 @@ What to watch for:
 Not in M14: xHCI, partitions and file systems, TCP/IP, several queues, power
 management, and disks or network cards of real machines.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-23).*
+- Step 1, virtio and reading a disk: `user/virtio` and `user/disk`.
+  - `Queue` keeps what the driver goes by, which entries are free and what was
+    asked, beside the memory the device can write. An answer to nothing, one given
+    twice, or one longer than there was room for breaks the queue: from then on
+    only a reset helps.
+  - `Device.begin` takes ACCESS_PLATFORM from any device that offers it.
+    `Device.offers` is for whoever hands the device over, and `user/disk` refuses
+    a disk that lacks it where the kernel uses an IOMMU.
+  - `blk.Disk` reads, writes and flushes sectors; only reading is tested on a
+    disk so far. A request past the end is refused by the driver, and by QEMU's
+    disk if it is asked all the same.
+  - `user/disk` reads all of the disk with five requests under way, resets it with
+    one under way and reads again, and behind an IOMMU has it write to a physical
+    address, which does not arrive. ZEL4-DISK-OK, in the new step `test-disk`.
+  - Its first version agreed on features wrongly: `|` and `&` bind alike in Zig, so
+    `need | has & wanted` lost version 1, and QEMU did not mind. A planted bug that
+    was not caught showed it. The registers now have host tests of their own.
+  - Planted, 46 bugs, all caught in the end: 34 by the host tests and 12 by the
+    root task. Seven were missed at first, and have tests now.
+  - Not tested: a real virtio device, a disk that changes its size, one that can
+    only be read, and a missing barrier.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

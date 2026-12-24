@@ -2669,10 +2669,21 @@ fn configure(
     // disk: M14, drivers for disks. For QEMU only: it takes over the disk.
     const disk_task = userImage(b, b.fmt("disk-roottask{s}", .{suffix}), "user/disk/main.zig", user_target, optimize);
     for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| disk_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
-    disk_task.root_module.addImport("virtio", b.createModule(.{
+    const virtio_module = b.createModule(.{
         .root_source_file = b.path("user/virtio/virtio.zig"),
         .imports = &.{.{ .name = "pci", .module = pci_module }},
-    }));
+    });
+    disk_task.root_module.addImport("virtio", virtio_module);
+    for ([_][]const u8{ "irq", "proc" }) |name| disk_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    // The driver in a process, and its client.
+    for ([_][]const u8{ "driver", "client" }) |name| {
+        const child = userImage(b, b.fmt("disk-{s}{s}", .{ name, suffix }), b.fmt("user/disk/{s}.zig", .{name}), user_target, optimize);
+        child.root_module.strip = true;
+        child.root_module.addImport("sel4", libsel4.sel4);
+        child.root_module.addImport("rt", rt_module);
+        if (std.mem.eql(u8, name, "driver")) child.root_module.addImport("virtio", virtio_module);
+        disk_task.root_module.addAnonymousImport(b.fmt("disk_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
+    }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);

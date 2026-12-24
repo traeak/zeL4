@@ -3243,7 +3243,7 @@ What to watch for:
 Not in M14: xHCI, partitions and file systems, TCP/IP, several queues, power
 management, and disks or network cards of real machines.
 
-*Status: step 1 done (2026-12-23).*
+*Status: steps 1 and 2 done (2026-12-23).*
 - Step 1, virtio and reading a disk: `user/virtio` and `user/disk`.
   - `Queue` keeps what the driver goes by, which entries are free and what was
     asked, beside the memory the device can write. An answer to nothing, one given
@@ -3265,6 +3265,29 @@ management, and disks or network cards of real machines.
     root task. Seven were missed at first, and have tests now.
   - Not tested: a real virtio device, a disk that changes its size, one that can
     only be read, and a missing barrier.
+- Step 2, a disk driver in a process: `driver.zig`, `client.zig` and
+  `protocol.zig` in `user/disk`.
+  - The driver has the registers, its interrupt, its queue's memory and the data
+    buffer, and answers an endpoint. The client has that endpoint and the data
+    buffer. The parent keeps configuration space, the MSI-X table and all caps of
+    memory, and has looked for ACCESS_PLATFORM before.
+  - One request at a time, asleep until the disk interrupts. The driver checks
+    place and length on the words the kernel copied, so that a client can't change
+    them afterwards. What the client does to the data meanwhile only hurts itself.
+  - **A driver can be replaced under its client.** The first one crashes with a
+    write under way. Its parent stops it, resets the disk, and gives the disk and
+    the same data buffer to a second one. The client is still waiting for the
+    answer; resuming its thread makes the kernel start its call again, and it asks
+    the new driver. It does not notice. This works since every request can be done
+    twice with the same outcome, which a new kind must keep to.
+  - A driver told to have the disk write to a page it was not given: it arrives
+    without an IOMMU and does not with one. So without one the process keeps out
+    its stray pointers, not its bad intentions.
+  - The reset is before the disk may be a bus master again. Its next driver resets
+    it too, but between the two the disk could go on with the old requests.
+  - Planted, 15 bugs, all caught, one only after a check was added for it.
+  - Not covered: a driver that hangs rather than crashes (nobody has a time limit),
+    several clients, and requests side by side in a process.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

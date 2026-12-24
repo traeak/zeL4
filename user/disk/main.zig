@@ -4,6 +4,10 @@
 //   Step 1, virtio (user/virtio): it reads QEMU's virtio-blk, whose image
 //   tools/diskimg writes, by polling, and has it answer what it can't do.
 //   Where there is an IOMMU, the disk reaches the buffers it was given only.
+//   Step 2, a driver in a process (driver.zig), and its client (client.zig),
+//   which has nothing of the disk. The first driver has the disk write where
+//   it may not, and crashes with a request under way; the disk is reset and
+//   goes to a second one, and the client goes on.
 //
 // It takes the first virtio disk there is and will write to it: it is for
 // QEMU, with an image that nobody needs, and never goes on the USB stick.
@@ -19,6 +23,9 @@ const pci = @import("pci");
 const dma = @import("dma");
 const virtio = @import("virtio");
 const pattern = @import("pattern.zig");
+const msgs = @import("protocol.zig");
+const irq = @import("irq");
+const proc = @import("proc");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -117,10 +124,78 @@ fn findDisk(config: *Ecam) !?pci.Function {
     return null;
 }
 
-fn region(dev: *mem.Device, bars: []const pci.Bar, r: virtio.Region) ![]volatile u8 {
-    const p = try dev.map(virtio.Regions.address(r, bars), r.len, t.seL4_AllRights, t.seL4_X86_Uncacheable);
-    return p[0..r.len];
-}
+/// Some of the disk's registers, whole pages that nobody else has.
+const Registers = struct {
+    paddr: u64,
+    data: []volatile u8,
+
+    /// Map them here, at vaddr. The parent of a driver looks at them first, and
+    /// gives them back before the driver gets them.
+    fn map(dev: *mem.Device, paddr: u64, len: u64, vaddr: usize) !Registers {
+        var at: u64 = 0;
+        while (at < len) : (at += 4096) {
+            const frame = try dev.pieces.take(paddr + at, 12);
+            try dev.vspace.map(.from(frame), vaddr + at, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+        }
+        return .{ .paddr = paddr, .data = @as([*]volatile u8, @ptrFromInt(vaddr))[0..len] };
+    }
+
+    fn giveBack(r: Registers, dev: *mem.Device) !void {
+        try dev.pieces.giveBack(r.paddr, r.data.len);
+    }
+};
+
+/// The regions of a disk that a driver needs, and where they are.
+const Found = struct {
+    function: pci.Function,
+    regions: virtio.Regions,
+    common: u64,
+    notify: u64,
+    own: u64,
+    own_len: u32,
+    msix: pci.Msix,
+    table: pci.MsixTable,
+
+    /// Refuses a disk that would go past the IOMMU, if there is one. Its driver
+    /// can't be asked.
+    fn get(dev: *mem.Device, config: *Ecam, f: pci.Function, iommu: bool) !Found {
+        var room: [6]pci.Bar = undefined;
+        const bars = try Bus.bars(config, f, &room);
+        const r = try virtio.find(config, f, bars) orelse return error.NotVirtio;
+        const own = r.device orelse return error.NoRegisters;
+        const m = try Bus.msix(config, f, bars) orelse return error.NoMsix;
+        const common = try grant(bars, r.common, m);
+        const look = try Registers.map(dev, common, r.common.len, 0x5000_1000_0000);
+        const offered = (virtio.Device{ .common = @ptrCast(@alignCast(look.data)), .notify = &.{}, .notify_step = 0 }).offers();
+        try look.giveBack(dev);
+        if (iommu and offered & virtio.feature.access_platform == 0) return error.PastTheIommu;
+        const uc = t.seL4_X86_Uncacheable;
+        return .{
+            .function = f,
+            .regions = r,
+            .common = common,
+            .notify = try grant(bars, r.notify, m),
+            .own = try grant(bars, own, m),
+            .own_len = own.len,
+            .msix = m,
+            .table = .{
+                .entries = m.entries,
+                .table = @ptrCast(@alignCast(try dev.map(place(bars, m.table), m.tableLen(), t.seL4_AllRights, uc))),
+                .pending = @ptrCast(@alignCast(try dev.map(place(bars, m.pending), m.pendingLen(), t.seL4_CanRead, uc))),
+            },
+        };
+    }
+
+    fn grant(bars: []const pci.Bar, r: virtio.Region, m: pci.Msix) !u64 {
+        for (bars) |b| if (b.index == r.bar) return b.grant(r.offset, r.len, m);
+        unreachable; // virtio.find looked
+    }
+
+    fn place(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
+        for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
+        unreachable; // Bus.msix looked
+    }
+};
 
 /// The next answer. A disk that says nothing for ten seconds has failed.
 fn answer(d: *Disk) !virtio.blk.Answer {
@@ -204,24 +279,21 @@ fn expectFull(d: *Disk, data: u64) void {
     if (d.read(0, 1, data)) |_| fail("room for one more", .{}) else |e| if (e != error.Full) fail("error.{s}", .{@errorName(e)});
 }
 
-fn disk(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, iommu: ?*dma.Iommu) !void {
-    var room: [6]pci.Bar = undefined;
-    const bars = try Bus.bars(config, f, &room);
-    const regs = try virtio.find(config, f, bars) orelse return error.NotVirtio;
+fn disk(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, iommu: ?*dma.Iommu) !void {
+    const f = found.function;
+    const common = try Registers.map(dev, found.common, found.regions.common.len, 0x5000_1000_0000);
+    const notify = try Registers.map(dev, found.notify, found.regions.notify.len, 0x5000_1100_0000);
+    const own = try Registers.map(dev, found.own, found.own_len, 0x5000_1200_0000);
     const device: virtio.Device = .{
-        .common = @ptrCast(@alignCast(try region(dev, bars, regs.common))),
-        .notify = try region(dev, bars, regs.notify),
-        .notify_step = regs.notify_step,
+        .common = @ptrCast(@alignCast(common.data)),
+        .notify = notify.data,
+        .notify_step = found.regions.notify_step,
     };
-    const own = try region(dev, bars, regs.device orelse return error.NoRegisters);
 
     var io_bits: [1]u64 = undefined;
     var io_frames: [64]Word = undefined;
     var io_tables: [8]Word = undefined;
     var space: ?dma.Space = if (iommu) |x| try .init(x, f.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
-    // One that does not offer this would take physical addresses.
-    const confined = device.offers() & virtio.feature.access_platform != 0;
-    if (space != null and !confined) return error.PastTheIommu;
     const to: dma.Device = .{ .space = if (space) |*s| s else null };
     var bits: [1]u64 = undefined;
     var frames: [64]Word = undefined;
@@ -231,14 +303,14 @@ fn disk(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, i
     // Whatever the firmware had it do, before it may.
     try device.reset();
     _ = if (space) |*s| try s.allow(config, f) else try Bus.allowAllMemory(config, f);
-    var d: Disk = try .init(device, own, memory.cpu, memory.device, queue_size, virtio.no_vector);
+    var d: Disk = try .init(device, own.data, memory.cpu, memory.device, queue_size, virtio.no_vector);
     try reading(&d, &pool, to);
     try all(&d, &pool, to);
 
     // Once more from the start, with a request under way.
     const b = try pool.alloc(dma.page, to, .write);
     _ = try d.read(0, 8, b.device);
-    d = try .init(device, own, memory.cpu, memory.device, queue_size, virtio.no_vector);
+    d = try .init(device, own.data, memory.cpu, memory.device, queue_size, virtio.no_vector);
     @memset(b.cpu, 0xaa);
     try expectSays("after a reset, a sector", &d, try d.read(5, 1, b.device), .ok);
     expectEq("  is what the image has", @intFromBool(pattern.holds(b.cpu[0..512], 5)), 1);
@@ -249,6 +321,263 @@ fn disk(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, i
     try pool.free(b);
     try pool.free(memory);
     if (space) |*s| try s.deinit();
+    pool.deinit();
+    for ([_]Registers{ common, notify, own }) |r| try r.giveBack(dev);
+}
+
+// ---- a driver in a process ----
+
+const driver_image = @embedFile("disk_driver_elf");
+const client_image = @embedFile("disk_client_elf");
+
+/// Whose messages these are, by their badges.
+const badge_driver = 1;
+const badge_driver_fault = 2;
+const badge_client = 3;
+const badge_client_fault = 4;
+
+const Clock = struct {
+    pub fn ms(_: Clock, n: u64) void {
+        pause(n * (second / 1000));
+    }
+};
+
+fn pause(ticks: u64) void {
+    const start = rdtsc();
+    while (rdtsc() - start < ticks) asm volatile ("pause");
+}
+
+/// The next message, which must be this one.
+fn hear(ep: caps.Endpoint, badge: Word, label: Word) !void {
+    const m = ep.recv();
+    if (m.badge == badge and m.info.get_label() == label) return;
+    print("expected badge {d} label 0x{x}, got badge {d} label 0x{x}: 0x{x} 0x{x}\n", .{ badge, label, m.badge, m.info.get_label(), caps.getMR(0), caps.getMR(1) });
+    return error.WrongMessage;
+}
+
+/// What drivers of one disk are made with, one after the other.
+const Host = struct {
+    dev: *mem.Device,
+    vspace: *mem.VSpace,
+    config: *Ecam,
+    found: *const Found,
+    irqs: *irq.Interrupts,
+    space: ?*dma.Space,
+    pool: *dma.Pool,
+    /// The parent's endpoint, and the one the client calls.
+    ep: caps.Endpoint,
+    service: caps.Endpoint,
+    data: dma.Buffer,
+
+    /// Slots in use, but for what stays when a driver goes: paging structures,
+    /// and the frames and I/O page tables that the pool and the space keep.
+    fn held(h: *const Host, p: *const proc.Process) usize {
+        const kept = h.pool.made + if (h.space) |s| s.n_tables else 0;
+        var n = h.vspace.objects.slots.used - kept;
+        for ([_]*const mem.VSpace{ h.vspace, &p.vspace }) |v| n -= v.pdpts + v.pds + v.pts;
+        return n;
+    }
+
+    fn start(h: *const Host, crash_at: u64, target: u64) !Driver {
+        const f = h.found.function;
+        const objects = h.vspace.objects;
+        var spawner: proc.Spawner = .{ .objects = objects, .vspace = h.vspace, .scratch = scratch };
+        var d: Driver = undefined;
+        d.process = try .create(&spawner, .{ .image = driver_image, .endpoint = h.ep, .badge = badge_driver, .fault_badge = badge_driver_fault, .priority = 100 });
+        const p = &d.process;
+        const before = h.held(p);
+        try p.mapDevice(h.dev, h.found.common, h.found.regions.common.len, msgs.common);
+        try p.mapDevice(h.dev, h.found.notify, h.found.regions.notify.len, msgs.notify);
+        try p.mapDevice(h.dev, h.found.own, h.found.own_len, msgs.own);
+
+        d.memory = try h.pool.alloc(virtio.blk.bytes(msgs.queue_size), .{ .space = h.space }, .both);
+        try h.pool.share(d.memory, &p.vspace, msgs.memory, &d.memory_pages);
+        try h.pool.share(h.data, &p.vspace, msgs.data, &d.data_pages);
+
+        d.notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        d.interrupt = try h.irqs.msi(f.address, irq.thisCore(), d.notification, 1);
+        try p.give(&spawner, d.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
+        try p.give(&spawner, h.service.any(), msgs.slot_service, t.seL4_CanRead, 0);
+        try Bus.setMsix(h.config, f, h.found.msix, .masked);
+        h.found.table.maskAll();
+        h.found.table.set(0, d.interrupt.message);
+        h.found.table.mask(0, false);
+        try Bus.setMsix(h.config, f, h.found.msix, .on);
+
+        d.slots = h.held(p) - before;
+        try p.start();
+        try hear(h.ep, badge_driver, msgs.label_start);
+        // The disk has been reset, and knows no address of anyone's.
+        _ = if (h.space) |s| try s.allow(h.config, f) else try Bus.allowAllMemory(h.config, f);
+        const s: msgs.Start = .{
+            .memory = d.memory.device,
+            .data = h.data.device,
+            .notify_len = h.found.regions.notify.len,
+            .notify_step = h.found.regions.notify_step,
+            .own_len = h.found.own_len,
+            .crash_at = crash_at,
+            .target = target,
+        };
+        const names = @typeInfo(msgs.Start).@"struct".field_names;
+        inline for (names, 0..) |name, i| caps.setMR(i, @field(s, name));
+        caps.reply(caps.message(0, names.len, 0));
+        return d;
+    }
+
+    /// Stop a driver and its disk, and take back all it had but the data,
+    /// which are the client's. The disk forgets what it was asked.
+    fn stop(h: *const Host, d: *Driver) !void {
+        const f = h.found.function;
+        const before = h.held(&d.process);
+        try d.process.stop();
+        try Bus.stop(h.config, f, .{ h.found.msix, h.found.table });
+        if (!try Bus.reset(h.config, f, Clock{})) return error.NoReset;
+        try h.irqs.release(d.interrupt);
+        const objects = h.vspace.objects;
+        try objects.cnode.revoke(d.notification.cptr(), 64);
+        try objects.free(d.notification.cptr());
+        const regions = h.found.regions;
+        try h.dev.pieces.giveBack(h.found.common, regions.common.len);
+        try h.dev.pieces.giveBack(h.found.notify, regions.notify.len);
+        try h.dev.pieces.giveBack(h.found.own, h.found.own_len);
+        try h.pool.unshare(&d.memory_pages);
+        try h.pool.unshare(&d.data_pages);
+        if (!try h.pool.takeBack(&.{d.memory}, true)) return error.NotFree;
+        d.slots -= before - h.held(&d.process);
+    }
+};
+
+const Driver = struct {
+    process: proc.Process,
+    /// Slots with what it was given; once it was stopped, how many of them are
+    /// still in use.
+    slots: usize,
+    memory: dma.Buffer,
+    /// The caps by which its two buffers are mapped into it.
+    memory_pages: [pagesFor(virtio.blk.bytes(msgs.queue_size))]Word,
+    data_pages: [pagesFor(msgs.data_len)]Word,
+    notification: caps.Notification,
+    interrupt: irq.Interrupt,
+};
+
+fn pagesFor(len: usize) usize {
+    return (len + dma.page - 1) / dma.page;
+}
+
+/// Where children's frames are filled (proc.Spawner).
+const scratch = 0x5000_4000_0000;
+
+fn expectStatus(what: []const u8, got: Word, want: msgs.Status) void {
+    const s: msgs.Status = @fromBackingInt(@intCast(got));
+    print("{s}: {s}\n", .{ what, std.enums.tagName(msgs.Status, s) orelse "?" });
+    if (s != want) fail("expected {s}", .{@tagName(want)});
+}
+
+fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, iommu: ?*dma.Iommu) !void {
+    const objects = vspace.objects;
+    const f = found.function;
+
+    var io_bits: [1]u64 = undefined;
+    var io_frames: [64]Word = undefined;
+    var io_tables: [8]Word = undefined;
+    var space: ?dma.Space = if (iommu) |x| try .init(x, f.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
+    var bits: [1]u64 = undefined;
+    var frames: [64]Word = undefined;
+    var pool: dma.Pool = try .init(vspace, 18, 0x5000_2100_0000, &bits, &frames);
+    var irqs: irq.Interrupts = .{ .objects = objects };
+    // A page that neither the driver nor the disk is given.
+    const ours = try pool.alloc(dma.page, .{}, .both);
+    @memset(ours.cpu, 0x5a);
+
+    var h: Host = .{
+        .dev = dev,
+        .vspace = vspace,
+        .config = config,
+        .found = found,
+        .irqs = &irqs,
+        .space = if (space) |*s| s else null,
+        .pool = &pool,
+        .ep = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+        .service = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+        .data = undefined,
+    };
+    h.data = try pool.alloc(msgs.data_len, .{ .space = h.space }, .both);
+
+    // The client's third request is the write.
+    var one = try h.start(3, ours.device);
+    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
+    var client: proc.Process = try .create(&spawner, .{ .image = client_image, .endpoint = h.ep, .badge = badge_client, .fault_badge = badge_client_fault, .priority = 90 });
+    var client_pages: [pagesFor(msgs.data_len)]Word = undefined;
+    try pool.share(h.data, &client.vspace, msgs.data, &client_pages);
+    try client.give(&spawner, h.service.any(), msgs.slot_disk, t.seL4_CapRights_new(1, 0, 0, 1), 0);
+    try client.start();
+
+    try hear(h.ep, badge_client, msgs.label_size);
+    expectStatus("a client asks for the size", caps.getMR(0), .ok);
+    expectEq("  sectors", caps.getMR(1), pattern.sectors);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, msgs.label_read);
+    expectStatus("it reads", caps.getMR(0), .ok);
+    expectEq("  sectors that are what the image has", caps.getMR(1), msgs.read_count);
+    caps.reply(caps.message(0, 0, 0));
+
+    // It writes, and its driver crashes. Nothing is printed before the disk has
+    // had time to do what it was told.
+    try hear(h.ep, badge_driver_fault, t.seL4_Fault_VMFault);
+    const addr = caps.getMR(t.seL4_VMFault_Addr);
+    pause(second / 4);
+    try h.stop(&one);
+    expectEq("its driver crashes, reading past its registers by", addr - msgs.common, 4096);
+    expectEq("  slots with what it had, still in use", one.slots, 0);
+    // Before the disk may be a bus master again: its next driver resets it too,
+    // but by then it is one.
+    const look = try Registers.map(dev, found.common, found.regions.common.len, 0x5000_1000_0000);
+    const common: *volatile virtio.Common = @ptrCast(@alignCast(look.data));
+    expectEq("  the disk's status, after its reset", common.device_status, 0);
+    try look.giveBack(dev);
+    expectEq("  the disk wrote to a page of ours, as it was told", @intFromBool(pattern.holds(ours.cpu[0..msgs.sector], 0)), @intFromBool(iommu == null));
+    const rest = ours.cpu[if (iommu == null) msgs.sector else 0..];
+    expectEq("  bytes of it that changed else", rest.len - std.mem.count(u8, @volatileCast(rest), "\x5a"), 0);
+
+    // Another one. The client waits for an answer nobody will give; started
+    // again, it asks again.
+    var two = try h.start(0, 0);
+    try client.tcb.@"resume"();
+    try hear(h.ep, badge_client, msgs.label_written);
+    expectStatus("with another driver, the client's write", caps.getMR(0), .ok);
+    expectStatus("  and it reads again", caps.getMR(1), .ok);
+    expectEq("  sectors that are what it wrote", caps.getMR(2), msgs.write_count);
+    expectEq("  sectors beside them, what the image has", caps.getMR(3), msgs.read_count - msgs.write_count);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, msgs.label_refused);
+    for ([_][]const u8{
+        "the last sector, to the end of the buffer",
+        "one more",
+        "writing behind the last",
+        "none",
+        "past the end of the buffer by a byte",
+        "  by a sector",
+        "so many that the length wraps",
+        "so far in the buffer that the sum wraps",
+        "something else",
+    }, [_]msgs.Status{ .ok, .outside_disk, .outside_disk, .outside_disk, .outside_buffer, .outside_buffer, .outside_buffer, .outside_buffer, .unsupported }, 0..) |what, want, i| expectStatus(what, caps.getMR(i), want);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, msgs.label_flushed);
+    expectStatus("a flush", caps.getMR(0), .ok);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, rt.process.exit_label);
+    try client.stop();
+    try h.stop(&two);
+    expectEq("the second driver stopped: slots with what it had", two.slots, 0);
+    expectEq("  pages of its own still in use", pool.range.used - pagesFor(msgs.data_len) - 1, 0);
+
+    try pool.unshare(&client_pages);
+    try pool.free(h.data);
+    try pool.free(ours);
+    if (space) |*s| try s.deinit();
+    pool.deinit();
+    expectEq("  registers someone still has", dev.pieces.countTaken(), 0);
+    if (iommu) |x| expectEq("  requester IDs still taken", x.ids.count(), 0);
 }
 
 /// Data to where the disk may not write. It is the memory that tells.
@@ -295,7 +624,10 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     const f = try findDisk(&config) orelse return error.NoDisk;
     var iommus: ?dma.Iommu = .init(&objects, bi);
     print("a virtio disk, {s} an IOMMU\n", .{if (iommus == null) "without" else "behind"});
-    try disk(&dev, &vspace, &config, f, if (iommus) |*x| x else null);
+    const iommu = if (iommus) |*x| x else null;
+    const found: Found = try .get(&dev, &config, f, iommu != null);
+    try disk(&dev, &vspace, &config, &found, iommu);
+    try processes(&dev, &vspace, &config, &found, iommu);
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {

@@ -100,7 +100,8 @@ pub fn Pieces(comptime Backend: type) type {
             while (bits < p.bits) {
                 const half = p.bits - 1;
                 const caps = try self.backend.split(p.cap, half);
-                const upper: u1 = cast(u1, paddr >> half & 1);
+                // Counted from the piece: its address may be no multiple of its size.
+                const upper: u1 = cast(u1, paddr - p.paddr >> half);
                 const other = upper ^ 1;
                 self.list[self.n] = .{ .cap = caps[other], .paddr = p.paddr + (@as(u64, other) << half), .bits = half };
                 self.n += 1;
@@ -281,6 +282,19 @@ test "device: frames in any order, each at its address, once" {
         try std.testing.expectError(error.Taken, p.take(0xb000_0000, large_bits));
         try std.testing.expectError(error.TooSmall, p.take(0x9220_0000, large_bits));
         try testWhole(&p, (1 << 30) + (1 << 17));
+    }
+}
+
+test "device: an untyped that is not a multiple of its size" {
+    // As the kernel gives them from 512 GiB up.
+    for ([_]u64{ 0x80_0000_0000, 0xc0_4000_0000, 0x4000_0000_0000, 0x407f_ffff_f000 }) |at| {
+        var sim: Sim = .{};
+        var list: [64]TestPieces.Piece = undefined;
+        var p: TestPieces = .{ .backend = .{ .sim = &sim }, .list = &list };
+        try testAdd(&p, 0x80_0000_0000, 46);
+        const f = try p.take(at, page_bits);
+        try std.testing.expectEqual(Sim.Obj{ .paddr = at, .bits = page_bits, .kind = .frame }, sim.objs[f]);
+        try testWhole(&p, 1 << 46);
     }
 }
 

@@ -1191,6 +1191,15 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         if (failures == failed) print("ZEL4-E1000E-OK\n", .{});
     } else print("no second e1000e for a process\n", .{});
 
+    // ---- frames from 512 GiB up ----
+    // There the kernel's untypeds are not multiples of their size, and the
+    // first one's address in the kernel is 0. Nothing is read or written.
+    for ([_]u64{ 0x80_0000_0000, 0x123_4567_8000 }) |at| {
+        const f = try dev.pieces.take(at, 12);
+        expectEq("frame high up at", try caps.X86_Page.from(f).getAddress(), at);
+        try dev.pieces.giveBack(at, 1 << 12);
+    }
+
     // ---- frames for one owner, from the top down and from the bottom up ----
     // In the registers of the last 32 buses, which nobody has mapped.
     const top_bus = window.last_bus & 0xe0;

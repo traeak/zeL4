@@ -2610,6 +2610,17 @@ PCI segment (reported), AML, and drivers.
   - Not tested: that the uncached attribute reaches the page table (QEMU's
     devices do not show it), and the kernel refusing the second of a split's
     two retypes, which should not happen.
+  - **Fixed 2026-12-23: device memory from 512 GiB up.** Both kernels give what
+    is above their window as untypeds that are multiples of their size by the
+    kernel's address, not by the physical one: the first starts at 512 GiB, is
+    64 TiB large, and has 0 for the kernel's address. Splitting it made zeL4's
+    kernel panic, because `createNewObjects` took the address as a pointer that
+    can't be null (upstream's C has no such check). And `device.zig` found the
+    half to keep from the address itself, not from where in the piece it is, so
+    the frame was at another address. M13 step 4 found both: with UEFI, QEMU's
+    `virtio-net-pci` has registers at 769 GiB. `user/devices` now takes two
+    frames up there, which panicked the kernel before, and a host test has such
+    an untyped.
 - Step 2, ACPI tables: `user/acpi/acpi.zig`, from the specifications.
   - The RSDP (its XSDT where it gives one, else the RSDT), a table's header,
     length and checksum, tables by index and by signature, MCFG, and MADT's

@@ -254,7 +254,7 @@ pub fn decodeUntypedInvocation(
 
     // Perform the retype.
     thread.setThreadState(ks.NODE_STATE().ksCurThread, st.ThreadState_Restart);
-    return invokeUntyped_Retype(slot, reset, @ptrFromInt(alignedFreeRef), newType, userObjSize, destCNode, nodeOffset, nodeWindow, deviceMemory);
+    return invokeUntyped_Retype(slot, reset, alignedFreeRef, newType, userObjSize, destCNode, nodeOffset, nodeWindow, deviceMemory);
 }
 
 fn resetUntypedCap(srcSlot: *cte_t) f.exception_t {
@@ -294,7 +294,7 @@ fn resetUntypedCap(srcSlot: *cte_t) f.exception_t {
 pub fn invokeUntyped_Retype(
     srcSlot: *cte_t,
     reset: bool,
-    retypeBase: *anyopaque,
+    retypeBase: t.pptr_t,
     newType: t.word_t,
     userSize: t.word_t,
     destCNode: [*]cte_t,
@@ -317,7 +317,7 @@ pub fn invokeUntyped_Retype(
     // memory. In the case where newType is seL4_CapTableObject, the size is
     // transformed by getObjectSize.
     const totalObjectSize = destLength << @intCast(objecttype.getObjectSize(newType, userSize));
-    const freeRef = @intFromPtr(retypeBase) +% totalObjectSize;
+    const freeRef = retypeBase +% totalObjectSize;
     srcSlot.cap = srcSlot.cap.untyped_cap_set_capFreeIndex(GET_FREE_INDEX(regionBase, freeRef));
 
     // Create new objects and caps.

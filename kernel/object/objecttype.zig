@@ -381,16 +381,16 @@ pub fn maskCapRights(cap_rights: shared.seL4_CapRights_t, cap: cap_t) cap_t {
     }
 }
 
-pub fn createObject(t_: t.word_t, regionBase: *anyopaque, userSize: t.word_t, deviceMemory: bool) cap_t {
+pub fn createObject(t_: t.word_t, regionBase: t.pptr_t, userSize: t.word_t, deviceMemory: bool) cap_t {
     // Handle architecture-specific objects.
     if (sel4.seL4_NonArchObjectTypeCount <= t_) {
-        return arch_ot.Arch_createObject(t_, @intFromPtr(regionBase), userSize, deviceMemory);
+        return arch_ot.Arch_createObject(t_, regionBase, userSize, deviceMemory);
     }
 
     // Create objects.
     switch (t_) {
         sel4.seL4_TCBObject => {
-            const tcb = st.TCB_PTR(@intFromPtr(regionBase) + st.TCB_OFFSET);
+            const tcb = st.TCB_PTR(regionBase + st.TCB_OFFSET);
 
             // Setup non-zero parts of the TCB.
             athread.Arch_initContext(&tcb.tcbArch.tcbContext);
@@ -409,18 +409,18 @@ pub fn createObject(t_: t.word_t, regionBase: *anyopaque, userSize: t.word_t, de
             return cap_t.thread_cap_new(st.TCB_REF(tcb));
         },
         sel4.seL4_EndpointObject => {
-            return cap_t.endpoint_cap_new(0, 1, 1, 1, 1, @intFromPtr(regionBase));
+            return cap_t.endpoint_cap_new(0, 1, 1, 1, 1, regionBase);
         },
         sel4.seL4_NotificationObject => {
-            return cap_t.notification_cap_new(0, 1, 1, @intFromPtr(regionBase));
+            return cap_t.notification_cap_new(0, 1, 1, regionBase);
         },
         sel4.seL4_CapTableObject => {
-            return cap_t.cnode_cap_new(userSize, 0, 0, @intFromPtr(regionBase));
+            return cap_t.cnode_cap_new(userSize, 0, 0, regionBase);
         },
         sel4.seL4_UntypedObject => {
             // No objects need to be created; instead, just insert caps into
             // the destination slots.
-            return cap_t.untyped_cap_new(0, @intFromBool(deviceMemory), userSize, @intFromPtr(regionBase));
+            return cap_t.untyped_cap_new(0, @intFromBool(deviceMemory), userSize, regionBase);
         },
         else => @panic("Invalid object type"),
     }
@@ -432,7 +432,7 @@ pub fn createNewObjects(
     destCNode: [*]cte_t,
     destOffset: t.word_t,
     destLength: t.word_t,
-    regionBase: *anyopaque,
+    regionBase: t.pptr_t,
     userSize: t.word_t,
     deviceMemory: bool,
 ) void {
@@ -440,11 +440,11 @@ pub fn createNewObjects(
     const objectSize = getObjectSize(t_, userSize);
 
     // Create the objects.
-    const nextFreeArea = @intFromPtr(regionBase);
+    const nextFreeArea = regionBase;
     var i: t.word_t = 0;
     while (i < destLength) : (i += 1) {
         // Create the object.
-        const cap = createObject(t_, @ptrFromInt(nextFreeArea + (i << @intCast(objectSize))), userSize, deviceMemory);
+        const cap = createObject(t_, nextFreeArea + (i << @intCast(objectSize)), userSize, deviceMemory);
 
         // Insert the cap into the user's cspace.
         cnode.insertNewCap(parent, &destCNode[destOffset + i], cap);

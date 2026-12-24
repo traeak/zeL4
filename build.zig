@@ -428,7 +428,7 @@ pub fn build(b: *std.Build) void {
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.dma.?, &.{"ZEL4-DMA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices)));
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ edu_devices ++ msix_devices)));
         // One edu behind a PCI bridge, whose DMA comes from another address (M13).
-        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ pci_devices)));
+        for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-RESET-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(.{ "-device", "intel-iommu,intremap=off" } ++ pci_devices)));
         for (cpus) |cpu| test_ref_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, ref_iommu_kernel32, iommu.hda.?, &.{"ZEL4-HDA-OK"}, &(.{ "-device", "intel-iommu,intremap=off" } ++ hda_devices)));
     }
 
@@ -946,7 +946,7 @@ pub fn build(b: *std.Build) void {
         // M13: DMA memory. Not compared with intel-iommu: the IOMMU is one more
         // PCI function, and QEMU's reports leave a bridge's bus out.
         test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(edu_devices ++ msix_devices ++ amd_iommu_args[0..2].*)));
-        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(pci_devices ++ amd_iommu_args[0..2].*)));
+        test_amd_iommu.dependOn(qemuCheck(b, qemu_check, cpu, kvm, kernel_iommu32, iommu.devices, &.{ "ZEL4-DEVICES-OK", "ZEL4-RESET-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" }, &(pci_devices ++ amd_iommu_args[0..2].*)));
     }
 
     // M8: checks that the SMP reference fails, on zeL4 alone (PLAN.md, M8
@@ -1253,7 +1253,7 @@ pub fn build(b: *std.Build) void {
     const test_pci = b.step("test-pci", "Compare the PCI functions user/devices lists with QEMU's, on both kernels (M11)");
     for ([_]struct { name: []const u8, args: []const []const u8, least: []const u8, markers: []const []const u8 }{
         .{ .name = "plain", .args = &.{}, .least = "5", .markers = &.{} },
-        .{ .name = "bridges", .args = &pci_devices, .least = "17", .markers = &.{ "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" } },
+        .{ .name = "bridges", .args = &pci_devices, .least = "17", .markers = &.{ "ZEL4-RESET-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK" } },
     }) |c| {
         const end_marker = "Kernel entry via";
         var logs: [2]std.Build.LazyPath = undefined;
@@ -1341,7 +1341,7 @@ pub fn build(b: *std.Build) void {
         grub_pci.qemu_extra = &pci_devices;
         var logs: [2]std.Build.LazyPath = undefined;
         for ([_]bool{ true, false }, [_][]const u8{ "ref", "zel4" }, 0..) |is_ref, kind, i| {
-            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK", end_marker }, .{
+            const r = grubRun(b, qemu_check, grub_pci, is_ref, qemu_cpu, kvm, up.devices.getEmittedBin(), null, up.devices.name, &.{ "ZEL4-DEVICES-OK", "ZEL4-RESET-OK", "ZEL4-EDU-OK", "ZEL4-MSI-OK", "ZEL4-DMAMEM-OK", "ZEL4-MSIX-OK", "ZEL4-E1000E-OK", end_marker }, .{
                 .name = b.fmt("grub-pci-{s}.log", .{kind}),
                 .linger_ms = "500",
                 .monitor_name = b.fmt("grub-pci-{s}.monitor", .{kind}),

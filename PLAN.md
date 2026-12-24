@@ -3048,7 +3048,7 @@ Not in M13, and what is still open with an IOMMU in use:
   the two are put together. That is kernel work for a milestone of its own.
 - 2 MiB mappings for devices, and DMA into memory a program already has.
 
-*Status: steps 1 to 3 done (2026-12-23).*
+*Status: done (2026-12-23).*
 - Step 1, DMA memory without an IOMMU: `user/dma`.
   - `Pool` is one untyped made into frames in order, and nothing else is made
     from it. So page n is n pages after the first, and a buffer is in one piece
@@ -3120,6 +3120,35 @@ Not in M13, and what is still open with an IOMMU in use:
   - Planted, 9 bugs, all caught, 5 of them only with an IOMMU.
   - Not tested: two devices with one ID, handed to two owners. The second is
     refused, because a second `Space` for an ID is (step 2).
+- Step 4, taking it back: `Pool.takeBack`, and `pci.Bus.reset`.
+  - Buffers behind an IOMMU are free at once. Without one `takeBack` answers
+    false and they stay taken, until the caller says that the device was reset.
+    The caller's word is all there is: nothing can check it.
+  - Not every device keeps to that. QEMU's `virtio-gpu` translates the addresses of
+    memory once, when it is attached, and read it after it had been unmapped (tried
+    for M15). Such a device has to be reset first, with an IOMMU too.
+  - **Holding them back is needed.** The test stops the child with a transfer to
+    its buffer under way and makes the device a bus master again before the
+    transfer ends. Without an IOMMU the bytes do arrive in the old buffer.
+    With one they don't, and in both cases the next owner's memory is unchanged.
+  - `Bus.reset` is the function level reset of PCI Express. It wipes the
+    function's registers, so the BARs, the ROM's address, the interrupt line, the
+    cache line size and the PCI Express controls are put back. The function is
+    then no bus master, and MSI and MSI-X are off. What was set in the extended
+    capabilities (error reporting, access control) is not put back.
+  - It answers false for a function that has no such reset, like `edu`, and for
+    bridges. The similar reset of conventional PCI (the "advanced features"
+    capability) is not done, nor resetting everything behind a bridge.
+  - `user/devices` resets QEMU's `virtio-net-pci`, and no other device: on a
+    real machine it resets nothing. ZEL4-RESET-OK is required where there is one.
+  - `user/devices`, so the stick's entry too, prints which IOMMU the firmware
+    reports, whether the kernel uses one, and the ID a function does DMA under if
+    it is not its own.
+  - The test's own slots overlapped the 64 that two of its checks borrow. It
+    went unnoticed until step 4 used enough of them.
+  - Planted, 21 bugs: 13 for the host tests and 8 for the root task, all caught.
+  - Not tested: a reset on a real device, and one that takes longer than 100 ms
+    or has reads under way (host tests only).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

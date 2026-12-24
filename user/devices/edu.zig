@@ -13,7 +13,7 @@
 // write behind the second and to the parent's memory, which only an IOMMU
 // keeps it from. Last it starts a transfer and reads past the
 // registers, a fault its parent gets, which then takes the device back (M12
-// step 4).
+// step 4), and the buffer that transfer goes to (M13 step 4).
 //
 // The registers are from QEMU's docs/specs/edu.rst.
 
@@ -149,7 +149,9 @@ pub fn main(memory: Word) void {
     interrupt.signal();
     call(msgs.label_signalled, &.{interrupt.poll()});
 
-    // This is as far as it gets: its parent stops it here, and the device.
+    // This is as far as it gets: its parent stops it here, and the device,
+    // and gives the buffer the device is about to write to someone else.
+    reg(u64, dma_destination).* = in_address;
     reg(u64, dma_command).* = dma_start | dma_to_memory | dma_interrupt_when_done;
     _ = reg(u32, msgs.registers_len).*;
 }

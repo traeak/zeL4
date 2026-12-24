@@ -477,8 +477,9 @@ pub fn Bus(comptime Config: type) type {
         /// it wrote before has arrived, and its interrupts and memory can be
         /// given to others.
         ///
-        /// The device itself goes on with what it was told to do: its next
-        /// driver has to reset it before it may be a bus master again.
+        /// The device itself goes on with what it was told to do: it has to be
+        /// reset, here or by its next driver, before it may be a bus master
+        /// again.
         pub fn stop(config: *Config, f: Function, x: ?struct { Msix, MsixTable }) (Config.Error || CapError || MsiError)!void {
             // First of all, so that whatever it raises from now on is lost and
             // does not wait behind a mask.
@@ -493,6 +494,63 @@ pub fn Bus(comptime Config: type) type {
             }
             if (try msi(config, f)) |m| try disableMsi(config, f, m);
         }
+
+        /// Reset the function by itself (a function level reset), so that it
+        /// forgets what it was told, addresses in memory too. False if it
+        /// can't do that, and then nothing was done. Nobody may be using it.
+        /// `wait` has fn ms(n), which returns after n milliseconds; this
+        /// takes 100 or more.
+        ///
+        /// Afterwards it is where it was (its BARs and what the firmware set
+        /// for its link), but no bus master, and MSI and MSI-X are off. What
+        /// was set in the extended capabilities is lost.
+        pub fn reset(config: *Config, f: Function, wait: anytype) (Config.Error || CapError || error{ BadExpress, NotBack })!bool {
+            if (f.header_type != 0) return false;
+            const at: u12 = try findCapability(config, f, cap.pci_express) orelse return false;
+            const wide = 2 <= try config.read(u16, f.address, at + 2) & 0xf;
+            if (reg.extended_capabilities < at + @as(u12, if (wide) 0x2c else 0x14)) return error.BadExpress;
+            if (try config.read(u32, f.address, at + 4) & 1 << 28 == 0) return false;
+
+            const old = try setCommand(config, f, command.no_pin, command.bus_master);
+            // Reads of its own that were not answered yet: an answer that
+            // comes after the reset could be taken for another's. One that
+            // never comes must not keep us.
+            for (0..100) |_| {
+                if (try config.read(u16, f.address, at + 0xa) & 1 << 5 == 0) break;
+                wait.ms(1);
+            }
+            // The cache line size and the latency timer, the BARs, the
+            // ROM's, and the interrupt line. The byte after those two is not
+            // to be written, and the next can start a self-test.
+            var saved: [7]u32 = undefined;
+            for (&saved, saved_words) |*s, r| s.* = try config.read(u32, f.address, r);
+            const sizes = try config.read(u16, f.address, 0x0c);
+            const line = try config.read(u8, f.address, 0x3c);
+            const control = try config.read(u16, f.address, at + 8);
+            const link = try config.read(u16, f.address, at + 0x10);
+            const control_2 = if (wide) try config.read(u16, f.address, at + 0x28) else 0;
+
+            try config.write(u16, f.address, at + 8, control | 1 << 15);
+            wait.ms(100);
+            // It may take longer, and then does not answer, or as vendor 1.
+            for (0..1000) |_| {
+                const vendor = try config.read(u16, f.address, reg.id);
+                if (vendor != 0xffff and vendor != 1) break;
+                wait.ms(1);
+            } else return error.NotBack;
+
+            for (saved, saved_words) |s, r| try config.write(u32, f.address, r, s);
+            try config.write(u16, f.address, 0x0c, sizes);
+            try config.write(u8, f.address, 0x3c, line);
+            try config.write(u16, f.address, at + 8, control);
+            try config.write(u16, f.address, at + 0x10, link);
+            if (wide) try config.write(u16, f.address, at + 0x28, control_2);
+            // Last: from here on it answers at its BARs.
+            try config.write(u16, f.address, reg.command, old);
+            return true;
+        }
+
+        const saved_words = [7]u12{ 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30 };
 
         /// The function's MSI capability, or null.
         pub fn msi(config: *Config, f: Function) (Config.Error || CapError || MsiError)!?Msi {

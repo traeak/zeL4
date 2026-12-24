@@ -31,6 +31,13 @@ const Machine = struct {
         msi: ?u8 = null,
         /// The same for MSI-X.
         msix: ?u8 = null,
+        /// Where the PCI Express capability of one that can be reset is.
+        express: ?u8 = null,
+        /// How often it was, and for how many more reads it does not answer.
+        resets: usize = 0,
+        away: usize = 0,
+        /// For how many it says so.
+        busy: usize = 0,
 
         fn set(d: *Device, comptime T: type, r: u12, v: T) void {
             std.mem.writeInt(T, d.regs[r..][0..@sizeOf(T)], v, .little);
@@ -49,12 +56,35 @@ const Machine = struct {
         m.reads += 1;
         if (m.broken_bus == a.bus) return error.Broken;
         const d = m.find(a) orelse return std.math.maxInt(T);
+        if (d.away != 0) {
+            d.away -= 1;
+            return std.math.maxInt(T);
+        }
+        if (d.express) |at| if (r == at + 0xa and d.busy != 0) {
+            d.busy -= 1;
+            return 0x20;
+        };
         return d.get(T, r);
     }
 
     pub fn write(m: *Machine, comptime T: type, a: Address, r: u12, v: T) Error!void {
         const d = m.find(a) orelse return;
         if (T == u16 and r == 4) return d.set(u16, r, v);
+        if (d.express) |at| {
+            // Decoding, or a bus master: too early, or too late.
+            if (d.get(u16, 4) & 4 != 0) m.bad_writes += 1;
+            if (r == at + 8 and T == u16 and v & 1 << 15 != 0) {
+                d.resets += 1;
+                for ([_]u12{ 4, 0xc, at + 8, at + 0x10, at + 0x28 }) |x| d.set(u16, x, 0);
+                for (0x10..0x28) |x| d.regs[x] = 0;
+                d.set(u32, 0x30, 0);
+                d.regs[0x3c] = 0;
+                d.away = 3;
+                return;
+            }
+            if (T == u16 and (r == 0xc or r == at + 8 or r == at + 0x10 or r == at + 0x28)) return d.set(u16, r, v);
+            if (T == u8 and r == 0x3c or T == u32 and r == 0x30) return d.set(T, r, v);
+        }
         if (m.stopping and d.get(u16, 4) & 4 != 0) m.bad_writes += 1;
         if (d.msi) |at| if (at + 2 <= r and r + @sizeOf(T) <= @as(u12, at) + 0x14) {
             const control = d.get(u16, at + 2);
@@ -689,6 +719,76 @@ test "pci: a function that is stopped" {
     try testing.expectError(error.BadPointer, Bus.stop(&m, f, null));
     try testing.expectEqual(@as(u16, 0x0402), d.get(u16, 4));
     try testing.expectEqual(@as(usize, 0), m.bad_writes);
+}
+
+test "pci: a function that is reset" {
+    const Clock = struct {
+        now: usize = 0,
+        pub fn ms(c: *@This(), n: usize) void {
+            c.now += n;
+        }
+    };
+    for ([_]u16{ 1, 2 }) |version| {
+        var devices = [_]Machine.Device{express(device(0, 3, 0, 0x1111_1234, 0), 0)};
+        const d = &devices[0];
+        d.set(u16, 0x42, version);
+        d.set(u32, 0x44, 1 << 28);
+        d.set(u16, 0x4, 0x0107);
+        d.set(u32, 0xc, 0x0000_4010);
+        d.masks = .{ 0xffff_0000, 0, 0xffff_f000, 0xffff_ffff, 0, 0xffff_ffe0 };
+        for ([_]u32{ 0xfe00_0000, 0, 0x1000_0000, 0x12, 0, 0xd040 }, 0..) |v, i| d.set(u32, @intCast(0x10 + 4 * i), v);
+        d.set(u32, 0x30, 0xfd00_0001);
+        d.set(u32, 0x3c, 0x0000_010b);
+        d.set(u16, 0x48, 0x2810);
+        d.set(u16, 0x50, 0x0043);
+        d.set(u16, 0x68, 0x0009);
+        const before = d.regs;
+        d.express = 0x40;
+        d.busy = 4;
+        var m: Machine = .{ .devices = &devices };
+        var w: Bus.Walk = .init(&m);
+        const f = (try w.next()).?;
+        var clock: Clock = .{};
+        try testing.expectEqual(true, try Bus.reset(&m, f, &clock));
+        try testing.expectEqual(@as(usize, 1), d.resets);
+        try testing.expectEqual(@as(usize, 4 + 100 + 3), clock.now);
+        // As it was, but for the bus master and the pin. Version 1 has no
+        // second control register, so what is there is not ours.
+        var want: Machine.Device = .{ .at = d.at, .regs = before };
+        want.set(u16, 4, 0x0503);
+        if (version == 1) want.set(u16, 0x68, 0);
+        try testing.expectEqualSlices(u8, &want.regs, &d.regs);
+        try testing.expectEqual(@as(usize, 0), m.bad_writes);
+
+        // One whose reads are never answered is reset all the same.
+        d.busy = 1000;
+        clock.now = 0;
+        try testing.expectEqual(true, try Bus.reset(&m, f, &clock));
+        try testing.expectEqual(@as(usize, 100 + 100 + 3), clock.now);
+        // One that does not come back is no bus master at least.
+        d.busy = 0;
+        d.set(u16, 4, 7);
+        d.express = null;
+        d.set(u32, 0, 0x1111_ffff);
+        try testing.expectError(error.NotBack, Bus.reset(&m, f, &clock));
+        try testing.expectEqual(@as(u16, 0x0403), d.get(u16, 4));
+        // Those that can't be, and are left as they are.
+        d.set(u16, 4, 7);
+        d.set(u32, 0x44, 0);
+        try testing.expectEqual(false, try Bus.reset(&m, f, &clock));
+        d.set(u32, 0x44, 1 << 28);
+        var g = f;
+        g.header_type = 1;
+        try testing.expectEqual(false, try Bus.reset(&m, g, &clock));
+        d.regs[0x40] = 0x09;
+        try testing.expectEqual(false, try Bus.reset(&m, f, &clock));
+        // A capability that runs into the extended ones.
+        d.regs[0x34] = 0xf0;
+        d.set(u16, 0xf0, 0x10);
+        d.set(u16, 0xf2, version);
+        try testing.expectError(error.BadExpress, Bus.reset(&m, f, &clock));
+        try testing.expectEqual(@as(u16, 7), d.get(u16, 4));
+    }
 }
 
 test "pci: an MSI-X table" {

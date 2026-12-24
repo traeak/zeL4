@@ -138,6 +138,22 @@ pub const Pool = struct {
         p.range.free(b.first, b.cpu.len);
     }
 
+    /// Take back all buffers of someone who is gone, from one device that has
+    /// been stopped (pci.Bus.stop). With a Space they are free from now on,
+    /// unless the device keeps translations, as QEMU's virtio-gpu does for
+    /// memory attached to it: such a one has to be reset with a Space too.
+    /// Without one the device still has their addresses, and goes on there as
+    /// soon as it is a bus master again. So they stay taken until it was
+    /// reset, by pci.Bus.reset or by its next driver: false until then, and
+    /// the caller asks again.
+    pub fn takeBack(p: *Pool, buffers: []const Buffer, was_reset: bool) Error!bool {
+        if (!was_reset) for (buffers) |b| {
+            if (b.space == null) return false;
+        };
+        for (buffers) |b| try p.free(b);
+        return true;
+    }
+
     /// Map a buffer into another address space too, a process's, at vaddr.
     /// The process gets no cap of it. The caller provides a word for each
     /// page, and gives them to unshare before the buffer is given back.

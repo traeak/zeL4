@@ -28,12 +28,15 @@
 //   Step 2, with one: the same by I/O addresses, and what it must not reach.
 //   Step 3, for a process: `edu`'s child gets buffers and has the device copy
 //   between them. The second `edu` goes to a child too, before the rest.
+//   Step 4, taking it back: that child is stopped with a transfer to its
+//   buffer under way, and somebody else gets memory. A device is reset.
 //
 // Physical addresses are printed: the machine decides them, not the kernel.
 // DMA buffers' are not: the kernel decides those.
 // Marker ZEL4-DEVICES-OK, ZEL4-EDU-OK if there was an `edu`, and ZEL4-MSI-OK
 // if there was another, and ZEL4-MSIX-OK if there was an `e1000e`, and
-// ZEL4-E1000E-OK if there was another.
+// ZEL4-E1000E-OK if there was another, and ZEL4-RESET-OK if there was a
+// `virtio-net-pci`.
 //
 // Built with `paged`, for a real machine's screen, it waits after each
 // page of output, for a photograph.
@@ -111,7 +114,9 @@ fn expectErr(what: []const u8, got: anytype, want: anyerror) void {
 
 const root: caps.CNode = .from(t.seL4_CapInitThreadCNode);
 
-var slot_bits: [64]u64 = undefined; // 4096 slots from 0x1000
+// 3968 slots from 0x1000. The 64 from few_slots on are for tests that run out.
+var slot_bits: [62]u64 = undefined;
+const few_slots = 0x1f80;
 var entries: [64]mem.Objects.Entry = undefined;
 var pieces: [1024]mem.Device.Pieces.Piece = undefined;
 
@@ -166,6 +171,11 @@ fn listAcpi(dev: *mem.Device, rsdp: []const u8) !acpi.Ecam {
     };
     print("processors: {d}\n", .{cpus});
     if (cpus == 0) fail("none", .{});
+
+    // What the firmware says; whether the kernel uses one is another matter.
+    const vtd = try tables.find("DMAR") != null;
+    const amd_vi = try tables.find("IVRS") != null;
+    print("IOMMU, by the firmware: {s}\n", .{if (vtd) "VT-d" else if (amd_vi) "AMD-Vi" else "none"});
 
     const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
     var found: ?acpi.Ecam = null;
@@ -345,7 +355,7 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
     // Out of slots in the middle: what was made stays usable.
     {
         var few_bits = [_]u64{0};
-        var few: mem.Slots = .init(0x1f80, &few_bits);
+        var few: mem.Slots = .init(few_slots, &few_bits);
         for (0..63) |_| _ = few.alloc();
         var tight = vspace.objects.*;
         tight.slots = &few;
@@ -357,8 +367,8 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
         var small_frames: [4]Word = undefined;
         expectErr("a pool with one slot", dma.Pool.init(&tight_vspace, 14, beside, &small_bits, &small_frames), error.OutOfSlots);
         expectEq("  slots it left used", few.used, 63);
-        few.free(0x1f80);
-        few.free(0x1f81);
+        few.free(few_slots);
+        few.free(few_slots + 1);
         var small: dma.Pool = try .init(&tight_vspace, 14, beside, &small_bits, &small_frames);
         expectErr("three pages with a slot for the second", small.alloc(3 * dma.page, .{}, .both), error.OutOfSlots);
         expectEq("  pages it left in use", small.range.used, 0);
@@ -588,8 +598,8 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     try next(ep, 1, msgs.label_signalled);
     expectEq("  the child cannot signal it itself", caps.getMR(0), 0);
 
-    // It starts the transfer once more, and is stopped by a fault. Nothing
-    // may be printed before the device is stopped too: that takes time.
+    // It starts one more, to its second buffer, and is stopped by a fault.
+    // Nothing may be printed before the transfer is over: that takes time.
     word.* = pattern;
     const start = rdtsc();
     caps.reply(caps.message(0, 0, 0));
@@ -597,29 +607,99 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     const addr = caps.getMR(t.seL4_VMFault_Addr);
     const fsr = caps.getMR(t.seL4_VMFault_FSR);
     const stopped = try takeBack(dev, config, irqs, &p, .{ .function = edu.function, .address = edu.bar.address, .len = edu.bar.size, .notification = n, .interrupts = &.{i} });
+    const command = try Bus.setCommand(config, edu.function, 0, 0);
+    // Its buffers: out of the device's reach, then out of the child's.
+    const last = slotsHeld(vspace, &p);
+    const buffers = [_]dma.Buffer{ out, in };
+    const free = try pool.takeBack(&buffers, false);
+    try pool.unshare(&out_shared);
+    try pool.unshare(&in_shared);
+    if (space) |*s| try s.deinit();
+    // Somebody else gets as much, and the device is a bus master before
+    // anyone has reset it, with the transfer to do yet.
+    const next_owner = try pool.alloc(2 * in_pages * dma.page, .{}, .both);
+    @memset(next_owner.cpu, 0x5a);
+    _ = try Bus.setCommand(config, edu.function, pci.command.bus_master, 0);
+    const again = rdtsc();
+    // These stay mapped.
+    const unmapped = slotsHeld(vspace, &p);
     const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+    const regs_slots = slotsHeld(vspace, &p) - unmapped;
+    pause(second / 5);
+    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
     expectEq("  a fault, reading past the registers, at", addr, msgs.registers + msgs.registers_len);
     expectEq("  its fsr (read, not present)", fsr, 4);
-    expectEq("taken back, edu's command register", try Bus.setCommand(config, edu.function, 0, 0) & 7, pci.command.memory);
+    expectEq("taken back, edu's command register", command & 7, pci.command.memory);
     // The transfer takes 100 ms from when the child started it.
     expectEq("  it was stopped with the transfer under way", @intFromBool(stopped - start < 90 * (second / 1000)), 1);
-    pause(second / 5);
+    expectEq("  and a bus master again before its end", @intFromBool(again - start < 90 * (second / 1000)), 1);
     expectEq("  its registers are ours: the transfer is over", reg32At(regs, edu_dma_command).* & 1, 0);
     expectEq("  the device's reason", reg32At(regs, edu_interrupt_status).*, 0x100);
     expectEq("  and there is still", word.*, pattern);
     reg32At(regs, edu_acknowledge).* = 0xffff_ffff;
 
-    // The device is no bus master any more, and its transfer is over.
-    const last = slotsHeld(vspace, &p);
-    try pool.unshare(&out_shared);
-    try pool.unshare(&in_shared);
-    try pool.free(out);
-    try pool.free(in);
+    // Without an IOMMU the child's pages are not to be had yet, and the
+    // device did write there.
+    expectEq("  the child's buffers are free at once", @intFromBool(free), @intFromBool(iommu != null));
+    expectEq("  the next owner has their pages", @intFromBool(next_owner.first == out.first), @intFromBool(iommu != null));
+    expectEq("  the next owner's bytes that changed", next_owner.cpu.len - countOf(next_owner.cpu, 0x5a), 0);
+    if (!free) {
+        var wrote: usize = 0;
+        for (in.cpu[0..8], 0..) |x, k| wrote += @intFromBool(x == byteAt(msgs.copy_at + k));
+        expectEq("  bytes the device wrote to the child's old buffer", wrote, 8);
+        // It has nothing left to do, which is as good as a reset.
+        expectEq("  after a reset they are free", @intFromBool(try pool.takeBack(&buffers, true)), 1);
+    }
+    try pool.free(next_owner);
+    const cleared = try pool.alloc(2 * in_pages * dma.page, .{}, .both);
+    expectEq("  their pages again", cleared.first, out.first);
+    expectEq("  with nothing in them: zeros", countOf(cleared.cpu, 0), cleared.cpu.len);
+    try pool.free(cleared);
     try pool.free(ours);
-    if (space) |*s| try s.deinit();
+    expectEq("  pages still in use", pool.range.used, 0);
     pool.deinit();
-    expectEq("  slots its buffers held, still held", held - (last - slotsHeld(vspace, &p)), 0);
+    expectEq("  slots its buffers held, still held", held + slotsHeld(vspace, &p) - regs_slots - last, 0);
+    if (iommu) |x| expectEq("  requester IDs still taken", x.ids.count(), 0);
     try objects.free(target);
+}
+
+const Clock = struct {
+    pub fn ms(_: Clock, n: u64) void {
+        pause(n * (second / 1000));
+    }
+};
+
+/// Reset QEMU's network card by itself. No other machine's: whoever has a
+/// device must know that it is reset.
+fn resetFunction(dev: *mem.Device, config: *Ecam, f: pci.Function, edu: Edu) !void {
+    const Bus = pci.Bus(Ecam);
+    const a = f.address;
+    print("reset of {x:0>2}:{x:0>2}.{d}\n", .{ a.bus, a.dev, a.func });
+    var room: [6]pci.Bar = undefined;
+    const bars = try Bus.bars(config, f, &room);
+    // Virtio's common registers, of which one says how far a driver is.
+    const place: pci.Msix.Place = blk: {
+        var it = try Bus.capabilities(config, f);
+        while (try it.next()) |c| {
+            if (c.id != 0x09 or try config.read(u8, a, @as(u12, c.at) + 3) != 1) continue;
+            break :blk .{ .bar = @intCast(try config.read(u8, a, @as(u12, c.at) + 4)), .offset = try config.read(u32, a, @as(u12, c.at) + 8) };
+        }
+        return error.NoRegisters;
+    };
+    const status = (try dev.map(placeOf(bars, place), 0x38, t.seL4_AllRights, t.seL4_X86_Uncacheable)) + 0x14;
+    status[0] = 0;
+    status[0] = 1;
+    expectEq("  a driver is there", status[0], 1);
+    _ = try Bus.setCommand(config, f, pci.command.memory | pci.command.bus_master, 0);
+    expectEq("  reset", @intFromBool(try Bus.reset(config, f, Clock{})), 1);
+    expectEq("  its command register", try Bus.setCommand(config, f, 0, 0) & 6, pci.command.memory);
+    var room_2: [6]pci.Bar = undefined;
+    const after = try Bus.bars(config, f, &room_2);
+    var same: usize = 0;
+    for (bars, after) |x, y| same += @intFromBool(std.meta.eql(x, y));
+    expectEq("  BARs as before", same, bars.len);
+    expectEq("  no driver is there", status[0], 0);
+    expectEq("edu can't be reset by itself", @intFromBool(try Bus.reset(config, edu.function, Clock{})), 0);
 }
 
 /// Slots in use, but for the paging structures of our address space and a
@@ -978,7 +1058,7 @@ fn next(ep: caps.Endpoint, badge: Word, label: Word) !void {
     return error.WrongMessage;
 }
 
-const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null, e1000e: ?pci.Function = null, second_e1000e: ?pci.Function = null };
+const Listed = struct { functions: usize = 0, last_bus: u8 = 0, edu: ?Edu = null, second_edu: ?Edu = null, e1000e: ?pci.Function = null, second_e1000e: ?pci.Function = null, virtio_net: ?pci.Function = null };
 
 /// List the PCI functions.
 fn listPci(config: *Ecam) !Listed {
@@ -998,8 +1078,11 @@ fn listPci(config: *Ecam) !Listed {
         if (f.vendor == 0x8086 and f.device == 0x10d3) {
             if (found.e1000e == null) found.e1000e = f else if (found.second_e1000e == null) found.second_e1000e = f;
         }
+        if (f.vendor == 0x1af4 and f.device == 0x1041 and found.virtio_net == null) found.virtio_net = f;
         const a = f.address;
         print("{x:0>2}:{x:0>2}.{d} {x:0>4}:{x:0>4} class {x:0>6} revision {x:0>2}\n", .{ a.bus, a.dev, a.func, f.vendor, f.device, f.class, f.revision });
+        const r = f.requester;
+        if (!std.meta.eql(r, a)) print("  does DMA as {x:0>2}:{x:0>2}.{d}\n", .{ r.bus, r.dev, r.func });
         if (f.bridge) |b| print("  bridge to buses {d} to {d}{s}\n", .{ b.secondary, b.subordinate, if (b.followed) "" else ", not followed" });
         if (bars) |list| {
             for (list) |b| print("  BAR {d}: {s}{s} at 0x{x}, size 0x{x}\n", .{
@@ -1152,6 +1235,12 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     expectEq("of them the same by the ports", try compareWithPorts(&config, ports), found.functions);
 
     var iommus: ?dma.Iommu = .init(&objects, bi);
+    print("the kernel {s} an IOMMU\n", .{if (iommus == null) "does not use" else "uses"});
+    if (found.virtio_net) |f| if (found.edu) |edu| {
+        const failed = failures;
+        try resetFunction(&dev, &config, f, edu);
+        if (failures == failed) print("ZEL4-RESET-OK\n", .{});
+    };
 
     // ---- a device for a process ----
     var irqs: irq.Interrupts = .{ .objects = &objects };
@@ -1234,7 +1323,7 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     // ---- out of slots in the middle of a split ----
     {
         var bits = [_]u64{0};
-        var few: mem.Slots = .init(0x1f80, &bits);
+        var few: mem.Slots = .init(few_slots, &bits);
         // Three left: one split, and half of the next.
         for (0..61) |_| _ = few.alloc();
         var tight: mem.Objects = .{ .cnode = root, .slots = &few, .untypeds = &.{} };

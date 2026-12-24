@@ -791,6 +791,60 @@ pub fn build(b: *std.Build) void {
         };
     }
 
+    // M14: user/net on two of QEMU's e1000e, on one hub with nobody else.
+    const test_net = b.step("test-net", "Two network cards' drivers (user/net) on QEMU's e1000e, on both kernels in each configuration (M14)");
+    {
+        const NetCase = struct {
+            name: []const u8,
+            task: *std.Build.Step.Compile,
+            /// Null: only zeL4 runs it.
+            ref: ?std.Build.LazyPath,
+            zel4: std.Build.LazyPath,
+            args: []const []const u8 = &.{},
+        };
+        const halt = "Kernel entry via";
+        for ([_]NetCase{
+            .{ .name = "plain", .task = up.net, .ref = ref_kernel32, .zel4 = kernel32 },
+            .{ .name = "skim", .task = up.net, .ref = ref_skim_kernel32, .zel4 = kernel_skim32 },
+            .{ .name = "smp", .task = smp.net, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" } },
+            .{ .name = "no-iommu", .task = iommu.net, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
+            .{ .name = "vtd", .task = iommu.net, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" } },
+            .{ .name = "amd", .task = iommu.net, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" } },
+        }) |c| for (cpus) |cpu| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
+                const k = maybe orelse continue;
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("net {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
+                run.addArgs(&.{ "--expect", "ZEL4-NET-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("net-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(cpu, kvm));
+                run.addArgs(c.args);
+                run.addArgs(&.{
+                    "-netdev", "hubport,id=h0,hubid=0",
+                    "-netdev", "hubport,id=h1,hubid=0",
+                    "-device", "e1000e,netdev=h0,mac=52:54:00:00:00:0a,addr=5.0,romfile=",
+                    "-device", "e1000e,netdev=h1,mac=52:54:00:00:00:0b,addr=6.0,romfile=",
+                });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+                test_net.dependOn(&run.step);
+            }
+            if (c.ref == null) continue;
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff net {s} {s}", .{ c.name, cpu }));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_net.dependOn(&diff.step);
+        };
+    }
+
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
     {
         const dmar = b.addExecutable(.{
@@ -2303,6 +2357,13 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig" }) |path| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = host,
+            .optimize = optimize,
+        }) })).step);
+    }
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2451,6 +2512,8 @@ const Configured = struct {
     devices_paged: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
+    /// M14: the root task with a driver for each of two network cards.
+    net: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2697,6 +2760,17 @@ fn configure(
         if (std.mem.eql(u8, name, "nvme_driver")) child.root_module.addImport("nvme", nvme_module);
         disk_task.root_module.addAnonymousImport(b.fmt("disk_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
     }
+    // net: M14, a network card's driver. For QEMU only, as disk.
+    const net_task = userImage(b, b.fmt("net-roottask{s}", .{suffix}), "user/net/main.zig", user_target, optimize);
+    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| net_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    const e1000e_module = b.createModule(.{ .root_source_file = b.path("user/e1000e/e1000e.zig") });
+    net_task.root_module.addImport("e1000e", e1000e_module);
+    const net_driver = userImage(b, b.fmt("net-driver{s}", .{suffix}), "user/net/driver.zig", user_target, optimize);
+    net_driver.root_module.strip = true;
+    net_driver.root_module.addImport("sel4", libsel4.sel4);
+    net_driver.root_module.addImport("rt", rt_module);
+    net_driver.root_module.addImport("e1000e", e1000e_module);
+    net_task.root_module.addAnonymousImport("net_driver_elf", .{ .root_source_file = net_driver.getEmittedBin() });
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -2769,6 +2843,7 @@ fn configure(
         .devices = devices_task,
         .devices_paged = devices_paged,
         .disk = disk_task,
+        .net = net_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,

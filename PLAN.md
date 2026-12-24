@@ -3243,7 +3243,7 @@ What to watch for:
 Not in M14: xHCI, partitions and file systems, TCP/IP, several queues, power
 management, and disks or network cards of real machines.
 
-*Status: steps 1 to 3 done (2026-12-24).*
+*Status: done (2026-12-23 to 2026-12-24), steps 1 to 4.*
 - Step 1, virtio and reading a disk: `user/virtio` and `user/disk`.
   - `Queue` keeps what the driver goes by, which entries are free and what was
     asked, beside the memory the device can write. An answer to nothing, one given
@@ -3319,6 +3319,22 @@ management, and disks or network cards of real machines.
     does now; a missing report and another reason code still differ.
   - What it no longer sees: a kernel that reports each refused transfer exactly
     twice.
+- Step 4, a network card: `user/e1000e` (`ring.zig` the rings, pure; `e1000e.zig`
+  the card) and the root task `user/net`, with a driver process for each of two
+  cards on one QEMU hub. `zig build test-net`.
+  - Each sends the other 500 frames, of 60 to 1514 bytes, through rings of 32. They
+    arrive once, in order, with their contents. A frame for a third address does
+    not arrive: the card filters it.
+  - **A card drops frames when it has no buffer**, so `talk.zig` lets at most 8 be
+    unacknowledged. Nothing is sent again: here a lost frame is an error, and the
+    test stops until its time is up.
+  - It has no function level reset, so stopping a driver leaves the card on, and
+    not a bus master. The next driver resets it by its registers before the parent
+    lets it use memory again. The test does all of it twice, on the same cards.
+    Without an IOMMU the parent has to believe the driver that it did the reset.
+  - Planted, 21 bugs, all caught, a missing reset only since the second round.
+  - Not tested: a real card, a link that goes down, checksums and segmentation
+    done by the card, multicast, VLANs, and a card shared by several clients.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

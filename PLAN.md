@@ -3150,6 +3150,101 @@ Not in M13, and what is still open with an IOMMU in use:
   - Not tested: a reset on a real device, and one that takes longer than 100 ms
     or has reads under way (host tests only).
 
+**M14. Drivers** (planned 2026-12-23). The first drivers that do a machine's
+work: disks and a network card, each a process with only its device. Layer 5 in
+"Userspace, drivers and the GPU" below, but for USB and the GPU. By what was
+tried it needs no kernel change.
+
+What it starts from, tried with a throwaway root task in QEMU (2026-12-23), with
+`intel-iommu` on the reference and on zeL4, with `amd-iommu` and without an
+IOMMU on zeL4:
+
+- One read of a sector works by polling: from `virtio-blk-pci` with a queue of
+  eight, and from `nvme` with an admin queue and one I/O queue.
+- **QEMU's virtio devices go past the IOMMU unless told not to.** Such a device
+  takes physical addresses and reaches all of memory, though the kernel uses an
+  IOMMU. It says so: it does not offer the feature ACCESS_PLATFORM. With
+  `disable-legacy=on,iommu_platform=on` it offers it, is confined, and refuses a
+  driver that does not accept it.
+- **A device may say "done" though its DMA was blocked.** `nvme` reports success
+  for a read whose data the IOMMU stopped; the buffer stays as it was. `virtio-blk`
+  does not answer at all when it can't reach its queue.
+- With `amd-iommu` one blocked transfer of `nvme`'s fills the log with hundreds of
+  lines, with `intel-iommu` it is one.
+- `virtio-blk`, `nvme` and `virtio-gpu` have a function level reset, virtio only
+  behind a PCIe port. `e1000e` and `qemu-xhci` have none: their drivers reset them.
+- The firmware leaves `nvme` running, with queues of its own in memory.
+
+Steps, each with its own commit:
+
+1. **virtio, and reading a disk** (`user/virtio`). Finding the registers, the
+   features, and the split queue, for all virtio devices: M15's `virtio-gpu` uses
+   it too. On it `virtio-blk` reads sectors, in the root task. *Check: the
+   sectors of an image a tool of ours writes, over the end of the queue, several
+   at once, on all configurations; reading past the disk's end is an error. Host
+   tests of the queue with a device that answers wrongly.*
+2. **A disk driver in a process.** The child has the registers, its interrupt and
+   DMA buffers, and answers requests to read and write blocks. Another process is
+   its client and has neither. *Check: the client writes and reads back, and what
+   is beside it is unchanged; the driver is stopped with a request under way, a
+   second one starts on the same device, and the client goes on. With an IOMMU,
+   the driver has the device write where it may not, and nothing arrives.*
+3. **NVMe.** The same requests, so the same client. Admin and I/O queues, MSI-X,
+   and stopping what the firmware left running. *Check: step 2's, unchanged, on
+   `nvme`; an error from the device reaches the client as one.*
+4. **A network card**, `e1000e`. Rings for sending and receiving, by interrupt.
+   *Check: two cards on one QEMU hub, a process for each, send each other frames
+   of the shortest and the longest length and more than a ring holds; each
+   arrives once, in order, with its contents.*
+
+xHCI is not among them. It is the largest of these drivers, with little that the
+others share, and gets a plan of its own, with a keyboard as its aim.
+
+Decisions proposed:
+
+- **Whoever hands over a virtio device looks for ACCESS_PLATFORM first.** Where
+  the kernel uses an IOMMU and the device doesn't offer it, the driver is trusted
+  with all of memory, and handing it over takes the call that says so. The driver
+  can't be asked: it is the one not trusted.
+- Queues are pure code with host tests, apart from registers and memory. What the
+  device writes there is checked like any other input: an index that jumps, an
+  entry never given out or given back twice, a length above the buffer's.
+- A client reaches the driver's data through a buffer mapped into both. The
+  driver checks each request's place and length, once, on its own copy.
+- One request format for all disks: read, write, flush, size. No partitions and no
+  file system.
+- One queue for each device and one core.
+- `e1000e` and not `virtio-net`: virtio is covered by then, and `user/devices`
+  has some of its registers. Real machines have relatives of it, not this one.
+
+**Nothing here touches a real disk.** The new root task is not on the stick, and
+takes only QEMU's devices, by their IDs. The stick's `devices` lists real ones, as
+before. Images are made by the build, and QEMU runs on them with `snapshot=on`, so
+that runs side by side don't share one and nothing is written to them.
+
+What to watch for:
+
+- A blocked transfer shows in the memory, not in what the device says. The test
+  fills a buffer first and looks at it afterwards.
+- A blocked read of the driver's data may end up on the disk as other bytes. Try
+  it before writing the check.
+- With `amd-iommu` no test may depend on how many reports there are.
+- Print outcomes. No addresses, serial numbers or sizes QEMU chose.
+- The registers a driver gets must not share a page with the MSI-X table.
+- Queues need barriers: the entry before the index, the index before the doorbell,
+  and the other way round when reading. The emulator and KVM on one core may
+  forgive a missing one, so it is a matter of reading the code, not of a test.
+- Every new build step goes into the list of steps in `AGENTS.md` and into the
+  matrix with the commit that adds it.
+- Plant: ACCESS_PLATFORM not looked at, an answer taken twice, an index not
+  wrapped, a request one block past the end let through, the second driver
+  without a reset, the firmware's queues left on, a length off by one.
+
+Not in M14: xHCI, partitions and file systems, TCP/IP, several queues, power
+management, and disks or network cards of real machines.
+
+*Status: planned.*
+
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 

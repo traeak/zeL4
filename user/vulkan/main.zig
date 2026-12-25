@@ -6,7 +6,8 @@
 // there is. Then it makes an instance and lists the GPUs. tools/gpu-check compares
 // their IDs with those the host has. It has the first one fill a part of a buffer, in
 // memory that the host allocates for Vulkan and that we see too, twice, and looks at
-// all of that memory. Then it submits something that is no command: the device says ok to it,
+// all of that memory. Then a program for the GPU (M17, fillwords.slang) computes what
+// goes there, twice. Then it submits something that is no command: the device says ok to it,
 // and that context answers nothing any more; a new one does. From then on a fence
 // may be reached or not (the renderer's process for the context has ended), so
 // there the answer is waited for in the memory, for a second. The version differs
@@ -94,7 +95,8 @@ const Ecam = pci.Ecam(PciMapper);
 const Bus = pci.Bus(Ecam);
 
 const queue_size = 16;
-const Gpu = gpu.Gpu(queue_size);
+/// With room for the commands that have a program for the GPU in them.
+const Gpu = gpu.GpuFor(queue_size, 1024);
 
 /// Ask for one thing with nothing else under way. A device that says nothing for
 /// ten seconds has failed.
@@ -253,7 +255,8 @@ fn gpus(h: *Host) !u64 {
         try h.ask(&w, &answer);
         const p = try venus.Properties.read(&answer);
         print("  GPU {x:0>4}:{x:0>4} {s} \"{s}\"\n", .{ p.vendor, p.device, @tagName(p.kind), p.name() });
-        if (p.version.major != 1 or p.version.minor < 1) fail("Vulkan {d}.{d}", .{ p.version.major, p.version.minor });
+        // The instance is for 1.3; addresses of buffers need 1.2.
+        if (p.version.major != 1 or p.version.minor < 3) fail("Vulkan {d}.{d}", .{ p.version.major, p.version.minor });
     }
     return ids[0];
 }
@@ -268,15 +271,32 @@ fn first(i: usize) u32 {
     return 0x1357_0000 + cast(u32, i);
 }
 
-/// How many words are not as they have to be: in the part this one, or if there is
-/// none yet what was there first, and that everywhere else.
-fn wrong(seen: *const volatile Seen, word: ?u32) struct { part: usize, around: usize } {
+/// What has to be in the part the GPU writes.
+const Want = union(enum) {
+    /// What was there first.
+    first,
+    /// The same word everywhere.
+    word: u32,
+    /// What fillwords.slang computes with this.
+    computed: u32,
+
+    fn at(want: Want, i: usize) u32 {
+        return switch (want) {
+            .first => first(filled_at + i),
+            .word => |word| word,
+            .computed => |seed| cast(u32, i) *% 0x9e37_79b1 ^ seed,
+        };
+    }
+};
+
+/// How many words are not as they have to be: in the part, and everywhere else, where
+/// it is what was there first.
+fn wrong(seen: *const volatile Seen, want: Want) struct { part: usize, around: usize } {
     var part: usize = 0;
     var around: usize = 0;
     for (seen, 0..) |*w, i| {
         const inside = filled_at <= i and i < filled_at + filled_len;
-        const want = if (inside) word orelse first(i) else first(i);
-        if (w.* != want) if (inside) {
+        if (w.* != if (inside) want.at(i - filled_at) else first(i)) if (inside) {
             part += 1;
         } else {
             around += 1;
@@ -285,15 +305,14 @@ fn wrong(seen: *const volatile Seen, word: ?u32) struct { part: usize, around: u
     return .{ .part = part, .around = around };
 }
 
-fn expectSeen(what: []const u8, seen: *const volatile Seen, word: ?u32) void {
-    const n = wrong(seen, word);
+fn expectSeen(what: []const u8, seen: *const volatile Seen, want: Want) void {
+    const n = wrong(seen, want);
     print("{s}: {d} words wrong in the part, {d} around it\n", .{ what, n.part, n.around });
     if (n.part != 0 or n.around != 0) fail("expected none", .{});
 }
 
-/// Have the GPU write memory.
-fn fill(h: *Host, on: u64, seen: *volatile Seen) !void {
-    const N = venus.number;
+/// The numbers of the objects of the device.
+const its = struct {
     const device = 0x20;
     const queue = 0x21;
     const buffer = 0x22;
@@ -301,95 +320,150 @@ fn fill(h: *Host, on: u64, seen: *volatile Seen) !void {
     const pool = 0x24;
     const list = 0x25;
     const fence = 0x26;
-    var room: [gpu.max_submission]u32 = undefined;
+    const shader = 0x27;
+    const layout = 0x28;
+    const pipeline = 0x29;
+};
+/// For one submission.
+var submission: [Gpu.max_submission]u32 = undefined;
 
+/// Open a GPU, and make what it needs to write memory that is seen here.
+fn open(h: *Host, on: u64, seen: *volatile Seen) !void {
+    const N = venus.number;
     const most = 16;
-    var w = try Host.writer(&room);
+    var w = try Host.writer(&submission);
     try w.queues(on, most);
     var kinds: [venus.Queues.answerWords(most)]u32 = undefined;
     try h.ask(&w, &kinds);
     const family = try venus.Queues.read(&kinds, most) orelse return error.NoQueue;
 
-    w = try Host.writer(&room);
-    try w.newDevice(on, family, device);
-    try h.make(&w, N.create_device, device);
-    w = try Host.writer(&room);
-    try w.getQueue(device, family, queue);
+    w = try Host.writer(&submission);
+    try w.newDevice(on, family, its.device);
+    try h.make(&w, N.create_device, its.device);
+    w = try Host.writer(&submission);
+    try w.getQueue(its.device, family, its.queue);
     var got: [venus.queue_words]u32 = undefined;
     try h.ask(&w, &got);
-    try venus.gotQueue(&got, queue);
+    try venus.gotQueue(&got, its.queue);
     print("a device and its queue\n", .{});
 
-    w = try Host.writer(&room);
-    try w.newBuffer(device, seen_len, buffer);
-    try h.make(&w, N.create_buffer, buffer);
-    w = try Host.writer(&room);
-    try w.requirements(device, buffer);
+    w = try Host.writer(&submission);
+    try w.newBuffer(its.device, seen_len, its.buffer);
+    try h.make(&w, N.create_buffer, its.buffer);
+    w = try Host.writer(&submission);
+    try w.requirements(its.device, its.buffer);
     var needs: [venus.Requirements.answer_words]u32 = undefined;
     try h.ask(&w, &needs);
     const r = try venus.Requirements.read(&needs);
     if (r.len < seen_len) return error.BufferTooSmall;
-    w = try Host.writer(&room);
+    w = try Host.writer(&submission);
     try w.memories(on);
     var memories: [venus.Memories.answer_words]u32 = undefined;
     try h.ask(&w, &memories);
     const kind = try venus.Memories.read(&memories, r.kinds) orelse return error.NoMemoryForBoth;
-    w = try Host.writer(&room);
-    try w.newMemory(device, r.len, kind, memory);
-    try h.make(&w, N.allocate_memory, memory);
-    w = try Host.writer(&room);
-    try w.bind(device, buffer, memory);
+    w = try Host.writer(&submission);
+    try w.newMemory(its.device, r.len, kind, its.memory);
+    try h.make(&w, N.allocate_memory, its.memory);
+    w = try Host.writer(&submission);
+    try w.bind(its.device, its.buffer, its.memory);
     try h.do(&w, N.bind_buffer_memory);
     print("a buffer and its memory\n", .{});
-    try expectSays("  as a resource", h.g, .{ .allocate = .{ .context = context, .resource = seen_resource, .len = seen_len, .object = memory } }, .ok);
+    try expectSays("  as a resource", h.g, .{ .allocate = .{ .context = context, .resource = seen_resource, .len = seen_len, .object = its.memory } }, .ok);
     try expectSays("  to be seen here", h.g, .{ .map = .{ .resource = seen_resource, .offset = answers_len } }, .ok);
     print("  how to cache it: {s}\n", .{@tagName(h.g.caching)});
     if (h.g.caching != .cached) return error.OtherCaching;
     for (seen, 0..) |*word, i| word.* = first(i);
 
-    w = try Host.writer(&room);
-    try w.newPool(device, family, pool);
-    try h.make(&w, N.create_command_pool, pool);
-    w = try Host.writer(&room);
-    try w.newList(device, pool, list);
+    w = try Host.writer(&submission);
+    try w.newPool(its.device, family, its.pool);
+    try h.make(&w, N.create_command_pool, its.pool);
+    w = try Host.writer(&submission);
+    try w.newList(its.device, its.pool, its.list);
     // Its answer has a list with one number, which looks the same.
-    try h.make(&w, N.allocate_command_buffers, list);
-    w = try Host.writer(&room);
-    try w.newFence(device, fence);
-    try h.make(&w, N.create_fence, fence);
+    try h.make(&w, N.allocate_command_buffers, its.list);
+    w = try Host.writer(&submission);
+    try w.newFence(its.device, its.fence);
+    try h.make(&w, N.create_fence, its.fence);
+}
 
-    var before: ?u32 = null;
+/// Have the GPU do the list that w writes, and look at the memory before and after.
+fn do(h: *Host, w: *const venus.Writer, seen: *const volatile Seen, before: Want, after: Want) !void {
+    const N = venus.number;
+    var written: [2 * venus.done_words]u32 = undefined;
+    try h.ask(w, &written);
+    try venus.done(written[0..2], N.begin_command_buffer);
+    try venus.done(written[2..], N.end_command_buffer);
+    expectSeen("  before it is told to", seen, before);
+    var x = try Host.writer(&submission);
+    try x.reached(its.device, its.fence);
+    if (try isReached(h, &x)) fail("the fence is reached before", .{});
+
+    x = try Host.writer(&submission);
+    try x.submit(its.queue, its.list, its.fence);
+    try h.do(&x, N.queue_submit);
+    x = try Host.writer(&submission);
+    try x.reached(its.device, its.fence);
+    const start = rdtsc();
+    while (!try isReached(h, &x)) if (10 * second < rdtsc() - start) return error.FenceNotReached;
+    expectSeen("  when the fence is reached", seen, after);
+    x = try Host.writer(&submission);
+    try x.reset(its.device, its.fence);
+    try h.do(&x, N.reset_fences);
+}
+
+/// Have the GPU fill the part, with one word and then with another.
+fn fill(h: *Host, seen: *const volatile Seen) !Want {
+    var before: Want = .first;
     for ([_]u32{ 0x2233_4455, 0xcafe_f00d }) |word| {
         print("the GPU is to write {x}\n", .{word});
-        w = try Host.writer(&room);
-        try w.begin(list);
-        try w.fill(list, buffer, 4 * filled_at, 4 * filled_len, word);
-        try w.forProcessor(list);
-        try w.end(list);
-        var written: [2 * venus.done_words]u32 = undefined;
-        try h.ask(&w, &written);
-        try venus.done(written[0..2], N.begin_command_buffer);
-        try venus.done(written[2..], N.end_command_buffer);
-        expectSeen("  before it is told to", seen, before);
-        w = try Host.writer(&room);
-        try w.reached(device, fence);
-        if (try isReached(h, &w)) fail("the fence is reached before", .{});
-
-        w = try Host.writer(&room);
-        try w.submit(queue, list, fence);
-        try h.do(&w, N.queue_submit);
-        w = try Host.writer(&room);
-        try w.reached(device, fence);
-        const start = rdtsc();
-        while (!try isReached(h, &w)) if (10 * second < rdtsc() - start) return error.FenceNotReached;
-        expectSeen("  when the fence is reached", seen, word);
-        before = word;
-        w = try Host.writer(&room);
-        try w.reset(device, fence);
-        try h.do(&w, N.reset_fences);
+        var w = try Host.writer(&submission);
+        try w.begin(its.list);
+        try w.fill(its.list, its.buffer, 4 * filled_at, 4 * filled_len, word);
+        try w.forProcessor(its.list, .copies);
+        try w.end(its.list);
+        try do(h, &w, seen, before, .{ .word = word });
+        before = .{ .word = word };
     }
-    try expectSays("  taken from here", h.g, .{ .unmap = .{ .resource = seen_resource } }, .ok);
-    try expectSays("  given back", h.g, .{ .destroy = .{ .resource = seen_resource } }, .ok);
+    return before;
+}
+
+/// The program for the GPU, and how many words one group of it writes.
+const program align(4) = @embedFile("fillwords.spv").*;
+const group = 64;
+
+/// Have a program compute what goes to the part, with one number and then with another.
+fn compute(h: *Host, seen: *const volatile Seen, there: Want) !void {
+    const N = venus.number;
+    var w = try Host.writer(&submission);
+    try w.newShader(its.device, std.mem.bytesAsSlice(u32, &program), its.shader);
+    try h.make(&w, N.create_shader_module, its.shader);
+    // The address of the part, the number, and a word that fills it up to 16 bytes.
+    w = try Host.writer(&submission);
+    try w.newLayout(its.device, 16, its.layout);
+    try h.make(&w, N.create_pipeline_layout, its.layout);
+    w = try Host.writer(&submission);
+    try w.newComputePipeline(its.device, its.shader, its.layout, its.pipeline);
+    try h.make(&w, N.create_compute_pipelines, its.pipeline);
+    print("a program for the GPU, {d} words\n", .{program.len / 4});
+    w = try Host.writer(&submission);
+    try w.address(its.device, its.buffer);
+    var answer: [venus.address_words]u32 = undefined;
+    try h.ask(&w, &answer);
+    const part = try venus.addressOf(&answer) + 4 * filled_at;
+
+    var before = there;
+    for ([_]u32{ 0x0bad_cafe, 0x7123_4567 }) |seed| {
+        print("the GPU is to compute with {x}\n", .{seed});
+        w = try Host.writer(&submission);
+        try w.begin(its.list);
+        try w.use(its.list, its.pipeline);
+        try w.give(its.list, its.layout, &.{ @truncate(part), cast(u32, part >> 32), seed, 0 });
+        try w.compute(its.list, filled_len / group);
+        try w.forProcessor(its.list, .computing);
+        try w.end(its.list);
+        try do(h, &w, seen, before, .{ .computed = seed });
+        before = .{ .computed = seed };
+    }
 }
 
 fn isReached(h: *Host, w: *const venus.Writer) !bool {
@@ -398,7 +472,7 @@ fn isReached(h: *Host, w: *const venus.Writer) !bool {
     return venus.isReached(&answer);
 }
 
-var frames: [16]Word = undefined;
+var frames: [32]Word = undefined;
 
 fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function) !void {
     var bar_room: [6]pci.Bar = undefined;
@@ -420,8 +494,8 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     const seen = try dev.map(shared.address + answers_len, seen_len, t.seL4_AllRights, t.seL4_X86_WriteBack);
 
     var bits: [1]u64 = undefined;
-    var pool: dma.Pool = try .init(vspace, 16, 0x5000_2000_0000, &bits, &frames);
-    const memory = try pool.alloc(gpu.bytes(queue_size), .{ .space = null }, .both);
+    var pool: dma.Pool = try .init(vspace, 17, 0x5000_2000_0000, &bits, &frames);
+    const memory = try pool.alloc(Gpu.bytes(queue_size), .{ .space = null }, .both);
     try device.reset();
     _ = try Bus.allowAllMemory(config, f);
     const needed = gpu.feature.contexts | gpu.feature.blobs | gpu.feature.kinds;
@@ -439,7 +513,11 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     checkVersion(try h.version(.fence, 10));
     checkVersion(try h.version(.memory, 10));
 
-    try fill(&h, try gpus(&h), @ptrCast(@alignCast(seen)));
+    const memory_seen: *volatile Seen = @ptrCast(@alignCast(seen));
+    try open(&h, try gpus(&h), memory_seen);
+    try compute(&h, memory_seen, try fill(&h, memory_seen));
+    try expectSays("  taken from here", h.g, .{ .unmap = .{ .resource = seen_resource } }, .ok);
+    try expectSays("  given back", h.g, .{ .destroy = .{ .resource = seen_resource } }, .ok);
 
     // No such command.
     const s = try h.submit(&.{ 999, 0 }, .memory);

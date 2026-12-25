@@ -3723,7 +3723,38 @@ To find out in the steps: whether both hosts' drivers offer descriptor heaps thr
 Venus; whether timeline semaphores work with a poll from zeL4; how large a submission may
 be.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-25).*
+- Step 1, a compute shader: `user/vulkan` gives the GPU a program of 206 words
+  (`fillwords.slang`), which writes a number of its own into each of 2048 words, twice,
+  with another number given each time. All 64 KiB are compared, as in M16.
+  - The program gets the address of the buffer with the call (push constants), as
+    `zig-nographicsapi` does it. For that the instance is for Vulkan 1.3, the device is
+    opened with addresses of buffers, and the memory is allocated for them.
+  - A submission can have 1016 words in `user/vulkan` (`gpu.GpuFor`). `user/gpu` keeps
+    its 120, and its memory.
+  - The compiled program is in the repository. `test-shaders` compiles it again and
+    compares; `slangc` 2026.20 made it. Another version may make another one.
+  - Checked before the matrix: NVIDIA (`bellatrix-agent`) under KVM; AMD (`weak-agent`)
+    under KVM and the emulator, Debug and ReleaseSafe, the other three CPU models under
+    KVM, and four more times in the emulator.
+  - Planted, 28 bugs, 26 caught: 17 by the host tests, 8 by `test-venus`, and a changed
+    byte of the compiled program by `test-shaders`. One of these,
+    not waiting for the fence, only with AMD's card: with NVIDIA's the GPU is done before
+    zeL4 looks. Not caught with either: a list without the barrier that makes what was
+    written ready for the processor, and a layout that gives the program 8 bytes where it
+    takes 12, which Vulkan forbids and both drivers let pass.
+  - `test-shaders` ran on the development machine only, which has `slangc`, and is not
+    part of the matrix.
+  - The full matrix passes but for one failure, in ReleaseSafe under KVM
+    (`bellatrix-agent`): in `test-sel4test-smp` the reference's run failed, so the results
+    were not compared. The log kept is cut off and does not say why; probably the
+    reference hung, as it did in 2 of 80 runs before (M9 step 1). That step alone, run
+    again on the same sources, passes (130 tests agree); the rest was not run again.
+  - The GPU has to have Vulkan 1.3. Whether it has addresses of buffers is not asked:
+    a device without them is refused when it is opened.
+  - Not tested: NVIDIA's driver in the emulator by hand, a program with textures or
+    other descriptors, one that never ends, one that writes where it has no memory, and
+    how large a submission the device takes (1016 words is our own limit).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

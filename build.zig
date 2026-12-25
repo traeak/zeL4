@@ -30,7 +30,8 @@
 //                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
 //                             test-fbcon-remap-grub, both consoles with their own mapping
 //   zig build virglrenderer   QEMU's renderer, with Venus (.ref/virglrenderer; fetches it)
-//   zig build test-venus      Vulkan commands for the host's GPU (M16)
+//   zig build test-venus      Vulkan commands for the host's GPU (M16, M17)
+//   zig build test-shaders    user/vulkan's programs for the GPU, compiled again (M17; needs slangc)
 //   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
@@ -119,6 +120,19 @@ pub fn build(b: *std.Build) void {
         test_venus.dependOn(&run.step);
         break :ready &run.step;
     };
+
+    // The programs for the GPU are in the repository, so that only this needs the compiler.
+    const test_shaders = b.step("test-shaders", "Whether user/vulkan's programs for the GPU (.spv) are what slangc makes of their sources (M17)");
+    {
+        const run = b.addSystemCommand(&.{ "slangc", "-target", "spirv", "-profile", "spirv_1_5", "-emit-spirv-directly", "-fvk-use-c-layout", "-fvk-use-entrypoint-name" });
+        run.addFileArg(b.path("user/vulkan/fillwords.slang"));
+        run.addArg("-o");
+        const made = run.addOutputFileArg("fillwords.spv");
+        const same = b.addSystemCommand(&.{"cmp"});
+        same.addFileArg(made);
+        same.addFileArg(b.path("user/vulkan/fillwords.spv"));
+        test_shaders.dependOn(&same.step);
+    }
 
     const bfgen = b.addExecutable(.{
         .name = "bfgen",

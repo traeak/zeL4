@@ -77,8 +77,8 @@ pub const Command = union(enum) {
     /// Something else, for tests.
     other: u32,
 
-    fn words(c: Command, w: *[max_words]u32) usize {
-        w.* = @splat(0);
+    fn words(c: Command, w: []u32) usize {
+        @memset(w, 0);
         const b = w[6..];
         w[0] = switch (c) {
             .screens => 0x100,
@@ -138,9 +138,8 @@ pub const Command = union(enum) {
         return from.len;
     }
 };
-const max_words = 128;
-/// The most words of one submission.
-pub const max_submission = max_words - 8;
+/// The words of a command, submissions apart that need more.
+const usual_words = 128;
 
 /// The kind of an answer of ok, and how long it is.
 fn expected(c: Command) struct { kind: u32, len: u32 } {
@@ -173,32 +172,44 @@ pub const Status = enum {
 pub const Answer = struct { token: u16, status: Status };
 
 pub const Error = virtio.Error || @import("queue.zig").Error || error{
-    /// More than max_submission words.
+    /// More words than it has room for: max_submission.
     TooLong,
 };
 
-/// A command and its answer.
-const slot_bytes = 1024;
-pub const answer_at = 512;
 const header_bytes = 24;
 const max_screens = 16;
 const screens_bytes = header_bytes + max_screens * 24;
-comptime {
-    if (answer_at < max_words * 4 or slot_bytes < answer_at + screens_bytes) @compileError("a slot is too small");
-}
-
-/// The memory for a queue of this many entries. A command has two.
-pub fn bytes(size: u16) usize {
-    return slotsAt(size) + @as(usize, size / 2) * slot_bytes;
-}
-
-fn slotsAt(size: u16) usize {
-    return std.mem.alignForward(usize, virtio.queueBytes(size), slot_bytes);
-}
 
 pub fn Gpu(comptime max: u16) type {
+    return GpuFor(max, usual_words);
+}
+/// Of `Gpu`.
+pub const answer_at = Gpu(2).answer_at;
+pub const max_submission = Gpu(2).max_submission;
+pub const bytes = Gpu(2).bytes;
+
+/// One with room for commands of so many words.
+pub fn GpuFor(comptime max: u16, comptime max_words: usize) type {
     return struct {
         const Self = @This();
+
+        /// The most words of one submission.
+        pub const max_submission = max_words - 8;
+        /// A command and its answer.
+        pub const answer_at = 4 * max_words;
+        const slot_bytes = std.math.ceilPowerOfTwoAssert(usize, @This().answer_at + screens_bytes);
+        comptime {
+            if (max_words < usual_words) @compileError("too few for some commands");
+        }
+
+        /// The memory for a queue of this many entries. A command has two.
+        pub fn bytes(size: u16) usize {
+            return slotsAt(size) + @as(usize, size / 2) * slot_bytes;
+        }
+
+        fn slotsAt(size: u16) usize {
+            return std.mem.alignForward(usize, virtio.queueBytes(size), slot_bytes);
+        }
 
         queue: virtio.Queue(max),
         bell: virtio.Bell,
@@ -222,7 +233,7 @@ pub fn Gpu(comptime max: u16) type {
 
         /// The same with a device that must have these features.
         pub fn initWith(needed: u64, device: virtio.Device, memory: []align(16) volatile u8, address: u64, size: u16, vector: u16) Error!Self {
-            if (size < 2 or max < size or memory.len < bytes(size)) return error.BadSize;
+            if (size < 2 or max < size or memory.len < Self.bytes(size)) return error.BadSize;
             _ = try device.begin(needed, 0);
             const q: virtio.Queue(max) = try .init(memory[0..slotsAt(size)], address, size);
             const bell = try device.setQueue(0, &q, vector);
@@ -231,7 +242,7 @@ pub fn Gpu(comptime max: u16) type {
         }
 
         pub fn ask(g: *Self, c: Command) Error!u16 {
-            if (c == .submit and max_submission < c.submit.words.len) return error.TooLong;
+            if (c == .submit and Self.max_submission < c.submit.words.len) return error.TooLong;
             const free = g.taken.complement().findFirstSet() orelse return error.Full;
             if (g.queue.size / 2 <= free) return error.Full;
             var w: [max_words]u32 = undefined;
@@ -239,11 +250,11 @@ pub fn Gpu(comptime max: u16) type {
             const slot = g.words(free);
             for (w[0..n], 0..) |x, i| slot[i] = x;
             // Not an answer the device could give.
-            slot[answer_at / 4] = 0;
+            slot[Self.answer_at / 4] = 0;
             const at = g.address + free * slot_bytes;
             const token = try g.queue.add(&.{
                 .{ .address = at, .len = @intCast(4 * n), .write = false },
-                .{ .address = at + answer_at, .len = expected(c).len, .write = true },
+                .{ .address = at + Self.answer_at, .len = expected(c).len, .write = true },
             });
             g.taken.set(free);
             g.slot_of[token] = @intCast(free);
@@ -257,7 +268,7 @@ pub fn Gpu(comptime max: u16) type {
             const done = try g.queue.take() orelse return null;
             const slot = g.slot_of[done.token];
             g.taken.unset(slot);
-            const w = g.words(slot)[answer_at / 4 ..];
+            const w = g.words(slot)[Self.answer_at / 4 ..];
             const ok = g.ok[slot];
             // Once: the device can change it.
             const kind = w[0];

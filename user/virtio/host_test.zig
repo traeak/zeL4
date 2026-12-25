@@ -373,6 +373,28 @@ test "a GPU's commands with contexts" {
     const at = std.mem.readInt(u64, room[@as(usize, token) * 16 ..][0..8], .little) - 0x1000;
     try expectEqual(3, std.mem.readInt(u32, room[at + answer_at - 4 ..][0..4], .little));
     try expectEqual(0, std.mem.readInt(u32, room[at + answer_at ..][0..4], .little));
+
+    // One with room for longer ones.
+    const Long = virtio.gpu.GpuFor(8, 1024);
+    var more: [Long.bytes(8)]u8 align(16) = @splat(0xee);
+    try expectError(error.BadSize, Long.init(s.device(), more[16..], 0x1000, 8, virtio.no_vector));
+    var l: Long = try .init(s.device(), &more, 0x1000, 8, virtio.no_vector);
+    const longer: [Long.max_submission + 1]u32 = @splat(3);
+    try expectError(error.TooLong, l.ask(.{ .submit = .{ .context = 9, .words = &longer, .fence = null } }));
+    var last: u64 = 0;
+    for (0..4) |_| {
+        const n = try l.ask(.{ .submit = .{ .context = 9, .words = longer[1..], .fence = null } });
+        const d = more[@as(usize, n) * 16 ..][0..16];
+        const start = std.mem.readInt(u64, d[0..8], .little) - 0x1000;
+        try expectEqual(4096, std.mem.readInt(u32, d[8..12], .little));
+        try expectEqual(3, std.mem.readInt(u32, more[start + 4092 ..][0..4], .little));
+        try expectEqual(0, std.mem.readInt(u32, more[start + 4096 ..][0..4], .little));
+        // Neither in another's place nor behind the end.
+        try std.testing.expect(last <= start);
+        last = start + 4096 + 24;
+        try std.testing.expect(last <= more.len);
+    }
+    try expectError(error.Full, l.ask(.screens));
 }
 
 test {

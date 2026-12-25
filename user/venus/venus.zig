@@ -38,19 +38,27 @@ pub const number = struct {
     pub const reset_fences = 37;
     pub const get_fence_status = 38;
     pub const create_buffer = 50;
+    pub const create_shader_module = 59;
+    pub const create_compute_pipelines = 66;
+    pub const create_pipeline_layout = 68;
     pub const create_command_pool = 85;
     pub const allocate_command_buffers = 88;
     pub const begin_command_buffer = 90;
     pub const end_command_buffer = 91;
+    pub const cmd_bind_pipeline = 93;
+    pub const cmd_dispatch = 110;
     pub const cmd_fill_buffer = 118;
     pub const cmd_pipeline_barrier = 126;
+    pub const cmd_push_constants = 132;
     pub const enumerate_instance_version = 137;
     pub const get_device_queue_2 = 155;
+    pub const get_buffer_device_address = 175;
     pub const set_reply_command_stream = 178;
 };
 
 /// The structures' numbers. Each begins with its own and a pointer to more.
 const structure = struct {
+    const application_info = 0;
     const instance_create_info = 1;
     const device_queue_create_info = 2;
     const device_create_info = 3;
@@ -58,13 +66,25 @@ const structure = struct {
     const memory_allocate_info = 5;
     const fence_create_info = 8;
     const buffer_create_info = 12;
+    const shader_module_create_info = 16;
+    const pipeline_shader_stage_create_info = 18;
+    const compute_pipeline_create_info = 29;
+    const pipeline_layout_create_info = 30;
     const command_pool_create_info = 39;
     const command_buffer_allocate_info = 40;
     const command_buffer_begin_info = 42;
     const memory_barrier = 46;
+    const memory_allocate_flags_info = 1000060000;
     const device_queue_info_2 = 1000145003;
+    const buffer_device_address_info = 1000244001;
+    const buffer_device_address_features = 1000257000;
     /// Venus's own.
     const device_queue_timeline_info = 1000384005;
+};
+
+/// A bit for each kind of program on the GPU.
+const stage = struct {
+    const compute = 0x20;
 };
 
 pub const WriteError = error{NoRoom};
@@ -95,11 +115,14 @@ pub const Writer = struct {
         try w.put(&(.{ number.enumerate_instance_version, 1 } ++ long(1)));
     }
 
-    /// Make an instance of Vulkan 1.1, with no layers and no extensions. A context
-    /// can have one.
+    /// Make an instance, with no layers and no extensions, for a program that uses
+    /// Vulkan 1.3 at most. A context can have one.
     pub fn newInstance(w: *Writer, id: u64) WriteError!void {
+        const program = .{ structure.application_info, 0, 0 } ++
+            long(0) ++ .{0} ++ long(0) ++ .{0} ++ // no names, no versions of its own
+            .{1 << 22 | 3 << 12};
         const info = .{ structure.instance_create_info, 0, 0, 0 } ++ // no more structures, no flags
-            long(0) ++ // about the program: nothing, which stands for 1.1
+            long(1) ++ program ++
             .{0} ++ long(0) ++ .{0} ++ long(0); // layers, extensions
         try w.put(&(.{ number.create_instance, 1 } ++ long(1) ++ info ++ long(0) ++ long(1) ++ long(id)));
     }
@@ -136,11 +159,12 @@ pub const Writer = struct {
         try w.put(&(.{ number.get_physical_device_memory_properties, 1 } ++ long(gpu) ++ long(1) ++ long(Memories.most) ++ long(Memories.most_heaps)));
     }
 
-    /// Open a GPU, with one queue of this kind.
+    /// Open a GPU, with one queue of this kind. Its programs can use addresses of buffers.
     pub fn newDevice(w: *Writer, gpu: u64, family: u32, id: u64) WriteError!void {
         const one: f32 = 1;
         const its_queue = .{ structure.device_queue_create_info, 0, 0, 0, family, 1 } ++ long(1) ++ .{@as(u32, @bitCast(one))};
-        const info = .{ structure.device_create_info, 0, 0, 0, 1 } ++ long(1) ++ its_queue ++
+        const addresses = .{ structure.buffer_device_address_features, 0, 0, 1, 0, 0 };
+        const info = .{structure.device_create_info} ++ long(1) ++ addresses ++ .{ 0, 1 } ++ long(1) ++ its_queue ++
             .{0} ++ long(0) ++ .{0} ++ long(0) ++ long(0); // layers, extensions, features
         try w.create(number.create_device, gpu, &info, id);
     }
@@ -153,10 +177,12 @@ pub const Writer = struct {
         try w.put(&(.{ number.get_device_queue_2, 1 } ++ long(of_device) ++ long(1) ++ info ++ long(1) ++ long(id)));
     }
 
-    /// A buffer that commands can write to, without memory.
+    /// A buffer that commands can write to, and programs by its address, without memory.
     pub fn newBuffer(w: *Writer, of_device: u64, len: u64, id: u64) WriteError!void {
         const copies_to = 2;
-        const info = .{ structure.buffer_create_info, 0, 0, 0 } ++ long(len) ++ .{ copies_to, 0, 0 } ++ long(0);
+        const programs = 0x20;
+        const by_address = 0x2_0000;
+        const info = .{ structure.buffer_create_info, 0, 0, 0 } ++ long(len) ++ .{ copies_to | programs | by_address, 0, 0 } ++ long(0);
         try w.create(number.create_buffer, of_device, &info, id);
     }
 
@@ -165,10 +191,17 @@ pub const Writer = struct {
         try w.put(&(.{ number.get_buffer_memory_requirements, 1 } ++ long(of_device) ++ long(buffer) ++ long(1)));
     }
 
-    /// Memory of a kind. If the processor can see that kind, the renderer makes it so
-    /// that virtio-gpu can allocate a resource of it.
+    /// The address of a buffer that has memory, for programs on the GPU.
+    pub fn address(w: *Writer, of_device: u64, buffer: u64) WriteError!void {
+        const info = .{ structure.buffer_device_address_info, 0, 0 } ++ long(buffer);
+        try w.put(&(.{ number.get_buffer_device_address, 1 } ++ long(of_device) ++ long(1) ++ info));
+    }
+
+    /// Memory of a kind, for buffers with an address too. If the processor can see that
+    /// kind, the renderer makes it so that virtio-gpu can allocate a resource of it.
     pub fn newMemory(w: *Writer, of_device: u64, len: u64, of_kind: u32, id: u64) WriteError!void {
-        try w.create(number.allocate_memory, of_device, &(.{ structure.memory_allocate_info, 0, 0 } ++ long(len) ++ .{of_kind}), id);
+        const with_address = .{ structure.memory_allocate_flags_info, 0, 0, 2, 0 };
+        try w.create(number.allocate_memory, of_device, &(.{structure.memory_allocate_info} ++ long(1) ++ with_address ++ long(len) ++ .{of_kind}), id);
     }
 
     /// Give a buffer its memory.
@@ -200,12 +233,59 @@ pub const Writer = struct {
         try w.put(&(.{ number.cmd_fill_buffer, 0 } ++ long(to_list) ++ long(buffer) ++ long(offset) ++ long(len) ++ .{word}));
     }
 
-    /// In a list: what was written before is for the processor to read, when the fence
-    /// is reached. No answer.
-    pub fn forProcessor(w: *Writer, to_list: u64) WriteError!void {
-        const transfer = 0x1000;
+    /// A program for the GPU, in SPIR-V.
+    pub fn newShader(w: *Writer, of_device: u64, code: []const u32, id: u64) WriteError!void {
+        const start = w.len;
+        errdefer w.len = start;
+        const info = .{ structure.shader_module_create_info, 0, 0, 0 } ++ long(4 * code.len) ++ long(code.len);
+        try w.put(&(.{ number.create_shader_module, 1 } ++ long(of_device) ++ long(1) ++ info));
+        try w.put(code);
+        try w.put(&(long(0) ++ long(1) ++ long(id)));
+    }
+
+    /// What a program for computing is given with a call: so many bytes, and nothing else.
+    pub fn newLayout(w: *Writer, of_device: u64, len: u32, id: u64) WriteError!void {
+        const info = .{ structure.pipeline_layout_create_info, 0, 0, 0, 0 } ++ long(0) ++ .{1} ++ long(1) ++ .{ stage.compute, 0, len };
+        try w.create(number.create_pipeline_layout, of_device, &info, id);
+    }
+
+    /// Make a program for computing ready to run. It starts at its function "main".
+    pub fn newComputePipeline(w: *Writer, of_device: u64, shader: u64, layout: u64, id: u64) WriteError!void {
+        const main = long(5) ++ .{ 0x6e69_616d, 0 }; // with its 0, in whole words
+        const program = .{ structure.pipeline_shader_stage_create_info, 0, 0, 0, stage.compute } ++ long(shader) ++ main ++ long(0);
+        const info = .{ structure.compute_pipeline_create_info, 0, 0, 0 } ++ program ++ long(layout) ++ long(0) ++ .{0};
+        // From no cache; a list with one.
+        try w.put(&(.{ number.create_compute_pipelines, 1 } ++ long(of_device) ++ long(0) ++ .{1} ++ long(1) ++ info ++ long(0) ++ long(1) ++ long(id)));
+    }
+
+    /// In a list: which program for computing runs from here on. No answer.
+    pub fn use(w: *Writer, to_list: u64, pipeline: u64) WriteError!void {
+        const computing = 1;
+        try w.put(&(.{ number.cmd_bind_pipeline, 0 } ++ long(to_list) ++ .{computing} ++ long(pipeline)));
+    }
+
+    /// In a list: what the program is given. No answer.
+    pub fn give(w: *Writer, to_list: u64, layout: u64, list: []const u32) WriteError!void {
+        const start = w.len;
+        errdefer w.len = start;
+        const len: u32 = @intCast(4 * list.len);
+        try w.put(&(.{ number.cmd_push_constants, 0 } ++ long(to_list) ++ long(layout) ++ .{ stage.compute, 0, len } ++ long(len)));
+        try w.put(list);
+    }
+
+    /// In a list: run the program for so many groups. No answer.
+    pub fn compute(w: *Writer, to_list: u64, groups: u32) WriteError!void {
+        try w.put(&(.{ number.cmd_dispatch, 0 } ++ long(to_list) ++ .{ groups, 1, 1 }));
+    }
+
+    /// In a list: what these commands wrote before is for the processor to read, when
+    /// the fence is reached. No answer.
+    pub fn forProcessor(w: *Writer, to_list: u64, from: enum { copies, computing }) WriteError!void {
+        const transfer: u32, const written: u32 = switch (from) {
+            .copies => .{ 0x1000, 0x1000 },
+            .computing => .{ 0x800, 0x40 },
+        };
         const processor = 0x4000;
-        const written = 0x1000;
         const read = 0x2000;
         try w.put(&(.{ number.cmd_pipeline_barrier, 0 } ++ long(to_list) ++ .{ transfer, processor, 0 } ++
             .{1} ++ long(1) ++ .{ structure.memory_barrier, 0, 0, written, read } ++
@@ -348,18 +428,25 @@ pub fn isReached(answer: []const u32) ReadError!bool {
     };
 }
 
+/// The answer to `address`.
+pub const address_words = 3;
+pub fn addressOf(answer: []const u32) ReadError!u64 {
+    var r: Reader = .{ .rest = answer };
+    try r.answerTo(number.get_buffer_device_address);
+    const at = try r.longWord();
+    return if (at == 0) error.Missing else at;
+}
+
 /// The answer to `queues`.
 pub const Queues = struct {
     pub fn answerWords(most: usize) usize {
         return 6 + 6 * most;
     }
 
-    /// The first kind that can copy, if there is one.
+    /// The first kind that can compute, if there is one. It can copy too, whether it
+    /// says so or not.
     pub fn read(answer: []const u32, most: u32) ReadError!?u32 {
-        // Queues for pictures or for computing can copy too, whether they say so or not.
-        const pictures = 1;
-        const computing = 2;
-        const copies = 4;
+        const computing: u32 = 2;
         var r: Reader = .{ .rest = answer };
         try r.answerTo(number.get_physical_device_queue_family_properties);
         try r.expect(1);
@@ -368,7 +455,7 @@ pub const Queues = struct {
         try r.expect(n);
         for (0..n) |i| {
             const family = try r.take(6);
-            if (family[0] & (@as(u32, pictures) | computing | copies) != 0 and family[1] != 0) return @intCast(i);
+            if (family[0] & computing != 0 and family[1] != 0) return @intCast(i);
         }
         return null;
     }
@@ -520,9 +607,10 @@ test "commands for an instance" {
     var w: Writer = .{ .buffer = &room };
     try w.newInstance(0x5_0000_0001);
     // Its number, with an answer; the information is there: its structure's number,
-    // no other structure, no flags, nothing about the program, no layers and no
-    // extensions; no allocator; and room for the instance, with its number.
-    try expectEqualSlices(u32, &.{ 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 5 }, w.words());
+    // no other structure, no flags; about the program: no names and versions, and
+    // Vulkan 1.3; no layers and no extensions; no allocator; and room for the instance,
+    // with its number.
+    try expectEqualSlices(u32, &.{ 0, 1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40_3000, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 5 }, w.words());
     w.len = 0;
     try w.devices(1, &.{ 0x10, 0x2_0000_0011 });
     try expectEqualSlices(u32, &.{ 2, 1, 1, 0, 1, 0, 2, 2, 0, 0x10, 0, 0x11, 2 }, w.words());
@@ -548,22 +636,23 @@ test "the instance" {
 }
 
 test "commands for a device" {
-    var room: [14 * 48]u32 = undefined;
+    var room: [18 * 48]u32 = undefined;
     // Each with the words it has to have. IDs have a high half too.
     const gpu = 0x1_0000_0010;
     const dev = 0x2_0000_0020;
     const Case = struct { []const u32, WriteError!void };
-    var w: [14]Writer = undefined;
+    var w: [18]Writer = undefined;
     for (&w, 0..) |*x, i| x.* = .{ .buffer = room[i * 48 ..][0..48] };
     const cases = [_]Case{
         .{ &.{ 7, 1, 0x10, 1, 1, 0, 3, 3, 0 }, w[0].queues(gpu, 3) },
         .{ &.{ 8, 1, 0x10, 1, 1, 0, 32, 0, 16, 0 }, w[1].memories(gpu) },
-        // One kind of queue, one of it with priority 1.0; no layers, extensions, features.
-        .{ &.{ 11, 1, 0x10, 1, 1, 0, 3, 0, 0, 0, 1, 1, 0, 2, 0, 0, 0, 5, 1, 1, 0, 0x3f80_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x20, 2 }, w[2].newDevice(gpu, 5, dev) },
+        // Addresses of buffers; one kind of queue, one of it with priority 1.0; no layers,
+        // extensions, other features.
+        .{ &.{ 11, 1, 0x10, 1, 1, 0, 3, 1, 0, 1000257000, 0, 0, 1, 0, 0, 0, 1, 1, 0, 2, 0, 0, 0, 5, 1, 1, 0, 0x3f80_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x20, 2 }, w[2].newDevice(gpu, 5, dev) },
         .{ &.{ 155, 1, 0x20, 2, 1, 0, 1000145003, 1, 0, 1000384005, 0, 0, 1, 0, 5, 0, 1, 0, 0x30, 3 }, w[3].getQueue(dev, 5, 0x3_0000_0030) },
-        .{ &.{ 50, 1, 0x20, 2, 1, 0, 12, 0, 0, 0, 0x1000, 9, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0x40, 4 }, w[4].newBuffer(dev, 0x9_0000_1000, 0x4_0000_0040) },
+        .{ &.{ 50, 1, 0x20, 2, 1, 0, 12, 0, 0, 0, 0x1000, 9, 0x2_0022, 0, 0, 0, 0, 0, 0, 1, 0, 0x40, 4 }, w[4].newBuffer(dev, 0x9_0000_1000, 0x4_0000_0040) },
         .{ &.{ 30, 1, 0x20, 2, 0x40, 4, 1, 0 }, w[5].requirements(dev, 0x4_0000_0040) },
-        .{ &.{ 21, 1, 0x20, 2, 1, 0, 5, 0, 0, 0x1000, 9, 6, 0, 0, 1, 0, 0x50, 5 }, w[6].newMemory(dev, 0x9_0000_1000, 6, 0x5_0000_0050) },
+        .{ &.{ 21, 1, 0x20, 2, 1, 0, 5, 1, 0, 1000060000, 0, 0, 2, 0, 0x1000, 9, 6, 0, 0, 1, 0, 0x50, 5 }, w[6].newMemory(dev, 0x9_0000_1000, 6, 0x5_0000_0050) },
         .{ &.{ 28, 1, 0x20, 2, 0x40, 4, 0x50, 5, 0, 0 }, w[7].bind(dev, 0x4_0000_0040, 0x5_0000_0050) },
         .{ &.{ 85, 1, 0x20, 2, 1, 0, 39, 0, 0, 2, 5, 0, 0, 1, 0, 0x60, 6 }, w[8].newPool(dev, 5, 0x6_0000_0060) },
         .{ &.{ 88, 1, 0x20, 2, 1, 0, 40, 0, 0, 0x60, 6, 0, 1, 1, 0, 0x70, 7 }, w[9].newList(dev, 0x6_0000_0060, 0x7_0000_0070) },
@@ -571,6 +660,13 @@ test "commands for a device" {
         .{ &.{ 18, 1, 0x30, 3, 1, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0x70, 7, 0, 0, 0, 0x80, 8 }, w[11].submit(0x3_0000_0030, 0x7_0000_0070, 0x8_0000_0080) },
         .{ &.{ 38, 1, 0x20, 2, 0x80, 8 }, w[12].reached(dev, 0x8_0000_0080) },
         .{ &.{ 37, 1, 0x20, 2, 1, 1, 0, 0x80, 8 }, w[13].reset(dev, 0x8_0000_0080) },
+        .{ &.{ 175, 1, 0x20, 2, 1, 0, 1000244001, 0, 0, 0x40, 4 }, w[14].address(dev, 0x4_0000_0040) },
+        .{ &.{ 59, 1, 0x20, 2, 1, 0, 16, 0, 0, 0, 12, 0, 3, 0, 7, 8, 9, 0, 0, 1, 0, 0x90, 9 }, w[15].newShader(dev, &.{ 7, 8, 9 }, 0x9_0000_0090) },
+        // No sets of descriptors; one range, of the program for computing, from 0.
+        .{ &.{ 68, 1, 0x20, 2, 1, 0, 30, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0x20, 0, 16, 0, 0, 1, 0, 0xa0, 10 }, w[16].newLayout(dev, 16, 0xa_0000_00a0) },
+        // No cache, one; the program: its shader, "main" with 5 bytes, no constants; its
+        // layout; made from no other.
+        .{ &.{ 66, 1, 0x20, 2, 0, 0, 1, 1, 0, 29, 0, 0, 0, 18, 0, 0, 0, 0x20, 0x90, 9, 5, 0, 0x6e69616d, 0, 0, 0, 0xa0, 10, 0, 0, 0, 0, 0, 1, 0, 0xb0, 11 }, w[17].newComputePipeline(dev, 0x9_0000_0090, 0xa_0000_00a0, 0xb_0000_00b0) },
     };
     for (cases, w[0..cases.len]) |c, *x| {
         try c[1];
@@ -579,6 +675,12 @@ test "commands for a device" {
     // One that fits only in part leaves nothing.
     var small: Writer = .{ .buffer = room[0..15] };
     try expectError(error.NoRoom, small.newFence(dev, 1));
+    try expectError(error.NoRoom, small.newShader(dev, &.{ 1, 2, 3 }, 1));
+    // Also where only the program does not fit, but what follows it would.
+    small.buffer = room[0..21];
+    try expectError(error.NoRoom, small.newShader(dev, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 1));
+    small.buffer = room[0..15];
+    try expectError(error.NoRoom, small.give(1, 2, &.{ 1, 2, 3, 4, 5 }));
     try expectEqual(0, small.words().len);
 }
 
@@ -592,8 +694,20 @@ test "a list" {
     try w.fill(id, 0x4_0000_0040, 0x1_0000_2000, 0x2_0000_3000, 0xcafe);
     try expectEqualSlices(u32, &.{ 118, 0, 0x70, 7, 0x40, 4, 0x2000, 1, 0x3000, 2, 0xcafe }, w.words());
     w.len = 0;
-    try w.forProcessor(id);
+    try w.forProcessor(id, .copies);
     try expectEqualSlices(u32, &.{ 126, 0, 0x70, 7, 0x1000, 0x4000, 0, 1, 1, 0, 46, 0, 0, 0x1000, 0x2000, 0, 0, 0, 0, 0, 0 }, w.words());
+    w.len = 0;
+    try w.forProcessor(id, .computing);
+    try expectEqualSlices(u32, &.{ 126, 0, 0x70, 7, 0x800, 0x4000, 0, 1, 1, 0, 46, 0, 0, 0x40, 0x2000, 0, 0, 0, 0, 0, 0 }, w.words());
+    w.len = 0;
+    try w.use(id, 0xb_0000_00b0);
+    try expectEqualSlices(u32, &.{ 93, 0, 0x70, 7, 1, 0xb0, 11 }, w.words());
+    w.len = 0;
+    try w.give(id, 0xa_0000_00a0, &.{ 5, 6, 7 });
+    try expectEqualSlices(u32, &.{ 132, 0, 0x70, 7, 0xa0, 10, 0x20, 0, 12, 12, 0, 5, 6, 7 }, w.words());
+    w.len = 0;
+    try w.compute(id, 32);
+    try expectEqualSlices(u32, &.{ 110, 0, 0x70, 7, 32, 1, 1 }, w.words());
     w.len = 0;
     try w.end(id);
     try expectEqualSlices(u32, &.{ 91, 1, 0x70, 7 }, w.words());
@@ -619,6 +733,11 @@ test "answers of a device" {
     try expectError(error.OtherAnswer, isReached(&.{ 37, 0 }));
     try expectError(error.CutShort, isReached(&.{38}));
 
+    try expectEqual(0x4_0000_1000, try addressOf(&.{ 175, 0x1000, 4 }));
+    try expectError(error.Missing, addressOf(&.{ 175, 0, 0 }));
+    try expectError(error.OtherAnswer, addressOf(&.{ 174, 0x1000, 4 }));
+    for (0..address_words) |n| try expectError(error.CutShort, addressOf((&[_]u32{ 175, 0x1000, 4 })[0..n]));
+
     const needs = [_]u32{ 30, 1, 0, 0x1000, 2, 0x100, 3, 0x81 };
     try expectEqual(needs.len, Requirements.answer_words);
     try expectEqual(Requirements{ .len = 0x2_0000_1000, .alignment = 0x3_0000_0100, .kinds = 0x81 }, try Requirements.read(&needs));
@@ -628,8 +747,8 @@ test "answers of a device" {
 }
 
 test "kinds of queues" {
-    // Video only, one without queues, and one for computing.
-    const good = [_]u32{ 7, 1, 0, 3, 3, 0 } ++ [_]u32{ 0x20, 1, 0, 1, 1, 1 } ++ [_]u32{ 1, 0, 0, 1, 1, 1 } ++ [_]u32{ 2, 4, 64, 1, 1, 1 };
+    // One for pictures only, one without queues, and one for computing.
+    const good = [_]u32{ 7, 1, 0, 3, 3, 0 } ++ [_]u32{ 5, 1, 0, 1, 1, 1 } ++ [_]u32{ 1, 0, 0, 1, 1, 1 } ++ [_]u32{ 2, 4, 64, 1, 1, 1 };
     try expectEqual(good.len, Queues.answerWords(3));
     try expectEqual(2, try Queues.read(&good, 3));
     try expectEqual(2, try Queues.read(&good, 16));

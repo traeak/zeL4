@@ -3455,7 +3455,10 @@ Not covered: a real GPU, more than one screen, and what a display server would a
     earlier. The other one draws in the buffer that is shown. With this device that
     is not seen, since it copies only when told to: the two buffers matter for a
     device that reads its buffer all the time.
-  - Not tested: input, colours, a cursor, and how fast it is.
+  - Not tested: input, colours, a cursor, and how fast it is. The terminal runs only
+    on the plain kernels and on the IOMMU ones behind `intel-iommu`: not with several
+    cores, the SKIM window or `amd-iommu`, nor on the IOMMU kernels without an IOMMU.
+    The pictures of steps 1 and 2 are tested on all of those.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -3364,9 +3364,10 @@ What was tried first, with a throwaway root task on QEMU 11.1.3 (2026-12-23):
   device is free again only after it was detached or the device was reset, and
   `dma.Pool.takeBack`, which holds that with an IOMMU it is free at once, must be
   told of such devices.
-- `virtio-gpu-gl-pci` with `venus=on` did not answer a single command. Why is not
-  known. Without Venus it answered, but there was no screendump, and it accepts
-  some of the wrong commands. It also depends on the host's GPU.
+- `virtio-gpu-gl-pci` with `venus=on` did not answer a single command. The cause,
+  found on 2026-12-24: the host's `virglrenderer` is built without Venus (M16).
+  Without Venus it answered, but there was no screendump, and it accepts some of the
+  wrong commands. It also depends on the host's GPU.
 
 Steps, each with its own commit:
 
@@ -3459,6 +3460,91 @@ Not covered: a real GPU, more than one screen, and what a display server would a
     on the plain kernels and on the IOMMU ones behind `intel-iommu`: not with several
     cores, the SKIM window or `amd-iommu`, nor on the IOMMU kernels without an IOMMU.
     The pictures of steps 1 and 2 are tested on all of those.
+
+**M16. Vulkan commands through Venus** (planned 2026-12-24). A program on zeL4 has the
+host's GPU do something, by Vulkan commands that QEMU's `virtio-gpu` passes on. The
+second part of the GPU in "Userspace, drivers and the GPU" below. It needs no kernel
+change.
+
+Not in it: a Vulkan library, a backend for `zig-nographicsapi`, shaders, pictures on
+the screen, and a native driver.
+
+What was tried first (2026-12-24, QEMU 11.1.3, `virglrenderer` 1.3.0):
+
+- **Why the device was silent (M15):** Void builds `virglrenderer` without Venus, and
+  without the program `virgl_render_server` that it needs. The library then refuses to
+  start, QEMU says so on its standard error and goes on, and no command is answered.
+  Both hosts have that package.
+- The same version built with `-Dvenus=true` starts, and offers Venus (capset 4). With
+  it `user/gpu` gets answers with `venus=on`. Its 2D test fails as it does on this
+  device without Venus: that accepts commands `virtio-gpu-pci` refuses.
+- Mesa's own Venus driver, on the host and without QEMU, finds the host's GPU through
+  that build. zeL4 has not sent a Vulkan command yet.
+- QEMU wants `blob=on` and `hostmem=` with `venus=on`. The memory is BAR 4 of the
+  device (256 MiB, 64-bit, prefetchable), and `user/devices` lists it.
+- `screendump` says "no surface" with `-display egl-headless`. So what the GPU did
+  has to be read back by the guest.
+- QEMU crashes when it is told to quit with this device, also with the host's own
+  library and without Venus. A test can't go by its exit code.
+
+What `virglrenderer`'s source says, not tried:
+
+- Commands may come through the virtio queue. The ring that Mesa's driver uses is not
+  needed for the first ones.
+- Answers go to memory that the host allocates (a blob with the number 0) and the guest
+  maps in BAR 4. Memory of the guest is refused for that.
+- **An ok for a submission says that it was sent, not that it was done.** After a
+  command it can't read, the host ignores all further ones of that context.
+
+Steps, each with its own commit:
+
+1. **The library for the tests.** A script in `tools/ref` fetches `virglrenderer` 1.3.0
+   by its checksum and builds it with Venus into `.ref/`. Only the QEMU of these tests
+   uses it. *Check: a small host program finds that the library offers Venus, and fails
+   with the host's own.*
+2. **One answer.** `user/virtio` learns the features and the shared memory of this
+   device, `user/virtio/gpu.zig` the commands for a context, blobs and submissions, and
+   a new module `user/venus` writes and reads Vulkan commands. The root task asks for
+   the version of Vulkan. *Check: a version comes back in the memory that held something
+   else before; a broken command is noticed within a bounded time and not waited for;
+   host tests for every encoded command and for answers that are cut short or wrong.*
+3. **Which GPU.** An instance, the physical devices, and their names and IDs. *Check: a
+   tool compares the PCI IDs with those the host has in `/sys/class/drm`.*
+4. **The GPU writes memory.** A device, a queue, a buffer in memory both can reach, and
+   a command buffer that fills a part of it; then a fence. It needs no shader. *Check:
+   the pattern is there after the fence, and nothing before and behind that part has
+   changed; a second pattern replaces the first.*
+
+Decisions proposed:
+
+- **A small encoder of our own,** for the commands that are used, about twenty. Mesa's
+  driver is a large C library and would need a C library on zeL4. The host's side alone
+  has 108,000 lines, nearly all generated.
+- One root task, `user/vulkan`, not for the USB stick, and a new step `test-venus`: both
+  kernels, on the plain, the SMP and the SKIM configuration, one CPU model, under KVM
+  and the emulator. What differs between hosts, such as names, is masked or not printed.
+- Every wait has a limit, and says what it waited for.
+
+To find out in the steps: how BAR 4 has to be mapped so that both sides see the same;
+whether fences on submissions tell when a command was done; whether any of it works with
+`iommu_platform=on`, which the IOMMU configuration would need.
+
+To decide by the user:
+
+- **Where the library comes from.** Proposed is step 1. The other way is a package with
+  Venus on both hosts. To build it, `weak-agent` lacks `meson`, `python3-yaml`,
+  `libepoxy-devel` and `MesaLib-devel`; whether a copy of this host's build runs there
+  is not known.
+- **Whether `test-venus` is one of the steps every change has to pass.** It needs a GPU
+  with a Vulkan driver on each host. Proposed: no, only for changes to what it tests.
+- **The licence of the encoder.** The description of the protocol and Mesa are MIT.
+  Proposed: written by hand as BSD-2-Clause, as the rest of `user/`, with no code copied.
+  If it is to be generated from their files, MIT code or notices come in.
+
+Not covered: speed, the ring, several programs that share the GPU, a driver in a process
+that crashes, and what `zig-nographicsapi` needs beyond this.
+
+*Status: planned.*
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

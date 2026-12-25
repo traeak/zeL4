@@ -36,11 +36,10 @@ const Display = struct {
     gpu: Gpu,
     width: u32,
     height: u32,
-    /// Whether the screen shows the resource.
-    on: bool = false,
-
-    /// The one resource, which has the client's buffer.
-    const resource = 1;
+    /// How many buffers the client has: resource n + 1 has buffer n.
+    frames: u32,
+    /// The one the screen shows, if it shows any.
+    on: ?u32 = null,
 
     fn init(s: *const msgs.Start) !Display {
         const device: virtio.Device = .{
@@ -53,10 +52,14 @@ const Display = struct {
         if (try finish(&g, try g.ask(.screens)) != .ok) return error.NoScreens;
         const all = g.screen(0) orelse return error.NoScreen;
         const len = msgs.bytes(all.width, all.height);
+        const step = msgs.frameBytes(all.width, all.height);
         if (s.data_len < len) return error.TooLarge;
-        var d: Display = .{ .gpu = g, .width = all.width, .height = all.height };
-        try d.must(.{ .create = .{ .resource = resource, .width = d.width, .height = d.height } });
-        try d.must(.{ .attach = .{ .resource = resource, .address = s.data, .len = @intCast(len) } });
+        var d: Display = .{ .gpu = g, .width = all.width, .height = all.height, .frames = if (s.data_len < step + len) 1 else 2 };
+        for (0..d.frames) |n| {
+            const resource: u32 = @intCast(n + 1);
+            try d.must(.{ .create = .{ .resource = resource, .width = d.width, .height = d.height } });
+            try d.must(.{ .attach = .{ .resource = resource, .address = s.data + n * step, .len = @intCast(len) } });
+        }
         return d;
     }
 
@@ -86,16 +89,27 @@ const Display = struct {
     fn show(d: *Display, words: [4]Word, crash: bool) !msgs.Status {
         const r = d.part(words) orelse return .outside;
         const whole = r.width == d.width and r.height == d.height;
-        if (!d.on and !whole) return .empty;
+        if (d.on == null and !whole) return .empty;
+        return d.put(d.on orelse 0, r, crash);
+    }
+
+    fn frame(d: *Display, n: Word, crash: bool) !msgs.Status {
+        if (d.frames <= n) return .outside;
+        return d.put(@intCast(n), .{ .width = d.width, .height = d.height }, crash);
+    }
+
+    /// Have the screen show that buffer, with this part of it as it is now.
+    fn put(d: *Display, n: u32, r: gpu.Rectangle, crash: bool) !msgs.Status {
+        const resource = n + 1;
         const offset = msgs.bytes(d.width, r.y) + msgs.bytes(r.x, 1);
         const copy = try d.gpu.ask(.{ .copy = .{ .resource = resource, .part = r, .offset = offset } });
         // As a bug would: behind the registers there is nothing.
         if (crash) _ = @as(*volatile u32, @ptrFromInt(msgs.common + 4096)).*;
         if (try finish(&d.gpu, copy) != .ok) return .failed;
-        if (!d.on) {
-            // Only now, with something to see.
+        if (d.on != n) {
+            // Only now, with all of it there.
             try d.must(.{ .show = .{ .screen = 0, .resource = resource, .part = r } });
-            d.on = true;
+            d.on = n;
         }
         return if (try finish(&d.gpu, try d.gpu.ask(.{ .flush = .{ .resource = resource, .part = r } })) == .ok) .ok else .failed;
     }
@@ -113,6 +127,7 @@ fn serve(s: *const msgs.Start) !noreturn {
         const status: msgs.Status = switch (op) {
             .size => .ok,
             .show => try d.show(words, requests == s.crash_at),
+            .frame => try d.frame(words[0], requests == s.crash_at),
             _ => .unsupported,
         };
         caps.setMR(0, d.width);

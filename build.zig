@@ -858,6 +858,7 @@ pub fn build(b: *std.Build) void {
             args: []const []const u8 = &.{},
             platform: bool = false,
             size: [2][]const u8 = .{ "1280", "800" },
+            text: bool = false,
         };
         const halt = "Kernel entry via";
         for ([_]GpuCase{
@@ -867,6 +868,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .task = iommu.gpu, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
             .{ .name = "vtd", .task = iommu.gpu, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true },
             .{ .name = "amd", .task = iommu.gpu, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .platform = true },
+            .{ .name = "text", .task = up.gpu_text, .ref = ref_kernel32, .zel4 = kernel32, .size = .{ "800", "600" }, .text = true },
+            .{ .name = "text-vtd", .task = iommu.gpu_text, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true, .size = .{ "800", "600" }, .text = true },
         }) |c| for (cpus) |cpu| {
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
@@ -890,6 +893,7 @@ pub fn build(b: *std.Build) void {
                 look.setName(b.fmt("screen-check {s} {s} {s}", .{ c.name, cpu, which }));
                 look.addFileArg(screen);
                 look.addArgs(&c.size);
+                if (c.text) look.addArg("--text");
                 look.has_side_effects = true;
                 test_gpu.dependOn(&look.step);
             }
@@ -2430,6 +2434,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = screenCheck(b, fbcon_check_mod, host) })).step);
+    // Its terminal, and what that writes.
+    for ([_][]const u8{ "terminal", "lines" }) |name| {
+        const module = b.createModule(.{ .root_source_file = b.path(b.fmt("user/gpu/{s}.zig", .{name})), .target = host, .optimize = optimize });
+        module.addAnonymousImport("font", .{ .root_source_file = b.path("kernel/plat/pc99/font.zig") });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
     // The bookkeeping of user/mem (M10, M11).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/mem/host_test.zig"),
@@ -2582,6 +2592,7 @@ const Configured = struct {
     net: *std.Build.Step.Compile,
     /// M15: the root task that drives a display.
     gpu: *std.Build.Step.Compile,
+    gpu_text: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2840,17 +2851,27 @@ fn configure(
     net_driver.root_module.addImport("e1000e", e1000e_module);
     net_task.root_module.addAnonymousImport("net_driver_elf", .{ .root_source_file = net_driver.getEmittedBin() });
     // gpu: M15, a display. For QEMU only.
+    // gpu_text: the same root task with a terminal for a client.
     const gpu_task = userImage(b, b.fmt("gpu-roottask{s}", .{suffix}), "user/gpu/main.zig", user_target, optimize);
+    const gpu_text_task = userImage(b, b.fmt("gpu-text-roottask{s}", .{suffix}), "user/gpu/main.zig", user_target, optimize);
     for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| gpu_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     gpu_task.root_module.addImport("virtio", virtio_module);
     // Its driver in a process, and that one's client.
-    for ([_][]const u8{ "driver", "client" }) |name| {
+    for ([_][]const u8{ "driver", "client", "text" }) |name| {
         const child = userImage(b, b.fmt("gpu-{s}{s}", .{ name, suffix }), b.fmt("user/gpu/{s}.zig", .{name}), user_target, optimize);
         child.root_module.strip = true;
         child.root_module.addImport("sel4", libsel4.sel4);
         child.root_module.addImport("rt", rt_module);
         if (std.mem.eql(u8, name, "driver")) child.root_module.addImport("virtio", virtio_module);
+        // The font of the kernel's console, BSD-2-Clause like the rest of this.
+        if (std.mem.eql(u8, name, "text")) child.root_module.addAnonymousImport("font", .{ .root_source_file = b.path("kernel/plat/pc99/font.zig") });
         gpu_task.root_module.addAnonymousImport(b.fmt("gpu_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
+    }
+    for (gpu_task.root_module.import_table.keys(), gpu_task.root_module.import_table.values()) |name, module| gpu_text_task.root_module.addImport(name, module);
+    for ([_]*std.Build.Step.Compile{ gpu_task, gpu_text_task }, [_]bool{ false, true }) |task, text| {
+        const o = b.addOptions();
+        o.addOption(bool, "text", text);
+        task.root_module.addOptions("options", o);
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
@@ -2926,6 +2947,7 @@ fn configure(
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,
+        .gpu_text = gpu_text_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,
@@ -3042,6 +3064,7 @@ fn screenCheck(b: *std.Build, ppm: *std.Build.Module, host: std.Build.ResolvedTa
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "picture", .module = b.createModule(.{ .root_source_file = b.path("user/gpu/picture.zig") }) },
+            .{ .name = "lines", .module = b.createModule(.{ .root_source_file = b.path("user/gpu/lines.zig") }) },
             .{ .name = "ppm", .module = ppm },
         },
     });

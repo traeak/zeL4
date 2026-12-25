@@ -3407,7 +3407,7 @@ To decide by the user, not needed for these steps:
 
 Not covered: a real GPU, more than one screen, and what a display server would add.
 
-*Status: steps 1 and 2 done (2026-12-24).*
+*Status: done (2026-12-24), steps 1 to 3.*
 - Step 1, a picture on the screen: `user/virtio/gpu.zig`, the root task `user/gpu`,
   and `tools/screen-check`. `zig build test-gpu`.
   - The root task shows one picture on all of the screen, writes another one over all
@@ -3439,6 +3439,23 @@ Not covered: a real GPU, more than one screen, and what a display server would a
   - Planted, 18 bugs, all caught.
   - Not tested: a driver that has the device read memory it was not given, and two
     clients.
+- Step 3, text and whole frames: `user/gpu/{terminal,lines,text}.zig`, and
+  `Op.frame` of the driver.
+  - The terminal is a client with two buffers. It draws all of the screen in the one
+    that is not shown and asks for that one. The driver has a resource for each, and
+    changes over once the device has copied all of it.
+  - It writes 64 lines, over twice what fits, in twelve frames, and its driver
+    crashes at the fifth. The next one goes on, and the terminal does not notice.
+    In the end it writes over both buffers, which is not seen.
+  - `screen-check --text` reads the screen back with the decoder of
+    `tools/fbcon-check`, and works out which rows are to be there in a way of its own.
+  - A second build of the root task, `gpu-text-roottask`, on a screen of 800x600: two
+    buffers of 1280x800 would take more slots than its CNode has.
+  - Planted, 10 bugs, 9 caught, one of them only after the driver crashed one frame
+    earlier. The other one draws in the buffer that is shown. With this device that
+    is not seen, since it copies only when told to: the two buffers matter for a
+    device that reads its buffer all the time.
+  - Not tested: input, colours, a cursor, and how fast it is.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -7,7 +7,9 @@
 // stopped, the memory reused, and all of it done again, with a driver that crashes
 // in the middle and one that goes on. The client's picture stays on the screen when
 // the machine halts, and tools/screen-check looks at it: that the device says ok
-// does not mean that it could read the memory. For QEMU only. Marker ZEL4-GPU-OK.
+// does not mean that it could read the memory. With
+// options.text the client is a terminal instead (text.zig). For QEMU only. Marker
+// ZEL4-GPU-OK.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -22,6 +24,7 @@ const irq = @import("irq");
 const proc = @import("proc");
 const picture = @import("picture.zig");
 const msgs = @import("protocol.zig");
+const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -277,6 +280,7 @@ fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const F
 
 const driver_image = @embedFile("gpu_driver_elf");
 const client_image = @embedFile("gpu_client_elf");
+const text_image = @embedFile("gpu_text_elf");
 
 const badge_driver = 1;
 const badge_driver_fault = 2;
@@ -471,6 +475,36 @@ fn session(h: *const Host, data: dma.Buffer, size: gpu.Rectangle, crash: bool) !
     return driver;
 }
 
+/// A terminal writes more than fits (text.zig), in two buffers in turns; its driver
+/// crashes on the way.
+fn text(h: *const Host, data: dma.Buffer) !void {
+    // Its first request is for the size, so this is its fifth frame, in the first
+    // buffer. The last one is in the second, so the next driver has to change over.
+    var one = try h.start(data, 6);
+    var spawner: proc.Spawner = .{ .objects = h.vspace.objects, .vspace = h.vspace, .scratch = scratch };
+    var client: proc.Process = try .create(&spawner, .{ .image = text_image, .endpoint = h.ep, .badge = badge_client, .fault_badge = badge_client_fault, .priority = 90 });
+    const pages = Room.client[0..pagesFor(data.cpu.len)];
+    try h.pool.share(data, &client.vspace, msgs.data, pages);
+    try client.give(&spawner, h.service.any(), msgs.slot_display, t.seL4_CapRights_new(1, 0, 0, 1), 0);
+    try client.start();
+    try hear(h.ep, badge_driver_fault, t.seL4_Fault_VMFault);
+    print("a terminal's driver crashes\n", .{});
+    try h.stop(&one);
+    expectEq("  slots with what it had, still in use", one.slots, 0);
+    _ = try h.start(data, 0);
+    try client.tcb.@"resume"();
+    try hear(h.ep, badge_client, msgs.label_text);
+    expectEq("frames the terminal had shown", caps.getMR(0), 12);
+    expectEq("  that failed", caps.getMR(1), 0);
+    expectStatus("a third buffer", caps.getMR(2), .outside);
+    expectStatus("  one with a number of more than 32 bits", caps.getMR(3), .outside);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, rt.process.exit_label);
+    try client.stop();
+    try h.pool.unshare(pages);
+    // The driver and the device stay as they are, for the screen to be looked at.
+}
+
 fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, size: gpu.Rectangle, iommu: ?*dma.Iommu) !void {
     const objects = vspace.objects;
     var io_bits: [32]u64 = undefined;
@@ -490,6 +524,7 @@ fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const
         .ep = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
         .service = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
     };
+    if (options.text) return text(&h, try pool.alloc(2 * msgs.frameBytes(size.width, size.height), .{ .space = h.space }, .read));
     const len = msgs.bytes(size.width, size.height);
 
     const old = try pool.alloc(len, .{ .space = h.space }, .read);

@@ -8,6 +8,7 @@ const pci = @import("pci");
 const virtio = @import("virtio.zig");
 const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
+const answer_at = virtio.gpu.answer_at;
 
 const Space = struct {
     regs: [256]u8 = @splat(0),
@@ -132,6 +133,35 @@ test "regions that can't be" {
     var single = good(2);
     single.add(2, 4, 0, 2, 0);
     try expectEqual(0, (try virtio.find(&single, function(0x1042), &bars)).?.notify_step);
+}
+
+test "memory of the device's" {
+    const f = function(0x1050);
+    const list = bars[0..2].* ++ [_]pci.Bar{.{ .index = 4, .kind = .mem64, .address = 0x80_0000_0000, .size = 0x3_0000_0000 }};
+    var s = good(0);
+    try expectEqual(null, try virtio.sharedMemory(&s, f, &list, 1));
+    // Its number, and the upper halves of the offset and the length.
+    const add = struct {
+        fn add(to: *Space, bar: u8, number: u8, offset: u64, len: u64) void {
+            to.add(8, bar, @truncate(offset), @truncate(len), @intCast(offset >> 32));
+            const at = to.regs[0x34];
+            to.regs[at + 5] = number;
+            to.end += 4;
+            std.mem.writeInt(u32, to.regs[at + 20 ..][0..4], @intCast(len >> 32), .little);
+        }
+    }.add;
+    add(&s, 4, 1, 0x1_0000_1000, 0x1_0000_2000);
+    add(&s, 0, 1, 0, 0x1000);
+    add(&s, 2, 1, 0, 0x1000);
+    add(&s, 4, 2, 0, 0x1000);
+    try expectEqual(virtio.Shared{ .address = 0x81_0000_1000, .len = 0x1_0000_2000 }, (try virtio.sharedMemory(&s, f, &list, 1)).?);
+    try expectEqual(virtio.Shared{ .address = 0x80_0000_0000, .len = 0x1000 }, (try virtio.sharedMemory(&s, f, &list, 2)).?);
+    try expectEqual(null, try virtio.sharedMemory(&s, f, &list, 0));
+    for ([_][2]u64{ .{ 0, 0 }, .{ 0x800, 0x1000 }, .{ 0x3_0000_1000, 0x1000 }, .{ 0x2_ffff_f000, 0x1001 }, .{ 0, 0x3_0000_0001 }, .{ 0x1000, 0xffff_ffff_ffff_f000 } }) |b| {
+        var bad = good(0);
+        add(&bad, 4, 1, b[0], b[1]);
+        try expectError(error.BadRegion, virtio.sharedMemory(&bad, f, &list, 1));
+    }
 }
 
 /// Registers that are only memory: what was written stays, whoever reads. The
@@ -266,10 +296,10 @@ test "a GPU's commands and answers" {
         const at = std.mem.readInt(u64, desc[0..8], .little) - 0x1000;
         try expectEqual(4 * c.words.len, std.mem.readInt(u32, desc[8..12], .little));
         for (c.words, 0..) |w, k| try expectEqual(w, std.mem.readInt(u32, room[at + 4 * k ..][0..4], .little));
-        try expectEqual(0, std.mem.readInt(u32, room[at + 64 ..][0..4], .little));
-        std.mem.writeInt(u32, room[at + 64 ..][0..4], c.kind, .little);
+        try expectEqual(0, std.mem.readInt(u32, room[at + answer_at ..][0..4], .little));
+        std.mem.writeInt(u32, room[at + answer_at ..][0..4], c.kind, .little);
         // Two screens, of which the second is on.
-        for ([_]u32{ 0, 0, 5, 5, 0, 0, 10, 20, 800, 600, 1, 0 }, 0..) |w, k| std.mem.writeInt(u32, room[at + 64 + 24 + 4 * k ..][0..4], w, .little);
+        for ([_]u32{ 0, 0, 5, 5, 0, 0, 10, 20, 800, 600, 1, 0 }, 0..) |w, k| std.mem.writeInt(u32, room[at + answer_at + 24 + 4 * k ..][0..4], w, .little);
         std.mem.writeInt(u32, room[156 + 8 * (i % 8) ..][0..4], token, .little);
         std.mem.writeInt(u32, room[160 + 8 * (i % 8) ..][0..4], c.written, .little);
         std.mem.writeInt(u16, room[154..156], @intCast(i + 1), .little);
@@ -290,6 +320,58 @@ test "a GPU's commands and answers" {
     for (0..2) |_| _ = try g.ask(.screens);
     try expectError(error.Full, g.ask(.screens));
     for (room[small..]) |x| try expectEqual(0xee, x);
+}
+
+test "a GPU's commands with contexts" {
+    var s: Still = .{};
+    s.common.num_queues = 1;
+    s.common.queue_size = 64;
+    s.common.device_feature = 0b1;
+    const Gpu = virtio.gpu.Gpu(8);
+    const f = virtio.gpu.feature;
+    var room: [virtio.gpu.bytes(8)]u8 align(16) = @splat(0xee);
+    try expectError(error.Features, Gpu.initWith(f.blobs, s.device(), &room, 0x1000, 8, virtio.no_vector));
+    s.common.device_feature = 0b11001;
+    var g: Gpu = try .initWith(f.contexts | f.blobs | f.kinds, s.device(), &room, 0x1000, 8, virtio.no_vector);
+
+    const Case = struct { command: virtio.gpu.Command, words: []const u32, written: u32 = 24, kind: u32 = 0x1100, more: [4]u32 = @splat(0), is: virtio.gpu.Status = .ok };
+    for ([_]Case{
+        .{ .command = .{ .kind = 2 }, .words = &.{ 0x108, 0, 0, 0, 0, 0, 2, 0 }, .kind = 0x1102, .written = 39, .is = .unknown },
+        .{ .command = .{ .kind = 2 }, .words = &.{ 0x108, 0, 0, 0, 0, 0, 2, 0 }, .kind = 0x1100, .written = 40, .is = .unknown },
+        .{ .command = .{ .kind = 2 }, .words = &.{ 0x108, 0, 0, 0, 0, 0, 2, 0 }, .kind = 0x1102, .written = 40, .more = .{ 4, 1, 160, 0 } },
+        .{ .command = .{ .begin = .{ .context = 9, .kind = 4 } }, .words = &([_]u32{ 0x200, 0, 0, 0, 9, 0, 0, 4 } ++ @as([16]u32, @splat(0))) },
+        .{ .command = .{ .allocate = .{ .context = 9, .resource = 7, .len = 0x1_0000_2000 } }, .words = &.{ 0x10c, 0, 0, 0, 9, 0, 7, 2, 1, 0, 0, 0, 0x2000, 1 } },
+        .{ .command = .{ .use = .{ .context = 9, .resource = 7 } }, .words = &.{ 0x202, 0, 0, 0, 9, 0, 7, 0 } },
+        .{ .command = .{ .map = .{ .resource = 7, .offset = 0x1_0000_3000 } }, .words = &.{ 0x208, 0, 0, 0, 0, 0, 7, 0, 0x3000, 1 }, .kind = 0x1106, .written = 31, .is = .unknown },
+        .{ .command = .{ .map = .{ .resource = 7, .offset = 0x1_0000_3000 } }, .words = &.{ 0x208, 0, 0, 0, 0, 0, 7, 0, 0x3000, 1 }, .kind = 0x1106, .written = 32, .more = .{ 0xf1, 0, 0, 0 } },
+        .{ .command = .{ .submit = .{ .context = 9, .words = &.{ 5, 6, 7 }, .fence = null } }, .words = &.{ 0x207, 0, 0, 0, 9, 0, 12, 0, 5, 6, 7 } },
+        .{ .command = .{ .submit = .{ .context = 9, .words = &.{5}, .fence = 0x3_0000_0002 } }, .words = &.{ 0x207, 3, 2, 3, 9, 0, 4, 0, 5 } },
+        .{ .command = .{ .unmap = .{ .resource = 7 } }, .words = &.{ 0x209, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0x1200, .is = .failed },
+        .{ .command = .{ .end = .{ .context = 9 } }, .words = &.{ 0x201, 0, 0, 0, 9, 0 }, .kind = 0x1106, .is = .unknown },
+    }, 0..) |c, i| {
+        const token = try g.ask(c.command);
+        const desc = room[@as(usize, token) * 16 ..];
+        const at = std.mem.readInt(u64, desc[0..8], .little) - 0x1000;
+        try expectEqual(4 * c.words.len, std.mem.readInt(u32, desc[8..12], .little));
+        for (c.words, 0..) |w, k| try expectEqual(w, std.mem.readInt(u32, room[at + 4 * k ..][0..4], .little));
+        std.mem.writeInt(u32, room[at + answer_at ..][0..4], c.kind, .little);
+        for (c.more, 0..) |w, k| std.mem.writeInt(u32, room[at + answer_at + 24 + 4 * k ..][0..4], w, .little);
+        std.mem.writeInt(u32, room[156 + 8 * (i % 8) ..][0..4], token, .little);
+        std.mem.writeInt(u32, room[160 + 8 * (i % 8) ..][0..4], c.written, .little);
+        std.mem.writeInt(u16, room[154..156], @intCast(i + 1), .little);
+        try expectEqual(virtio.gpu.Answer{ .token = token, .status = c.is }, (try g.take()).?);
+        if (i == 1) try expectEqual(null, g.offered);
+        if (i == 6) try expectEqual(.none, g.caching);
+    }
+    try expectEqual(virtio.gpu.Kind{ .number = 4, .version = 1, .len = 160 }, g.offered.?);
+    try expectEqual(.cached, g.caching);
+    // The longest there may be ends before the place of the answer.
+    const long: [virtio.gpu.max_submission + 1]u32 = @splat(3);
+    try expectError(error.TooLong, g.ask(.{ .submit = .{ .context = 9, .words = &long, .fence = null } }));
+    const token = try g.ask(.{ .submit = .{ .context = 9, .words = long[1..], .fence = null } });
+    const at = std.mem.readInt(u64, room[@as(usize, token) * 16 ..][0..8], .little) - 0x1000;
+    try expectEqual(3, std.mem.readInt(u32, room[at + answer_at - 4 ..][0..4], .little));
+    try expectEqual(0, std.mem.readInt(u32, room[at + answer_at ..][0..4], .little));
 }
 
 test {

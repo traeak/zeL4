@@ -104,6 +104,30 @@ pub fn find(config: anytype, f: pci.Function, bars: []const pci.Bar) !?Regions {
     };
 }
 
+/// Memory of the device's that is in a BAR (4.1.4.7), by its number, which each
+/// kind of device gives. Null if there is none of that number.
+pub const Shared = struct { address: u64, len: u64 };
+
+pub fn sharedMemory(config: anytype, f: pci.Function, bars: []const pci.Bar, number: u8) !?Shared {
+    const Bus = pci.Bus(@TypeOf(config.*));
+    var it = try Bus.capabilities(config, f);
+    while (try it.next()) |c| {
+        if (c.id != cap_vendor) continue;
+        const at: u12 = c.at;
+        if (try config.read(u8, f.address, at + 3) != 8 or try config.read(u8, f.address, at + 5) != number) continue;
+        const bar = try config.read(u8, f.address, at + 4);
+        const b = for (bars) |b| {
+            if (b.index == bar) break b;
+        } else continue;
+        if (b.kind == .io or b.address == 0) continue;
+        const offset = @as(u64, try config.read(u32, f.address, at + 16)) << 32 | try config.read(u32, f.address, at + 8);
+        const len = @as(u64, try config.read(u32, f.address, at + 20)) << 32 | try config.read(u32, f.address, at + 12);
+        if (len == 0 or offset % 4096 != 0 or b.size < offset or b.size - offset < len) return error.BadRegion;
+        return .{ .address = b.address + offset, .len = len };
+    }
+    return null;
+}
+
 /// Section 4.1.4.3. The 64-bit ones may be written in halves, and are.
 pub const Common = extern struct {
     device_feature_select: u32,

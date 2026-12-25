@@ -3540,7 +3540,7 @@ Decided by the user (2026-12-24):
 Not covered: speed, the ring, several programs that share the GPU, a driver in a process
 that crashes, and what `zig-nographicsapi` needs beyond this.
 
-*Status: step 1 done (2026-12-25).*
+*Status: steps 1 and 2 done (2026-12-25).*
 - Step 1, the library: `tools/ref/virglrenderer.sh` and `tools/venus-check`.
   `zig build test-venus`.
   - The script checks the hash of the unpacked archive. Two servers have the same
@@ -3554,6 +3554,31 @@ that crashes, and what `zig-nographicsapi` needs beyond this.
   - A copy of this host's build runs on `weak-agent`, which lacks what is needed to
     build it. The path of the render server is given in the environment for that.
   - Not tested: a host without a Vulkan driver.
+- Step 2, one answer: `user/vulkan` gets the version of Vulkan from the host's GPU
+  driver, on both kernels. `virtio.sharedMemory` finds the memory in the BAR,
+  `user/virtio/gpu.zig` has the commands with contexts, and `user/venus` writes the
+  Vulkan commands.
+  - **When an answer is there:** a submission with a fence is answered when the
+    renderer is done with it, and Vulkan's answer is in the memory then. Without a
+    fence the answer has to be waited for in the memory.
+  - **After a command the renderer can't read,** its process for that context ends. A
+    fence submitted later was not reached in 10 seconds, on either kernel; by the
+    library's source that depends on timing. So the test submits without a fence there,
+    and waits a second for an answer in the memory. The same wait, with a limit of ten
+    seconds, finds the answer of a good context. A new context works at once.
+  - The memory for answers is the host's ordinary memory, and the device says to map it
+    cached. The test does. Mapped uncacheable it passed too, once under KVM and once in
+    the emulator, both on `weak-agent`.
+  - Only the major version (1) and that the minor is at least 1 are checked; the version
+    itself is not printed, since it differs between hosts.
+  - `test-venus`: both kernels print the same on the plain, SMP (four cores) and SKIM
+    configurations, `-cpu EPYC`, KVM and emulator. By hand once under KVM on the other
+    three CPU models. It passes with AMD's cards (`weak-agent`, the dev host) and with
+    NVIDIA's own driver (`bellatrix-agent`).
+  - Planted, 18 bugs, all caught: 13 by the host tests, 5 by `test-venus`.
+  - Not tested: `iommu_platform=on`, interrupts from this device (the root task polls),
+    a device with less memory in the BAR, more than one context at a time, and a
+    submission longer than 120 words, which is refused.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

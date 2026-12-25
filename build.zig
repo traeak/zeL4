@@ -30,7 +30,7 @@
 //                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
 //                             test-fbcon-remap-grub, both consoles with their own mapping
 //   zig build virglrenderer   QEMU's renderer, with Venus (.ref/virglrenderer; fetches it)
-//   zig build test-venus      whether that can do what M16 needs
+//   zig build test-venus      Vulkan commands for the host's GPU (M16)
 //   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
@@ -101,15 +101,17 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const venus_check = b.addExecutable(.{ .name = "venus-check", .root_module = venus_check_mod });
-    const test_venus = b.step("test-venus", "Whether QEMU's renderer, built with Venus, can do what M16 needs");
-    {
+    const test_venus = b.step("test-venus", "Vulkan commands (user/vulkan) for the host's GPU, on both kernels, through QEMU's renderer built with Venus (M16)");
+    const virgl_server = ".ref/virglrenderer/libexec/virgl_render_server";
+    const venus_ready = ready: {
         const run = b.addRunArtifact(venus_check);
         run.step.dependOn(&virgl_build.step);
         run.addArg(".ref/virglrenderer/lib/libvirglrenderer.so.1");
-        run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", ".ref/virglrenderer/libexec/virgl_render_server");
+        run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", virgl_server);
         run.has_side_effects = true;
         test_venus.dependOn(&run.step);
-    }
+        break :ready &run.step;
+    };
 
     const bfgen = b.addExecutable(.{
         .name = "bfgen",
@@ -931,6 +933,44 @@ pub fn build(b: *std.Build) void {
             diff.has_side_effects = true;
             test_gpu.dependOn(&diff.step);
         };
+    }
+
+    // M16: user/vulkan on QEMU's virtio-gpu with Venus, for which QEMU gets the
+    // renderer that was built for this.
+    {
+        const halt = "Kernel entry via";
+        for ([_]struct { []const u8, *std.Build.Step.Compile, std.Build.LazyPath, std.Build.LazyPath, []const []const u8 }{
+            .{ "plain", up.vulkan, ref_kernel32, kernel32, &.{} },
+            .{ "skim", up.vulkan, ref_skim_kernel32, kernel_skim32, &.{} },
+            .{ "smp", smp.vulkan, ref_smp_kernel32, kernel_smp32, &.{ "-smp", "4" } },
+        }) |c| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ c[2], c[3] }, [_][]const u8{ "ref", "zel4" }, &logs) |k, which, *log| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("vulkan {s} {s}{s}", .{ c[0], which, if (kvm) " (kvm)" else "" }));
+                run.step.dependOn(venus_ready);
+                run.setEnvironmentVariable("LD_LIBRARY_PATH", ".ref/virglrenderer/lib");
+                run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", virgl_server);
+                run.addArgs(&.{ "--expect", "ZEL4-VULKAN-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                log.* = run.addPrefixedOutputFileArg("--save=", b.fmt("vulkan-{s}-{s}.log", .{ c[0], which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(qemu_cpu, kvm));
+                run.addArgs(c[4]);
+                run.addArgs(&.{ "-display", "egl-headless", "-vga", "none", "-device", "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M" });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c[1]);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff vulkan {s}", .{c[0]}));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_venus.dependOn(&diff.step);
+        }
     }
 
     const test_bootlog_iommu = b.step("test-bootlog-iommu", "Compare zeL4's IOMMU kernel with the IOMMU reference, boot log to halt (M9)");
@@ -2446,7 +2486,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host,
@@ -2619,6 +2659,8 @@ const Configured = struct {
     /// M15: the root task that drives a display.
     gpu: *std.Build.Step.Compile,
     gpu_text: *std.Build.Step.Compile,
+    /// M16: the root task that sends the host's GPU Vulkan commands.
+    vulkan: *std.Build.Step.Compile,
     /// What of the kernel a user address space maps (the SKIM window).
     kwindow: *std.Build.Step.Compile,
     regs: *std.Build.Step.Compile,
@@ -2899,6 +2941,11 @@ fn configure(
         o.addOption(bool, "text", text);
         task.root_module.addOptions("options", o);
     }
+    // vulkan: M16, commands for the host's GPU. For QEMU only.
+    const vulkan_task = userImage(b, b.fmt("vulkan-roottask{s}", .{suffix}), "user/vulkan/main.zig", user_target, optimize);
+    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| vulkan_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    vulkan_task.root_module.addImport("virtio", virtio_module);
+    vulkan_task.root_module.addImport("venus", b.createModule(.{ .root_source_file = b.path("user/venus/venus.zig") }));
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -2974,6 +3021,7 @@ fn configure(
         .net = net_task,
         .gpu = gpu_task,
         .gpu_text = gpu_text_task,
+        .vulkan = vulkan_task,
         .kwindow = kwindow,
         .races = races,
         .dma = dma,

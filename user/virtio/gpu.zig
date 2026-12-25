@@ -6,6 +6,13 @@
 // and has it flushed to the screen that shows the resource. Several commands can
 // be under way; the caller fetches the answers. Single-threaded.
 //
+// Some devices also pass on commands of a program to a renderer on the host (M16;
+// section 5.7.6.8 ff.): the program makes a context of a kind the device offers,
+// and submits commands, whose form is the kind's. Memory that the host allocates
+// is a resource too (a blob), and can be mapped in memory of the device's that is
+// in a BAR (virtio.sharedMemory). **That a submission is answered with ok does not
+// mean that the renderer could read the commands.**
+//
 // **The device may keep the addresses of attached memory in its own form**, and
 // then reads it though an IOMMU was told to stop that (QEMU does). The memory is
 // free again only once it was detached, and that answered, or after a reset.
@@ -16,6 +23,16 @@ const virtio = @import("virtio.zig");
 
 /// The device's IDs in the PCI header; it has no older one.
 pub const device_id = 0x1050;
+
+/// What a device has to offer for the commands with contexts.
+pub const feature = struct {
+    pub const contexts: u64 = 1 << 0;
+    pub const blobs: u64 = 1 << 3;
+    /// Contexts of a chosen kind, with fences of their own.
+    pub const kinds: u64 = 1 << 4;
+};
+/// The number of the memory where blobs are mapped.
+pub const blob_memory = 1;
 
 pub const Rectangle = extern struct { x: u32 = 0, y: u32 = 0, width: u32, height: u32 };
 
@@ -39,6 +56,23 @@ pub const Command = union(enum) {
     copy: struct { resource: u32, part: Rectangle, offset: u64 },
     /// What was copied is to be seen.
     flush: struct { resource: u32, part: Rectangle },
+    /// The kind of contexts that is this one of the device's list, counted from 0;
+    /// fetch it with `offered`.
+    kind: u32,
+    /// A context with this number, which is not 0 and not taken.
+    begin: struct { context: u32, kind: u8 },
+    end: struct { context: u32 },
+    /// Memory that the host allocates, whole pages, for a context, as a resource.
+    allocate: struct { context: u32, resource: u32, len: u64 },
+    /// Let a context use a resource.
+    use: struct { context: u32, resource: u32 },
+    /// Have an allocated resource appear at this offset of the blob memory; fetch
+    /// how it has to be cached with `caching`.
+    map: struct { resource: u32, offset: u64 },
+    unmap: struct { resource: u32 },
+    /// Commands for the renderer. With a fence, any number, the answer comes only
+    /// when it is done with them.
+    submit: struct { context: u32, words: []const u32, fence: ?u64 },
     /// Something else, for tests.
     other: u32,
 
@@ -54,7 +88,26 @@ pub const Command = union(enum) {
             .copy => 0x105,
             .attach => 0x106,
             .detach => 0x107,
+            .kind => 0x108,
+            .allocate => 0x10c,
+            .begin => 0x200,
+            .end => 0x201,
+            .use => 0x202,
+            .submit => 0x207,
+            .map => 0x208,
+            .unmap => 0x209,
             .other => |n| n,
+        };
+        w[4] = switch (c) {
+            inline .begin, .end, .allocate, .use, .submit => |x| x.context,
+            else => 0,
+        };
+        if (c == .submit) if (c.submit.fence) |n| {
+            // A fence of the context, of its first line: that of the commands
+            // being read.
+            w[1] = 1 | 2;
+            w[2] = @truncate(n);
+            w[3] = @intCast(n >> 32);
         };
         return 6 + @as(usize, switch (c) {
             .screens, .other => 0,
@@ -66,6 +119,16 @@ pub const Command = union(enum) {
             .show => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, x.screen, x.resource }),
             .copy => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, @truncate(x.offset), @intCast(x.offset >> 32), x.resource, 0 }),
             .flush => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, x.resource, 0 }),
+            .kind => |n| put(b, &.{ n, 0 }),
+            // Without a name, which has its place all the same.
+            .begin => |x| 16 + put(b, &.{ 0, x.kind }),
+            .end => 0,
+            // The host's memory, to be mapped, that is nothing else's (0).
+            .allocate => |x| put(b, &.{ x.resource, 2, 1, 0, 0, 0, @truncate(x.len), @intCast(x.len >> 32) }),
+            .use => |x| put(b, &.{ x.resource, 0 }),
+            .map => |x| put(b, &.{ x.resource, 0, @truncate(x.offset), @intCast(x.offset >> 32) }),
+            .unmap => |x| put(b, &.{ x.resource, 0 }),
+            .submit => |x| put(b, &.{ @intCast(4 * x.words.len), 0 }) + put(b[2..], x.words),
         });
     }
 
@@ -74,7 +137,23 @@ pub const Command = union(enum) {
         return from.len;
     }
 };
-const max_words = 14;
+const max_words = 128;
+/// The most words of one submission.
+pub const max_submission = max_words - 8;
+
+/// The kind of an answer of ok, and how long it is.
+fn expected(c: Command) struct { kind: u32, len: u32 } {
+    return switch (c) {
+        .screens => .{ .kind = 0x1101, .len = screens_bytes },
+        .kind => .{ .kind = 0x1102, .len = header_bytes + 16 },
+        .map => .{ .kind = 0x1106, .len = header_bytes + 8 },
+        else => .{ .kind = 0x1100, .len = header_bytes },
+    };
+}
+
+/// A kind of contexts, and what the device says of it is so long.
+pub const Kind = struct { number: u32, version: u32, len: u32 };
+pub const Caching = enum(u4) { none = 0, cached = 1, uncached = 2, write_combining = 3, _ };
 
 pub const Status = enum {
     ok,
@@ -92,11 +171,14 @@ pub const Status = enum {
 };
 pub const Answer = struct { token: u16, status: Status };
 
-pub const Error = virtio.Error || @import("queue.zig").Error;
+pub const Error = virtio.Error || @import("queue.zig").Error || error{
+    /// More than max_submission words.
+    TooLong,
+};
 
 /// A command and its answer.
-const slot_bytes = 512;
-const answer_at = 64;
+const slot_bytes = 1024;
+pub const answer_at = 512;
 const header_bytes = 24;
 const max_screens = 16;
 const screens_bytes = header_bytes + max_screens * 24;
@@ -123,16 +205,24 @@ pub fn Gpu(comptime max: u16) type {
         address: u64,
         taken: std.StaticBitSet(max / 2) = .empty,
         slot_of: [max]u16 = undefined,
-        /// By slot: whether its answer has the screens.
-        asks_screens: [max / 2]bool = undefined,
+        /// By slot: what an ok looks like.
+        ok: [max / 2]@typeInfo(@TypeOf(expected)).@"fn".return_type.? = undefined,
         /// The answer to the last such command.
         sizes: [max_screens]?Rectangle = @splat(null),
+        /// The answers to the last `kind` and the last `map` that were ok.
+        offered: ?Kind = null,
+        caching: Caching = .none,
 
         /// Bring it up, from whatever state it is in: it shows nothing then. It
         /// may be a bus master by now, and reaches the memory.
         pub fn init(device: virtio.Device, memory: []align(16) volatile u8, address: u64, size: u16, vector: u16) Error!Self {
+            return initWith(0, device, memory, address, size, vector);
+        }
+
+        /// The same with a device that must have these features.
+        pub fn initWith(needed: u64, device: virtio.Device, memory: []align(16) volatile u8, address: u64, size: u16, vector: u16) Error!Self {
             if (size < 2 or max < size or memory.len < bytes(size)) return error.BadSize;
-            _ = try device.begin(0, 0);
+            _ = try device.begin(needed, 0);
             const q: virtio.Queue(max) = try .init(memory[0..slotsAt(size)], address, size);
             const bell = try device.setQueue(0, &q, vector);
             device.start();
@@ -140,6 +230,7 @@ pub fn Gpu(comptime max: u16) type {
         }
 
         pub fn ask(g: *Self, c: Command) Error!u16 {
+            if (c == .submit and max_submission < c.submit.words.len) return error.TooLong;
             const free = g.taken.complement().findFirstSet() orelse return error.Full;
             if (g.queue.size / 2 <= free) return error.Full;
             var w: [max_words]u32 = undefined;
@@ -151,11 +242,11 @@ pub fn Gpu(comptime max: u16) type {
             const at = g.address + free * slot_bytes;
             const token = try g.queue.add(&.{
                 .{ .address = at, .len = @intCast(4 * n), .write = false },
-                .{ .address = at + answer_at, .len = if (c == .screens) screens_bytes else header_bytes, .write = true },
+                .{ .address = at + answer_at, .len = expected(c).len, .write = true },
             });
             g.taken.set(free);
             g.slot_of[token] = @intCast(free);
-            g.asks_screens[free] = c == .screens;
+            g.ok[free] = expected(c);
             g.bell.ring();
             return token;
         }
@@ -166,13 +257,11 @@ pub fn Gpu(comptime max: u16) type {
             const slot = g.slot_of[done.token];
             g.taken.unset(slot);
             const w = g.words(slot)[answer_at / 4 ..];
-            const with_screens = g.asks_screens[slot];
+            const ok = g.ok[slot];
             // Once: the device can change it.
             const kind = w[0];
-            const all: u32 = if (with_screens and kind == 0x1101) screens_bytes else header_bytes;
-            const status: Status = if (done.written < all) .unknown else switch (kind) {
-                0x1100 => if (with_screens) .unknown else .ok,
-                0x1101 => if (with_screens) .ok else .unknown,
+            const all: u32 = if (kind == ok.kind) ok.len else header_bytes;
+            const status: Status = if (done.written < all) .unknown else if (kind == ok.kind) .ok else switch (kind) {
                 0x1200 => .failed,
                 0x1201 => .out_of_memory,
                 0x1202 => .no_such_screen,
@@ -180,10 +269,16 @@ pub fn Gpu(comptime max: u16) type {
                 0x1205 => .bad_parameter,
                 else => .unknown,
             };
-            if (with_screens and status == .ok) for (&g.sizes, 0..) |*s, i| {
-                const e = w[header_bytes / 4 + 6 * i ..];
-                const r: Rectangle = .{ .x = e[0], .y = e[1], .width = e[2], .height = e[3] };
-                s.* = if (e[4] == 0 or r.width == 0 or r.height == 0) null else r;
+            const more = w[header_bytes / 4 ..];
+            if (status == .ok) switch (kind) {
+                0x1101 => for (&g.sizes, 0..) |*s, i| {
+                    const e = more[6 * i ..];
+                    const r: Rectangle = .{ .x = e[0], .y = e[1], .width = e[2], .height = e[3] };
+                    s.* = if (e[4] == 0 or r.width == 0 or r.height == 0) null else r;
+                },
+                0x1102 => g.offered = .{ .number = more[0], .version = more[1], .len = more[2] },
+                0x1106 => g.caching = @fromBackingInt(@as(u4, @truncate(more[0]))),
+                else => {},
             };
             return .{ .token = done.token, .status = status };
         }

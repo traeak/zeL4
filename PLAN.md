@@ -3632,6 +3632,99 @@ The steps:
     by one: the end of the context does that, and the renderer notes it on its standard
     error.
 
+**M17. Shaders and pictures through Venus** (planned 2026-12-25). The host's GPU runs
+programs that zeL4 gives it and draws pictures, and `zig-nographicsapi` gets a backend on
+zeL4 that draws its first example. More of the second part of the GPU in "Userspace,
+drivers and the GPU" below. It needs no kernel change.
+
+Not in it: a native driver (M18), speed, windows, input, and changes to
+`zig-nographicsapi`.
+
+What was tried first (2026-12-25, QEMU 11.1.3, both hosts under KVM, in a scratch copy):
+
+- **The screen can be checked.** `screendump` says "no surface" also when a picture is
+  shown, and by QEMU's source always does with this display. A VNC server beside it
+  (`-vnc unix:...`) has the picture: 128 x 128 pixels, all right.
+- **Showing the memory of a Vulkan object directly** (`SET_SCANOUT_BLOB`) works with
+  AMD's driver. With NVIDIA's the device says ok and the screen stays black.
+- **Copied by the processor** into a 2D resource of the same device, as `user/gpu` does,
+  the picture arrives with both.
+- **`NoGraphicsAPI.zig` compiles for zeL4 as it is,** with a file of ours in the place of
+  its `vulkan.zig` and an empty `metal.zig` beside it. Only one function and one draw were
+  tried, compiled and not run.
+
+What the sources say, not tried:
+
+- **Descriptor heaps** (`VK_EXT_descriptor_heap`), which the library's Vulkan backend
+  needs, are not in `virglrenderer` 1.3.0. Upstream has them since February 2026, days
+  after that release, and there is no later one.
+- **`VK_KHR_device_address_commands`,** which it needs too, is in no version of Venus. So
+  a backend on zeL4 has to find the buffer that an address belongs to.
+- The library's triangle uses neither: no textures, no data, no copies.
+
+Steps, each with its own commit:
+
+1. **A compute shader.** Longer submissions (120 words are too few for a shader), a
+   shader module, a pipeline, and the address of a buffer given to the shader, as the
+   library does it, so without descriptors. *Check: each word of the buffer is what the
+   shader has to compute from its place and from a number given with the call; a second
+   call with another number changes all of them, and nothing around the part changes.*
+2. **A triangle into an image.** An image, a graphics pipeline and dynamic rendering, then
+   a copy into memory that zeL4 sees. *Check: the background is exact; inside the triangle
+   the colours are those between its corners, within a small tolerance; the edge is where
+   it has to be, within a pixel; nothing behind the picture changes.* GPUs may round
+   differently, so the picture is not compared with a stored one.
+3. **On the screen.** The same picture on `virtio-gpu`'s screen, by both ways above.
+   *Check: a tool reads the screen through VNC, and compares it pixel for pixel with what
+   zeL4 read back. The copied one has to be right on every host, the direct one with
+   AMD's driver; with NVIDIA's it is reported and not required.*
+4. **The library's triangle.** In two parts:
+   - **First part:** a backend for the functions that the triangle example calls: device,
+     pipeline, command pools, timeline semaphores, frames, render pass and draw. A root
+     task makes the example's calls in the same order. Its window, its loading of files
+     and its endless loop have no counterpart: the frame goes to the screen of step 3,
+     the shaders are in the image, and it stops after some frames. *Check: the picture on
+     the screen, as in step 3, after several frames.*
+   - **Second part, to be decided after the first:** memory, copies, textures and the
+     cube. It needs descriptor heaps, so a later `virglrenderer`, or a table of textures
+     in their place and shaders compiled for that.
+
+How zeL4 uses the library:
+
+- By its public API, from a copy beside this repository (`../zig-nographicsapi`, or
+  `-Dnographicsapi=`), as upstream's seL4 is. The build puts `NoGraphicsAPI.zig` and our
+  backend into one generated directory. Nothing of it is in this repository, and it is
+  not changed.
+- The backend is `user/nographicsapi/`. What needs the library has a step of its own,
+  `test-nographicsapi`: without the library the rest builds as before, and that step says
+  what is missing.
+- For a later move into the library: a way to choose the backend in `NoGraphicsAPI.zig`,
+  which now knows two by the operating system, and a licence notice, since it is MIT and
+  this is BSD-2-Clause.
+
+Decisions proposed:
+
+- **Shaders** are written in Slang, as the library's, with the compiled SPIR-V beside them
+  in the repository. A step compares the two where `slangc` is found. So neither the
+  build nor the other hosts need it.
+- Steps 1 to 3 extend `user/vulkan`, `user/venus` and `test-venus`. As that,
+  `test-nographicsapi` is not one of the steps every change has to pass.
+- `virglrenderer` stays 1.3.0 up to and including the first part of step 4.
+
+For the user to decide, none of it before the second part of step 4:
+
+- **Whether to do that part at all** before a native driver, which would need none of
+  Venus.
+- **Which `virglrenderer`:** a commit of February 2026, just after 1.3.0, or a table of
+  textures and no new library. A commit has to be built on a host that has what that
+  needs, which so far only the development machine has, and `test-venus` run again.
+
+To find out in the steps: whether both hosts' drivers offer descriptor heaps through
+Venus; whether timeline semaphores work with a poll from zeL4; how large a submission may
+be.
+
+*Status: planned.*
+
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 

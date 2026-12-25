@@ -341,6 +341,7 @@ test "a GPU's commands with contexts" {
         .{ .command = .{ .kind = 2 }, .words = &.{ 0x108, 0, 0, 0, 0, 0, 2, 0 }, .kind = 0x1102, .written = 40, .more = .{ 4, 1, 160, 0 } },
         .{ .command = .{ .begin = .{ .context = 9, .kind = 4 } }, .words = &([_]u32{ 0x200, 0, 0, 0, 9, 0, 0, 4 } ++ @as([16]u32, @splat(0))) },
         .{ .command = .{ .allocate = .{ .context = 9, .resource = 7, .len = 0x1_0000_2000 } }, .words = &.{ 0x10c, 0, 0, 0, 9, 0, 7, 2, 1, 0, 0, 0, 0x2000, 1 } },
+        .{ .command = .{ .allocate = .{ .context = 9, .resource = 7, .len = 0x2000, .object = 0x4_0000_0003 } }, .words = &.{ 0x10c, 0, 0, 0, 9, 0, 7, 2, 1, 0, 3, 4, 0x2000, 0 } },
         .{ .command = .{ .use = .{ .context = 9, .resource = 7 } }, .words = &.{ 0x202, 0, 0, 0, 9, 0, 7, 0 } },
         .{ .command = .{ .map = .{ .resource = 7, .offset = 0x1_0000_3000 } }, .words = &.{ 0x208, 0, 0, 0, 0, 0, 7, 0, 0x3000, 1 }, .kind = 0x1106, .written = 31, .is = .unknown },
         .{ .command = .{ .map = .{ .resource = 7, .offset = 0x1_0000_3000 } }, .words = &.{ 0x208, 0, 0, 0, 0, 0, 7, 0, 0x3000, 1 }, .kind = 0x1106, .written = 32, .more = .{ 0xf1, 0, 0, 0 } },

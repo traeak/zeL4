@@ -3540,7 +3540,13 @@ Decided by the user (2026-12-24):
 Not covered: speed, the ring, several programs that share the GPU, a driver in a process
 that crashes, and what `zig-nographicsapi` needs beyond this.
 
-*Status: steps 1 to 3 done (2026-12-25).*
+*Status: done (2026-12-25), steps 1 to 4.* What was to be found out:
+- BAR 4 is mapped cached (write-back), as the device says, and both sides see the same.
+- A fence on a submission tells that the renderer has done the commands, not that the
+  GPU is done with its work. Vulkan's own fence tells that.
+- `iommu_platform=on` works without an IOMMU; behind one it was not tried.
+
+The steps:
 - Step 1, the library: `tools/ref/virglrenderer.sh` and `tools/venus-check`.
   `zig build test-venus`.
   - The script checks the hash of the unpacked archive. Two servers have the same
@@ -3599,6 +3605,32 @@ that crashes, and what `zig-nographicsapi` needs beyond this.
     by both. `gpu-check` is what catches a vendor and device that are swapped.
   - Not tested: a host with several GPUs, or with a driver that computes on the
     processor; those are only in the host tests.
+- Step 4, the GPU writes memory: `user/vulkan` opens the first GPU, makes a buffer with
+  memory that both see, and has the GPU fill a part of it with `vkCmdFillBuffer`, twice,
+  with a fence each time. All 64 KiB are compared: before the GPU is told to, and when
+  the fence is reached.
+  - **Memory both see** is memory of a Vulkan object: `virtio-gpu` allocates a resource
+    with the object's number and maps it in the BAR. A kind of memory is chosen that the
+    processor sees through its cache and that is coherent, so nothing has to be flushed.
+    AMD's and NVIDIA's drivers both have one, and the device says to map it cached.
+  - The wait asks for the state of Vulkan's fence until it is reached, for at most ten
+    seconds. A command that waits on the host would hold up the renderer's process.
+  - The renderer wants a line of its own (`ring_idx`) for each queue. Fences on the
+    submissions of `virtio-gpu` could wait for the GPU by that; not used.
+  - `iommu_platform=on`: by hand, both kernels on `weak-agent` under KVM, without an
+    IOMMU in the machine: it passes, and the driver takes the feature that this adds.
+    Behind an IOMMU it was not tried.
+  - Checked before the matrix: NVIDIA under KVM; AMD (`weak-agent`) under KVM and the
+    emulator, Debug and ReleaseSafe, the other three CPU models under KVM, and four
+    more times in the emulator.
+  - Planted, 22 bugs, 20 caught: 13 by the host tests, 7 by `test-venus`. Not caught,
+    and tried on NVIDIA only: a list without the barrier that makes what was written
+    ready for the processor, and not waiting for the fence. The GPU is done before zeL4
+    can look, so this test does not show that the fence is needed.
+  - Not tested: memory that is not cached or not coherent, a buffer larger than 64 KiB,
+    the emulator with NVIDIA's driver by hand, and giving back the device's objects one
+    by one: the end of the context does that, and the renderer notes it on its standard
+    error.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

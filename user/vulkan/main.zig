@@ -4,7 +4,9 @@
 // (user/virtio, user/venus). It makes a context, has the host allocate memory for
 // answers, which appears in a BAR of the device, and asks which version of Vulkan
 // there is. Then it makes an instance and lists the GPUs. tools/gpu-check compares
-// their IDs with those the host has. Then it submits something that is no command: the device says ok to it,
+// their IDs with those the host has. It has the first one fill a part of a buffer, in
+// memory that the host allocates for Vulkan and that we see too, twice, and looks at
+// all of that memory. Then it submits something that is no command: the device says ok to it,
 // and that context answers nothing any more; a new one does. From then on a fence
 // may be reached or not (the renderer's process for the context has ended), so
 // there the answer is waited for in the memory, for a second. The version differs
@@ -116,6 +118,9 @@ fn expectSays(what: []const u8, g: *Gpu, c: gpu.Command, want: gpu.Status) !void
 const context = 1;
 const resource = 1;
 const answers_len = 0x1_0000;
+/// The same for the memory that the GPU writes, behind it.
+const seen_resource = 2;
+const seen_len = 0x1_0000;
 /// In the memory for answers, in words: not at its start.
 const answer_at = 0x1000 / 4;
 const answer_room = 512;
@@ -160,6 +165,20 @@ const Host = struct {
         for (answer, h.answers[answer_at..][0..answer.len]) |*to, *from| to.* = from.*;
         const around = others(h.answers[0..answer_at], nothing) + others(h.answers[answer_at + answer.len ..], nothing);
         if (around != 0) fail("{d} words changed around the answer", .{around});
+    }
+
+    /// Ask for an object with this number.
+    fn make(h: *Host, w: *const venus.Writer, command: u32, id: u64) !void {
+        var answer: [venus.made_words]u32 = undefined;
+        try h.ask(w, &answer);
+        try venus.made(&answer, command, id);
+    }
+
+    /// Ask for something that gives nothing back.
+    fn do(h: *Host, w: *const venus.Writer, command: u32) !void {
+        var answer: [venus.done_words]u32 = undefined;
+        try h.ask(w, &answer);
+        try venus.done(&answer, command);
     }
 
     /// The commands for an answer in the memory.
@@ -208,17 +227,15 @@ fn checkVersion(v: ?venus.Version) void {
     expectEq("  and at least 1.1", @intFromBool(1 <= got.minor), 1);
 }
 
-/// The host's GPUs that Vulkan can use.
-fn gpus(h: *Host) !void {
+/// The host's GPUs that Vulkan can use; the number of the first.
+fn gpus(h: *Host) !u64 {
     const instance = 1;
     const ids = [_]u64{ 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 };
     var room: [64]u32 = undefined;
 
     var w = try Host.writer(&room);
-    try w.instance(instance);
-    var made: [venus.Instance.answer_words]u32 = undefined;
-    try h.ask(&w, &made);
-    try venus.Instance.read(&made, instance);
+    try w.newInstance(instance);
+    try h.make(&w, venus.number.create_instance, instance);
     print("an instance\n", .{});
 
     w = try Host.writer(&room);
@@ -228,7 +245,7 @@ fn gpus(h: *Host) !void {
     const n = try venus.Devices.read(&listed, &ids);
     // tools/gpu-check reads these lines.
     print("GPUs: {d}\n", .{n});
-    if (n == 0) fail("no GPU", .{});
+    if (n == 0) return error.NoGpuForVulkan;
     for (ids[0..n]) |id| {
         w = try Host.writer(&room);
         try w.properties(id);
@@ -238,6 +255,147 @@ fn gpus(h: *Host) !void {
         print("  GPU {x:0>4}:{x:0>4} {s} \"{s}\"\n", .{ p.vendor, p.device, @tagName(p.kind), p.name() });
         if (p.version.major != 1 or p.version.minor < 1) fail("Vulkan {d}.{d}", .{ p.version.major, p.version.minor });
     }
+    return ids[0];
+}
+
+/// The part that the GPU fills, in words.
+const filled_at = 0x1000 / 4;
+const filled_len = 0x2000 / 4;
+const Seen = [seen_len / 4]u32;
+
+/// What is in a word before the GPU writes there: each another number.
+fn first(i: usize) u32 {
+    return 0x1357_0000 + cast(u32, i);
+}
+
+/// How many words are not as they have to be: in the part this one, or if there is
+/// none yet what was there first, and that everywhere else.
+fn wrong(seen: *const volatile Seen, word: ?u32) struct { part: usize, around: usize } {
+    var part: usize = 0;
+    var around: usize = 0;
+    for (seen, 0..) |*w, i| {
+        const inside = filled_at <= i and i < filled_at + filled_len;
+        const want = if (inside) word orelse first(i) else first(i);
+        if (w.* != want) if (inside) {
+            part += 1;
+        } else {
+            around += 1;
+        };
+    }
+    return .{ .part = part, .around = around };
+}
+
+fn expectSeen(what: []const u8, seen: *const volatile Seen, word: ?u32) void {
+    const n = wrong(seen, word);
+    print("{s}: {d} words wrong in the part, {d} around it\n", .{ what, n.part, n.around });
+    if (n.part != 0 or n.around != 0) fail("expected none", .{});
+}
+
+/// Have the GPU write memory.
+fn fill(h: *Host, on: u64, seen: *volatile Seen) !void {
+    const N = venus.number;
+    const device = 0x20;
+    const queue = 0x21;
+    const buffer = 0x22;
+    const memory = 0x23;
+    const pool = 0x24;
+    const list = 0x25;
+    const fence = 0x26;
+    var room: [gpu.max_submission]u32 = undefined;
+
+    const most = 16;
+    var w = try Host.writer(&room);
+    try w.queues(on, most);
+    var kinds: [venus.Queues.answerWords(most)]u32 = undefined;
+    try h.ask(&w, &kinds);
+    const family = try venus.Queues.read(&kinds, most) orelse return error.NoQueue;
+
+    w = try Host.writer(&room);
+    try w.newDevice(on, family, device);
+    try h.make(&w, N.create_device, device);
+    w = try Host.writer(&room);
+    try w.getQueue(device, family, queue);
+    var got: [venus.queue_words]u32 = undefined;
+    try h.ask(&w, &got);
+    try venus.gotQueue(&got, queue);
+    print("a device and its queue\n", .{});
+
+    w = try Host.writer(&room);
+    try w.newBuffer(device, seen_len, buffer);
+    try h.make(&w, N.create_buffer, buffer);
+    w = try Host.writer(&room);
+    try w.requirements(device, buffer);
+    var needs: [venus.Requirements.answer_words]u32 = undefined;
+    try h.ask(&w, &needs);
+    const r = try venus.Requirements.read(&needs);
+    if (r.len < seen_len) return error.BufferTooSmall;
+    w = try Host.writer(&room);
+    try w.memories(on);
+    var memories: [venus.Memories.answer_words]u32 = undefined;
+    try h.ask(&w, &memories);
+    const kind = try venus.Memories.read(&memories, r.kinds) orelse return error.NoMemoryForBoth;
+    w = try Host.writer(&room);
+    try w.newMemory(device, r.len, kind, memory);
+    try h.make(&w, N.allocate_memory, memory);
+    w = try Host.writer(&room);
+    try w.bind(device, buffer, memory);
+    try h.do(&w, N.bind_buffer_memory);
+    print("a buffer and its memory\n", .{});
+    try expectSays("  as a resource", h.g, .{ .allocate = .{ .context = context, .resource = seen_resource, .len = seen_len, .object = memory } }, .ok);
+    try expectSays("  to be seen here", h.g, .{ .map = .{ .resource = seen_resource, .offset = answers_len } }, .ok);
+    print("  how to cache it: {s}\n", .{@tagName(h.g.caching)});
+    if (h.g.caching != .cached) return error.OtherCaching;
+    for (seen, 0..) |*word, i| word.* = first(i);
+
+    w = try Host.writer(&room);
+    try w.newPool(device, family, pool);
+    try h.make(&w, N.create_command_pool, pool);
+    w = try Host.writer(&room);
+    try w.newList(device, pool, list);
+    // Its answer has a list with one number, which looks the same.
+    try h.make(&w, N.allocate_command_buffers, list);
+    w = try Host.writer(&room);
+    try w.newFence(device, fence);
+    try h.make(&w, N.create_fence, fence);
+
+    var before: ?u32 = null;
+    for ([_]u32{ 0x2233_4455, 0xcafe_f00d }) |word| {
+        print("the GPU is to write {x}\n", .{word});
+        w = try Host.writer(&room);
+        try w.begin(list);
+        try w.fill(list, buffer, 4 * filled_at, 4 * filled_len, word);
+        try w.forProcessor(list);
+        try w.end(list);
+        var written: [2 * venus.done_words]u32 = undefined;
+        try h.ask(&w, &written);
+        try venus.done(written[0..2], N.begin_command_buffer);
+        try venus.done(written[2..], N.end_command_buffer);
+        expectSeen("  before it is told to", seen, before);
+        w = try Host.writer(&room);
+        try w.reached(device, fence);
+        if (try isReached(h, &w)) fail("the fence is reached before", .{});
+
+        w = try Host.writer(&room);
+        try w.submit(queue, list, fence);
+        try h.do(&w, N.queue_submit);
+        w = try Host.writer(&room);
+        try w.reached(device, fence);
+        const start = rdtsc();
+        while (!try isReached(h, &w)) if (10 * second < rdtsc() - start) return error.FenceNotReached;
+        expectSeen("  when the fence is reached", seen, word);
+        before = word;
+        w = try Host.writer(&room);
+        try w.reset(device, fence);
+        try h.do(&w, N.reset_fences);
+    }
+    try expectSays("  taken from here", h.g, .{ .unmap = .{ .resource = seen_resource } }, .ok);
+    try expectSays("  given back", h.g, .{ .destroy = .{ .resource = seen_resource } }, .ok);
+}
+
+fn isReached(h: *Host, w: *const venus.Writer) !bool {
+    var answer: [venus.reached_words]u32 = undefined;
+    try h.ask(w, &answer);
+    return venus.isReached(&answer);
 }
 
 var frames: [16]Word = undefined;
@@ -248,7 +406,7 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     const r = try virtio.find(config, f, bars) orelse return error.NotVirtio;
     const shared = try virtio.sharedMemory(config, f, bars, gpu.blob_memory) orelse return error.NoBlobMemory;
     print("  memory in a BAR for what the host allocates: {d} MiB\n", .{shared.len >> 20});
-    if (shared.len < answers_len) return error.TooSmall;
+    if (shared.len < answers_len + seen_len) return error.TooSmall;
 
     const uc = t.seL4_X86_Uncacheable;
     const device: virtio.Device = .{
@@ -256,8 +414,10 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
         .notify = (try dev.map(virtio.Regions.address(r.notify, bars), r.notify.len, t.seL4_AllRights, uc))[0..r.notify.len],
         .notify_step = r.notify_step,
     };
-    // It is the host's ordinary memory, cached there.
+    // It is the host's ordinary memory, cached there, and so is what the GPU writes: a
+    // kind of memory is chosen for that.
     const answers = try dev.map(shared.address, answers_len, t.seL4_AllRights, t.seL4_X86_WriteBack);
+    const seen = try dev.map(shared.address + answers_len, seen_len, t.seL4_AllRights, t.seL4_X86_WriteBack);
 
     var bits: [1]u64 = undefined;
     var pool: dma.Pool = try .init(vspace, 16, 0x5000_2000_0000, &bits, &frames);
@@ -279,7 +439,7 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     checkVersion(try h.version(.fence, 10));
     checkVersion(try h.version(.memory, 10));
 
-    try gpus(&h);
+    try fill(&h, try gpus(&h), @ptrCast(@alignCast(seen)));
 
     // No such command.
     const s = try h.submit(&.{ 999, 0 }, .memory);

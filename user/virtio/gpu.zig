@@ -62,8 +62,9 @@ pub const Command = union(enum) {
     /// A context with this number, which is not 0 and not taken.
     begin: struct { context: u32, kind: u8 },
     end: struct { context: u32 },
-    /// Memory that the host allocates, whole pages, for a context, as a resource.
-    allocate: struct { context: u32, resource: u32, len: u64 },
+    /// Memory that the host allocates, whole pages, for a context, as a resource. With
+    /// an object, it is that of the renderer's object with this number.
+    allocate: struct { context: u32, resource: u32, len: u64, object: u64 = 0 },
     /// Let a context use a resource.
     use: struct { context: u32, resource: u32 },
     /// Have an allocated resource appear at this offset of the blob memory; fetch
@@ -123,8 +124,8 @@ pub const Command = union(enum) {
             // Without a name, which has its place all the same.
             .begin => |x| 16 + put(b, &.{ 0, x.kind }),
             .end => 0,
-            // The host's memory, to be mapped, that is nothing else's (0).
-            .allocate => |x| put(b, &.{ x.resource, 2, 1, 0, 0, 0, @truncate(x.len), @intCast(x.len >> 32) }),
+            // The host's memory, to be mapped.
+            .allocate => |x| put(b, &.{ x.resource, 2, 1, 0, @truncate(x.object), @intCast(x.object >> 32), @truncate(x.len), @intCast(x.len >> 32) }),
             .use => |x| put(b, &.{ x.resource, 0 }),
             .map => |x| put(b, &.{ x.resource, 0, @truncate(x.offset), @intCast(x.offset >> 32) }),
             .unmap => |x| put(b, &.{ x.resource, 0 }),

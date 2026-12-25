@@ -29,6 +29,8 @@
 //                             test-usb, the USB stick tree booted entry by entry;
 //                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
 //                             test-fbcon-remap-grub, both consoles with their own mapping
+//   zig build virglrenderer   QEMU's renderer, with Venus (.ref/virglrenderer; fetches it)
+//   zig build test-venus      whether that can do what M16 needs
 //   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
 
@@ -85,6 +87,29 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(pci_check);
+
+    // M16: QEMU's renderer, built with Venus into .ref/, and whether it has it.
+    // For these tests only, and none of the others needs it: it takes a fetch
+    // the first time, and a GPU with a Vulkan driver.
+    const virgl_build = b.addSystemCommand(&.{ "sh", "tools/ref/virglrenderer.sh", ".ref/virglrenderer" });
+    virgl_build.has_side_effects = true;
+    b.step("virglrenderer", "Fetch virglrenderer and build it with Venus (.ref/virglrenderer; M16)").dependOn(&virgl_build.step);
+    const venus_check_mod = b.createModule(.{
+        .root_source_file = b.path("tools/venus-check/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+    const venus_check = b.addExecutable(.{ .name = "venus-check", .root_module = venus_check_mod });
+    const test_venus = b.step("test-venus", "Whether QEMU's renderer, built with Venus, can do what M16 needs");
+    {
+        const run = b.addRunArtifact(venus_check);
+        run.step.dependOn(&virgl_build.step);
+        run.addArg(".ref/virglrenderer/lib/libvirglrenderer.so.1");
+        run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", ".ref/virglrenderer/libexec/virgl_render_server");
+        run.has_side_effects = true;
+        test_venus.dependOn(&run.step);
+    }
 
     const bfgen = b.addExecutable(.{
         .name = "bfgen",
@@ -2362,6 +2387,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bootlog_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = venus_check_mod })).step);
     // libsel4's numeric conversions (sel4.cast).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libsel4/cast.zig"),

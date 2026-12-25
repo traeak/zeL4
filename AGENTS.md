@@ -43,7 +43,8 @@ tools/dmar                    writes ACPI DMAR tables for QEMU (test-bootlog-iom
 tools/ivrs                    writes ACPI IVRS tables for QEMU (test-amd-iommu)
 tools/sel4test-diff           compares sel4test results test by test
 tools/ipcbench-report         tabulates the IPC benchmark's output
-tools/ref                     reference kernel and sel4test fetch and build scripts;
+tools/venus-check             checks that a virglrenderer library has what M16 needs (test-venus)
+tools/ref                     reference kernel and sel4test fetch and build scripts, and virglrenderer's (QEMU's renderer, with Venus);
                               patches/ for the patched reference (GPL-2.0-only),
                               fb-patches/ for its framebuffer console variant (GPL-2.0-only),
                               sel4test-patches/ for the patched sel4test (BSD-2-Clause)
@@ -83,12 +84,13 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-disk` | M14: `user/disk` drives QEMU's `virtio-blk` and `nvme`, whose image `tools/diskimg` writes: both kernels print the same, in each configuration (the IOMMU one also behind `intel-iommu`, and zeL4 behind `amd-iommu`), four CPU models |
 | `zig build test-net` | M14: `user/net` has two of QEMU's `e1000e`, on one hub, send each other frames, by a driver process each: both kernels print the same, in the configurations and on the CPU models of `test-disk` |
 | `zig build test-gpu` | M15: `user/gpu` shows a picture on QEMU's `virtio-gpu`, which `tools/screen-check` compares with a screenshot, pixel for pixel; both kernels print the same, in the configurations and on the CPU models of `test-disk`; and its terminal's text, read back from the screenshot |
+| `zig build test-venus` | M16, not one of the steps every change has to pass, only changes to what it tests: whether QEMU's renderer, built with Venus into `.ref/virglrenderer` (fetched on first use), can do what M16 needs; it needs a GPU with a Vulkan driver |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast, and ReleaseSafe and ReleaseFast in the release configuration, without `CONFIG_DEBUG_BUILD`) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's SKIM-window kernel with `devices` (a page of output at a time), `tests`, `kwindow` and the patched sel4test, its SMP one with those and `races`, and the IPC benchmark on its two kernels without `CONFIG_DEBUG_BUILD`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`, after removing `zig-out/usb` (installing leaves old files). `-Dusb-all` (also for `test-usb`) has those first, then zeL4's IOMMU configuration with each root task and `hda`, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and a submenu with the IPC benchmark on all the kernels of `bench-ipc` (the reference's with the console: `.ref/build-patched-fb-bench*`); use it when a change touches the console, SMP or the IOMMU |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and `test-pci`'s machine with bridges (`test-pci-grub`), and the USB stick tree (`test-usb`: each menu entry), and the SMP configuration (`test-bootlog-smp-grub`, `test-sel4test-smp-grub`, and on the PIT `test-sel4test-smp-pit-grub`, against `.ref/build-patched-smp`); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
-A change is done when all of these pass under KVM and under the emulator
+A change is done when all of these (but `test-venus`, see there) pass under KVM and under the emulator
 (`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`
 builds the reference kernel; the reference-comparing steps build it on
 demand.

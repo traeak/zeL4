@@ -3529,22 +3529,31 @@ To find out in the steps: how BAR 4 has to be mapped so that both sides see the 
 whether fences on submissions tell when a command was done; whether any of it works with
 `iommu_platform=on`, which the IOMMU configuration would need.
 
-To decide by the user:
+Decided by the user (2026-12-24):
 
-- **Where the library comes from.** Proposed is step 1. The other way is a package with
-  Venus on both hosts. To build it, `weak-agent` lacks `meson`, `python3-yaml`,
-  `libepoxy-devel` and `MesaLib-devel`; whether a copy of this host's build runs there
-  is not known.
-- **Whether `test-venus` is one of the steps every change has to pass.** It needs a GPU
-  with a Vulkan driver on each host. Proposed: no, only for changes to what it tests.
-- **The licence of the encoder.** The description of the protocol and Mesa are MIT.
-  Proposed: written by hand as BSD-2-Clause, as the rest of `user/`, with no code copied.
-  If it is to be generated from their files, MIT code or notices come in.
+- **Where the library comes from:** step 1, not a package with Venus on both hosts.
+- **`test-venus` is not one of the steps every change has to pass,** only changes to what
+  it tests. It needs a GPU with a Vulkan driver on each host.
+- **The licence of the encoder:** written by hand as BSD-2-Clause, as the rest of
+  `user/`, with no code copied. The description of the protocol and Mesa are MIT.
 
 Not covered: speed, the ring, several programs that share the GPU, a driver in a process
 that crashes, and what `zig-nographicsapi` needs beyond this.
 
-*Status: planned.*
+*Status: step 1 done (2026-12-25).*
+- Step 1, the library: `tools/ref/virglrenderer.sh` and `tools/venus-check`.
+  `zig build test-venus`.
+  - The script checks the hash of the unpacked archive. Two servers have the same
+    archive compressed in different ways, one of them with bzip2 under a name in
+    `.gz`, so the hash in Void's template does not fit both.
+  - `venus-check` starts the library as QEMU does and has it make a context for Venus.
+    Without its render server the library starts, and offers Venus, all the same: only
+    the context shows that.
+  - It refuses the host's own library, one whose render server is missing, and another
+    library; the script refuses an archive with another hash.
+  - A copy of this host's build runs on `weak-agent`, which lacks what is needed to
+    build it. The path of the render server is given in the environment for that.
+  - Not tested: a host without a Vulkan driver.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

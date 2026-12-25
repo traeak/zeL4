@@ -3540,7 +3540,7 @@ Decided by the user (2026-12-24):
 Not covered: speed, the ring, several programs that share the GPU, a driver in a process
 that crashes, and what `zig-nographicsapi` needs beyond this.
 
-*Status: steps 1 and 2 done (2026-12-25).*
+*Status: steps 1 to 3 done (2026-12-25).*
 - Step 1, the library: `tools/ref/virglrenderer.sh` and `tools/venus-check`.
   `zig build test-venus`.
   - The script checks the hash of the unpacked archive. Two servers have the same
@@ -3579,6 +3579,26 @@ that crashes, and what `zig-nographicsapi` needs beyond this.
   - Not tested: `iommu_platform=on`, interrupts from this device (the root task polls),
     a device with less memory in the BAR, more than one context at a time, and a
     submission longer than 120 words, which is refused.
+- Step 3, which GPU: `user/vulkan` makes an instance, lists the GPUs, and prints the
+  IDs, kind and name of each. `tools/gpu-check` compares the IDs with those of the
+  host's `renderD<n>` in `/sys/class/drm`, for every run of `test-venus`.
+  - It passes with a Radeon RX 6500 XT (1002:743f, `weak-agent`) and a GeForce RTX 3060
+    (10de:2504, `bellatrix-agent`).
+  - The names and IDs differ between hosts, and are printed all the same, unlike what
+    was decided above: `gpu-check` needs them. Both kernels run on one host and print
+    the same, so no mask is needed.
+  - A GPU of the host that Vulkan does not list is no failure: it may have no driver. A
+    driver that computes on the processor is not looked for on the host.
+  - The answer about a GPU has 220 words, of which the limits (135) are skipped, not
+    read. That it is as long as expected is checked by the five words behind them,
+    which are 0 or 1, and by the memory around it, which must not change.
+  - The instance is given back only by ending the context.
+  - Checked before the matrix: `weak-agent` under KVM and the emulator, Debug and
+    ReleaseSafe, and the other three CPU models under KVM.
+  - Planted, 17 bugs, all caught: 13 by the host tests, 5 by `test-venus`, one of them
+    by both. `gpu-check` is what catches a vendor and device that are swapped.
+  - Not tested: a host with several GPUs, or with a driver that computes on the
+    processor; those are only in the host tests.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

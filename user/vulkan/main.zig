@@ -3,11 +3,13 @@
 // M16: Vulkan on the host's GPU, by commands that QEMU's virtio-gpu passes on
 // (user/virtio, user/venus). It makes a context, has the host allocate memory for
 // answers, which appears in a BAR of the device, and asks which version of Vulkan
-// there is. Then it submits something that is no command: the device says ok to it,
+// there is. Then it makes an instance and lists the GPUs. tools/gpu-check compares
+// their IDs with those the host has. Then it submits something that is no command: the device says ok to it,
 // and that context answers nothing any more; a new one does. From then on a fence
 // may be reached or not (the renderer's process for the context has ended), so
-// there the answer is waited for in the memory, for a second. What differs between
-// hosts is checked, not printed. For QEMU only, with a renderer that has Venus
+// there the answer is waited for in the memory, for a second. The version differs
+// between hosts and is checked, not printed; the GPUs are printed, and are the same for
+// both kernels on one host. For QEMU only, with a renderer that has Venus
 // (zig build virglrenderer). Marker ZEL4-VULKAN-OK.
 
 const std = @import("std");
@@ -116,7 +118,7 @@ const resource = 1;
 const answers_len = 0x1_0000;
 /// In the memory for answers, in words: not at its start.
 const answer_at = 0x1000 / 4;
-const answer_room = 64;
+const answer_room = 512;
 const nothing = 0xa5a5_a5a5;
 
 const Host = struct {
@@ -150,13 +152,29 @@ const Host = struct {
         return status(h.g, .{ .submit = .{ .context = context, .words = words, .fence = if (by == .fence) h.fences else null } });
     }
 
+    /// Ask for something else, with a fence, and copy as much of the answer as there
+    /// can be. The rest of the memory is to stay as it is.
+    fn ask(h: *Host, w: *const venus.Writer, answer: []u32) !void {
+        for (h.answers) |*word| word.* = nothing;
+        if (try h.submit(w.words(), .fence) != .ok) return error.NotOk;
+        for (answer, h.answers[answer_at..][0..answer.len]) |*to, *from| to.* = from.*;
+        const around = others(h.answers[0..answer_at], nothing) + others(h.answers[answer_at + answer.len ..], nothing);
+        if (around != 0) fail("{d} words changed around the answer", .{around});
+    }
+
+    /// The commands for an answer in the memory.
+    fn writer(room: []u32) !venus.Writer {
+        var w: venus.Writer = .{ .buffer = room };
+        try w.answersAt(resource, 4 * answer_at, 4 * answer_room);
+        return w;
+    }
+
     /// Ask for the version, and wait for the answer, in the memory only so long.
     /// The memory is filled with something else before.
     fn version(h: *Host, by: By, seconds: u64) !?venus.Version {
         for (h.answers) |*w| w.* = nothing;
         var room: [32]u32 = undefined;
-        var w: venus.Writer = .{ .buffer = &room };
-        try w.answersAt(resource, 4 * answer_at, 4 * answer_room);
+        var w = try writer(&room);
         try w.version();
         const s = try h.submit(w.words(), by);
         print("  asked for the version, to wait for {s}: {s}\n", .{ if (by == .fence) "the fence" else "the memory", @tagName(s) });
@@ -188,6 +206,38 @@ fn checkVersion(v: ?venus.Version) void {
     // Venus needs 1.1, and there is no 2.
     expectEq("  Vulkan 1", got.major, 1);
     expectEq("  and at least 1.1", @intFromBool(1 <= got.minor), 1);
+}
+
+/// The host's GPUs that Vulkan can use.
+fn gpus(h: *Host) !void {
+    const instance = 1;
+    const ids = [_]u64{ 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 };
+    var room: [64]u32 = undefined;
+
+    var w = try Host.writer(&room);
+    try w.instance(instance);
+    var made: [venus.Instance.answer_words]u32 = undefined;
+    try h.ask(&w, &made);
+    try venus.Instance.read(&made, instance);
+    print("an instance\n", .{});
+
+    w = try Host.writer(&room);
+    try w.devices(instance, &ids);
+    var listed: [venus.Devices.answerWords(ids.len)]u32 = undefined;
+    try h.ask(&w, &listed);
+    const n = try venus.Devices.read(&listed, &ids);
+    // tools/gpu-check reads these lines.
+    print("GPUs: {d}\n", .{n});
+    if (n == 0) fail("no GPU", .{});
+    for (ids[0..n]) |id| {
+        w = try Host.writer(&room);
+        try w.properties(id);
+        var answer: [venus.Properties.answer_words]u32 = undefined;
+        try h.ask(&w, &answer);
+        const p = try venus.Properties.read(&answer);
+        print("  GPU {x:0>4}:{x:0>4} {s} \"{s}\"\n", .{ p.vendor, p.device, @tagName(p.kind), p.name() });
+        if (p.version.major != 1 or p.version.minor < 1) fail("Vulkan {d}.{d}", .{ p.version.major, p.version.minor });
+    }
 }
 
 var frames: [16]Word = undefined;
@@ -228,6 +278,8 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     try h.begin("a context");
     checkVersion(try h.version(.fence, 10));
     checkVersion(try h.version(.memory, 10));
+
+    try gpus(&h);
 
     // No such command.
     const s = try h.submit(&.{ 999, 0 }, .memory);

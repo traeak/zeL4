@@ -101,6 +101,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const venus_check = b.addExecutable(.{ .name = "venus-check", .root_module = venus_check_mod });
+    // Whether the GPUs that user/vulkan lists are the host's.
+    const gpu_check_mod = b.createModule(.{
+        .root_source_file = b.path("tools/gpu-check/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+    });
+    const gpu_check = b.addExecutable(.{ .name = "gpu-check", .root_module = gpu_check_mod });
     const test_venus = b.step("test-venus", "Vulkan commands (user/vulkan) for the host's GPU, on both kernels, through QEMU's renderer built with Venus (M16)");
     const virgl_server = ".ref/virglrenderer/libexec/virgl_render_server";
     const venus_ready = ready: {
@@ -962,6 +969,12 @@ pub fn build(b: *std.Build) void {
                 run.addArg("-initrd");
                 run.addArtifactArg(c[1]);
                 run.has_side_effects = true;
+                const gpus = b.addRunArtifact(gpu_check);
+                gpus.setName(b.fmt("gpu-check {s} {s}", .{ c[0], which }));
+                gpus.addFileArg(log.*);
+                gpus.addArg("/sys/class/drm");
+                gpus.has_side_effects = true;
+                test_venus.dependOn(&gpus.step);
             }
             const diff = b.addRunArtifact(bootlog_diff);
             diff.setName(b.fmt("bootlog-diff vulkan {s}", .{c[0]}));
@@ -2428,6 +2441,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sel4test_diff.root_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = venus_check_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpu_check_mod })).step);
     // libsel4's numeric conversions (sel4.cast).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libsel4/cast.zig"),

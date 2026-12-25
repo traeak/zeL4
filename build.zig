@@ -2841,8 +2841,17 @@ fn configure(
     net_task.root_module.addAnonymousImport("net_driver_elf", .{ .root_source_file = net_driver.getEmittedBin() });
     // gpu: M15, a display. For QEMU only.
     const gpu_task = userImage(b, b.fmt("gpu-roottask{s}", .{suffix}), "user/gpu/main.zig", user_target, optimize);
-    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| gpu_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+    for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| gpu_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     gpu_task.root_module.addImport("virtio", virtio_module);
+    // Its driver in a process, and that one's client.
+    for ([_][]const u8{ "driver", "client" }) |name| {
+        const child = userImage(b, b.fmt("gpu-{s}{s}", .{ name, suffix }), b.fmt("user/gpu/{s}.zig", .{name}), user_target, optimize);
+        child.root_module.strip = true;
+        child.root_module.addImport("sel4", libsel4.sel4);
+        child.root_module.addImport("rt", rt_module);
+        if (std.mem.eql(u8, name, "driver")) child.root_module.addImport("virtio", virtio_module);
+        gpu_task.root_module.addAnonymousImport(b.fmt("gpu_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
+    }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);

@@ -3407,7 +3407,7 @@ To decide by the user, not needed for these steps:
 
 Not covered: a real GPU, more than one screen, and what a display server would add.
 
-*Status: step 1 done (2026-12-24).*
+*Status: steps 1 and 2 done (2026-12-24).*
 - Step 1, a picture on the screen: `user/virtio/gpu.zig`, the root task `user/gpu`,
   and `tools/screen-check`. `zig build test-gpu`.
   - The root task shows one picture on all of the screen, writes another one over all
@@ -3425,6 +3425,20 @@ Not covered: a real GPU, more than one screen, and what a display server would a
     QEMU's screendump shows what was copied without it.
   - Not tested: a real device, a screen that changes its size, more than one screen,
     and memory in several pieces.
+- Step 2, a display driver in a process: `user/gpu/{driver,client,protocol}.zig`.
+  - The client draws in its buffer and asks for rectangles to be shown. The driver
+    has the registers, its interrupt and its queue, and does not map the buffer.
+  - The first thing a driver shows has to be all of the screen. A second driver
+    starts with an empty one and answers `empty`, and the client draws again: a
+    display, unlike a disk, forgets.
+  - A driver is stopped, the memory given back after the reset, a part of it used
+    for something else, and all of it done again with a driver that crashes while
+    the device copies, and one that goes on. The last picture stays on the screen.
+  - Step 1's own picture is on the screen only until the first driver comes:
+    `screen-check` now sees the client's.
+  - Planted, 18 bugs, all caught.
+  - Not tested: a driver that has the device read memory it was not given, and two
+    clients.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

@@ -2,9 +2,12 @@
 //
 // M15: a display. It drives QEMU's virtio-gpu (user/virtio) in 2D: a picture
 // (picture.zig) on all of the screen, then another one in a rectangle of it, and
-// commands the device has to refuse. The picture stays on the screen when the
-// machine halts, and tools/screen-check looks at it: that the device says ok does
-// not mean that it could read the memory. For QEMU only. Marker ZEL4-GPU-OK.
+// commands the device has to refuse. Then a driver in a process of its own
+// (driver.zig) does that for a client, another process (client.zig): the driver is
+// stopped, the memory reused, and all of it done again, with a driver that crashes
+// in the middle and one that goes on. The client's picture stays on the screen when
+// the machine halts, and tools/screen-check looks at it: that the device says ok
+// does not mean that it could read the memory. For QEMU only. Marker ZEL4-GPU-OK.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -15,7 +18,10 @@ const acpi = @import("acpi");
 const pci = @import("pci");
 const dma = @import("dma");
 const virtio = @import("virtio");
+const irq = @import("irq");
+const proc = @import("proc");
 const picture = @import("picture.zig");
+const msgs = @import("protocol.zig");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -188,9 +194,10 @@ fn expectSays(what: []const u8, g: *Gpu, c: gpu.Command, want: gpu.Status) !void
 const Room = struct {
     var io_frames: [2048]Word = undefined;
     var frames: [2048]Word = undefined;
+    var client: [2048]Word = undefined;
 };
 
-fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, iommu: ?*dma.Iommu) !void {
+fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, iommu: ?*dma.Iommu) !gpu.Rectangle {
     const f = found.function;
     const common = try Registers.map(dev, found.common, found.regions.common.len, 0x5000_1000_0000);
     const notify = try Registers.map(dev, found.notify, found.regions.notify.len, 0x5000_1100_0000);
@@ -253,10 +260,255 @@ fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const F
     try expectSays("  past the lower one", &g, .{ .flush = .{ .resource = 1, .part = .{ .y = all.height, .width = 1, .height = 1 } } }, .bad_parameter);
     try expectSays("a screen there isn't", &g, .{ .show = .{ .screen = 9, .resource = 1, .part = whole } }, .no_such_screen);
     try expectSays("memory a second time", &g, .{ .attach = .{ .resource = 1, .address = b.device, .len = len } }, .failed);
-    // From here on it reads no memory of ours, and shows what it has.
+    // It shows what it has.
     try expectSays("the memory taken from it", &g, .{ .detach = .{ .resource = 1 } }, .ok);
     try expectSays("copying after that", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } }, .failed);
     try expectSays("to be seen, all of it", &g, .{ .flush = .{ .resource = 1, .part = whole } }, .ok);
+
+    try device.reset();
+    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
+    try pool.free(b);
+    try pool.free(memory);
+    if (space) |*s| try s.deinit();
+    pool.deinit();
+    for ([_]Registers{ common, notify }) |r2| try r2.giveBack(dev);
+    return all;
+}
+
+const driver_image = @embedFile("gpu_driver_elf");
+const client_image = @embedFile("gpu_client_elf");
+
+const badge_driver = 1;
+const badge_driver_fault = 2;
+const badge_client = 3;
+const badge_client_fault = 4;
+
+/// Where children's frames are filled (proc.Spawner).
+const scratch = 0x5000_4000_0000;
+
+const Clock = struct {
+    pub fn ms(_: Clock, n: u64) void {
+        pause(n * (second / 1000));
+    }
+};
+
+fn pause(ticks: u64) void {
+    const start = rdtsc();
+    while (rdtsc() - start < ticks) asm volatile ("pause");
+}
+
+fn hear(ep: caps.Endpoint, badge: Word, label: Word) !void {
+    const m = ep.recv();
+    if (m.badge == badge and m.info.get_label() == label) return;
+    print("expected badge {d} label 0x{x}, got badge {d} label 0x{x}: 0x{x} 0x{x}\n", .{ badge, label, m.badge, m.info.get_label(), caps.getMR(0), caps.getMR(1) });
+    return error.WrongMessage;
+}
+
+fn expectStatus(what: []const u8, got: Word, want: msgs.Status) void {
+    const s: msgs.Status = @fromBackingInt(@intCast(got));
+    print("{s}: {s}\n", .{ what, std.enums.tagName(msgs.Status, s) orelse "?" });
+    if (s != want) fail("expected {s}", .{@tagName(want)});
+}
+
+fn pagesFor(len: usize) usize {
+    return (len + dma.page - 1) / dma.page;
+}
+
+const Driver = struct {
+    process: proc.Process,
+    /// Slots with what it was given; once it was stopped, how many of them are
+    /// still in use.
+    slots: usize,
+    memory: dma.Buffer,
+    /// The caps by which that is mapped into it.
+    memory_pages: [pagesFor(gpu.bytes(msgs.queue_size))]Word,
+    notification: caps.Notification,
+    interrupt: irq.Interrupt,
+};
+
+/// What drivers of the display are made with, one after the other.
+const Host = struct {
+    dev: *mem.Device,
+    vspace: *mem.VSpace,
+    config: *Ecam,
+    found: *const Found,
+    irqs: *irq.Interrupts,
+    space: ?*dma.Space,
+    pool: *dma.Pool,
+    /// The parent's endpoint, and the one the client calls.
+    ep: caps.Endpoint,
+    service: caps.Endpoint,
+
+    /// Slots in use, but for what stays when a driver goes: paging structures, and
+    /// the frames and I/O page tables that the pool and the space keep.
+    fn held(h: *const Host, p: *const proc.Process) usize {
+        const kept = h.pool.made + if (h.space) |s| s.n_tables else 0;
+        var n = h.vspace.objects.slots.used - kept;
+        for ([_]*const mem.VSpace{ h.vspace, &p.vspace }) |v| n -= v.pdpts + v.pds + v.pts;
+        return n;
+    }
+
+    /// The driver gets no cap of the client's buffer, and does not map it.
+    fn start(h: *const Host, data: dma.Buffer, crash_at: u64) !Driver {
+        const f = h.found.function;
+        const objects = h.vspace.objects;
+        var spawner: proc.Spawner = .{ .objects = objects, .vspace = h.vspace, .scratch = scratch };
+        var d: Driver = undefined;
+        d.process = try .create(&spawner, .{ .image = driver_image, .endpoint = h.ep, .badge = badge_driver, .fault_badge = badge_driver_fault, .priority = 100 });
+        const p = &d.process;
+        const before = h.held(p);
+        try p.mapDevice(h.dev, h.found.common, h.found.regions.common.len, msgs.common);
+        try p.mapDevice(h.dev, h.found.notify, h.found.regions.notify.len, msgs.notify);
+        d.memory = try h.pool.alloc(gpu.bytes(msgs.queue_size), .{ .space = h.space }, .both);
+        try h.pool.share(d.memory, &p.vspace, msgs.memory, &d.memory_pages);
+
+        d.notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        d.interrupt = try h.irqs.msi(f.address, irq.thisCore(), d.notification, 1);
+        try p.give(&spawner, d.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
+        try p.give(&spawner, h.service.any(), msgs.slot_service, t.seL4_CanRead, 0);
+        try Bus.setMsix(h.config, f, h.found.msix, .masked);
+        h.found.table.maskAll();
+        h.found.table.set(0, d.interrupt.message);
+        h.found.table.mask(0, false);
+        try Bus.setMsix(h.config, f, h.found.msix, .on);
+
+        d.slots = h.held(p) - before;
+        try p.start();
+        try hear(h.ep, badge_driver, msgs.label_start);
+        // The device has been reset, and knows no address of anyone's.
+        _ = if (h.space) |s| try s.allow(h.config, f) else try Bus.allowAllMemory(h.config, f);
+        const s: msgs.Start = .{
+            .memory = d.memory.device,
+            .data = data.device,
+            .data_len = data.cpu.len,
+            .notify_len = h.found.regions.notify.len,
+            .notify_step = h.found.regions.notify_step,
+            .crash_at = crash_at,
+        };
+        const names = @typeInfo(msgs.Start).@"struct".field_names;
+        inline for (names, 0..) |name, i| caps.setMR(i, @field(s, name));
+        caps.reply(caps.message(0, names.len, 0));
+        return d;
+    }
+
+    /// Stop a driver and its device, and take back all it had. Only the reset makes
+    /// sure that the device forgets where the client's buffer is: an IOMMU does not
+    /// (user/virtio/gpu.zig), and the driver could say anything.
+    fn stop(h: *const Host, d: *Driver) !void {
+        const f = h.found.function;
+        const before = h.held(&d.process);
+        try d.process.stop();
+        try Bus.stop(h.config, f, .{ h.found.msix, h.found.table });
+        if (!try Bus.reset(h.config, f, Clock{})) return error.NoReset;
+        try h.irqs.release(d.interrupt);
+        const objects = h.vspace.objects;
+        try objects.cnode.revoke(d.notification.cptr(), 64);
+        try objects.free(d.notification.cptr());
+        try h.dev.pieces.giveBack(h.found.common, h.found.regions.common.len);
+        try h.dev.pieces.giveBack(h.found.notify, h.found.regions.notify.len);
+        try h.pool.unshare(&d.memory_pages);
+        if (!try h.pool.takeBack(&.{d.memory}, true)) return error.NotFree;
+        d.slots -= before - h.held(&d.process);
+        const look = try Registers.map(h.dev, h.found.common, h.found.regions.common.len, 0x5000_1000_0000);
+        expectEq("  the device's status, after its reset", @as(*volatile virtio.Common, @ptrCast(@alignCast(look.data))).device_status, 0);
+        try look.giveBack(h.dev);
+    }
+};
+
+/// A client draws, by a driver that may crash; then another one goes on. Returns the
+/// driver there is in the end. The client's buffer is still attached to the device.
+fn session(h: *const Host, data: dma.Buffer, size: gpu.Rectangle, crash: bool) !Driver {
+    // Its fourth request is the rectangle.
+    var driver = try h.start(data, if (crash) 4 else 0);
+    var spawner: proc.Spawner = .{ .objects = h.vspace.objects, .vspace = h.vspace, .scratch = scratch };
+    var client: proc.Process = try .create(&spawner, .{ .image = client_image, .endpoint = h.ep, .badge = badge_client, .fault_badge = badge_client_fault, .priority = 90 });
+    const pages = Room.client[0..pagesFor(data.cpu.len)];
+    try h.pool.share(data, &client.vspace, msgs.data, pages);
+    try client.give(&spawner, h.service.any(), msgs.slot_display, t.seL4_CapRights_new(1, 0, 0, 1), 0);
+    try client.start();
+
+    try hear(h.ep, badge_client, msgs.label_size);
+    expectStatus("a client asks for the size", caps.getMR(0), .ok);
+    expectEq("  wide", caps.getMR(1), size.width);
+    expectEq("  high", caps.getMR(2), size.height);
+    expectStatus("a part, before anything else was shown", caps.getMR(3), .empty);
+    caps.reply(caps.message(0, 0, 0));
+    if (crash) {
+        // Nothing is printed before the device has had time to do what it was told.
+        try hear(h.ep, badge_driver_fault, t.seL4_Fault_VMFault);
+        const addr = caps.getMR(t.seL4_VMFault_Addr);
+        pause(second / 4);
+        expectEq("its driver crashes, reading behind its registers, from their end", addr - msgs.common - 4096, 0);
+        try h.stop(&driver);
+        expectEq("  slots with what it had, still in use", driver.slots, 0);
+        // The client waits for an answer nobody will give; started again, it asks
+        // again.
+        driver = try h.start(data, 0);
+        try client.tcb.@"resume"();
+    }
+    try hear(h.ep, badge_client, msgs.label_shown);
+    expectStatus("a picture, and a rectangle of another one", caps.getMR(0), .ok);
+    expectEq("  times it had to start over", caps.getMR(1), @intFromBool(crash));
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, msgs.label_others);
+    for ([_][]const u8{
+        "the last pixel",
+        "no pixels wide",
+        "  or high",
+        "past the right edge",
+        "  the lower one",
+        "so far right that the sum wraps",
+        "  so far down",
+        "right by more than 32 bits have",
+        "higher than that",
+        "something else",
+        "a word too few",
+    }, [_]msgs.Status{ .ok, .outside, .outside, .outside, .outside, .outside, .outside, .outside, .outside, .unsupported, .unsupported }, 0..) |what, want, i| expectStatus(what, caps.getMR(i), want);
+    caps.reply(caps.message(0, 0, 0));
+    try hear(h.ep, badge_client, rt.process.exit_label);
+    try client.stop();
+    try h.pool.unshare(pages);
+    return driver;
+}
+
+fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const Found, size: gpu.Rectangle, iommu: ?*dma.Iommu) !void {
+    const objects = vspace.objects;
+    var io_bits: [32]u64 = undefined;
+    var io_tables: [16]Word = undefined;
+    var space: ?dma.Space = if (iommu) |x| try .init(x, found.function.requester, 0x10_0000, &io_bits, &Room.io_frames, &io_tables) else null;
+    var bits: [32]u64 = undefined;
+    var pool: dma.Pool = try .init(vspace, 23, 0x5000_2000_0000, &bits, &Room.frames);
+    var irqs: irq.Interrupts = .{ .objects = objects };
+    const h: Host = .{
+        .dev = dev,
+        .vspace = vspace,
+        .config = config,
+        .found = found,
+        .irqs = &irqs,
+        .space = if (space) |*s| s else null,
+        .pool = &pool,
+        .ep = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+        .service = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+    };
+    const len = msgs.bytes(size.width, size.height);
+
+    const old = try pool.alloc(len, .{ .space = h.space }, .read);
+    var driver = try session(&h, old, size, false);
+    print("the driver is stopped\n", .{});
+    try h.stop(&driver);
+    expectEq("  slots with what it had, still in use", driver.slots, 0);
+    if (!try pool.takeBack(&.{old}, true)) return error.NotFree;
+    expectEq("  pages still in use", pool.range.used, 0);
+
+    // Some of that memory for something else, and the rest for the next buffer.
+    const other = try pool.alloc(16 * dma.page, .{}, .both);
+    expectEq("memory that was the client's: its first page, now", other.first, old.first);
+    @memset(other.cpu, 0xa5);
+    const data = try pool.alloc(len, .{ .space = h.space }, .read);
+    print("again, from the start\n", .{});
+    _ = try session(&h, data, size, true);
+    expectEq("bytes that changed in the memory for something else", other.cpu.len - std.mem.count(u8, @volatileCast(other.cpu), "\xa5"), 0);
+    // The driver and the device stay as they are, for the screen to be looked at.
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {
@@ -299,7 +551,8 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     print("a virtio GPU, {s} an IOMMU\n", .{if (iommus == null) "without" else "behind"});
     const iommu = if (iommus) |*x| x else null;
     const found: Found = try .get(&dev, &config, f, iommu != null);
-    try display(&dev, &vspace, &config, &found, iommu);
+    const size = try display(&dev, &vspace, &config, &found, iommu);
+    try processes(&dev, &vspace, &config, &found, size, iommu);
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {

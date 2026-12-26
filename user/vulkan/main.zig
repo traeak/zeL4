@@ -10,9 +10,14 @@
 // goes there, twice. Two more draw a triangle into a picture in the GPU's own memory
 // (triangle.slang), which is copied to the memory that we see (triangle.zig checks it),
 // twice too. Then it submits something that is no command: the device says ok to it, and
-// that context answers nothing any more; a new one does. From then on a fence may be
+// that context answers nothing any more. From then on a fence may be
 // reached or not (the renderer's process for the context has ended), so there the
-// answer is waited for in the memory, for a second. The version differs between hosts
+// answer is waited for in the memory, for a second. A new context draws both triangles
+// again and leaves them on the device's two screens: the first copied to the device by the
+// processor, the second straight from the memory that the GPU wrote. What was read of them
+// here (of the second also what is in the memory before it) is printed as a number for
+// each row, and tools/shown-check compares the screens
+// with that. The version differs between hosts
 // and is checked, not printed; the GPUs are printed, and are the same for both kernels
 // on one host. For QEMU only, with a renderer that has Venus
 // (zig build virglrenderer). Marker ZEL4-VULKAN-OK.
@@ -485,11 +490,63 @@ fn compute(h: *Host, seen: *const volatile Seen, there: Want) !void {
 
 /// The programs that draw, and where in the memory the picture goes, in words.
 const drawing align(4) = @embedFile("triangle.spv").*;
-const picture_at = 0x2000 / 4;
+const picture_at = triangle.above * triangle.width;
 const picture_size: venus.Size = .{ .width = triangle.width, .height = triangle.height };
 
+/// The device's screens, which show what is drawn.
+const Screens = struct {
+    h: *Host,
+    /// For the picture that is copied to the device.
+    memory: dma.Buffer,
+
+    const row_bytes = 4 * triangle.width;
+    const bytes = row_bytes * triangle.height;
+    const whole: gpu.Rectangle = .{ .width = triangle.width, .height = triangle.height };
+    const copy = 3;
+    const Pixels = [triangle.width * triangle.height]u32;
+
+    fn show(s: *const Screens, n: usize, seen: *const volatile Seen) !void {
+        // All that the screen is to show.
+        const at: usize = if (n == 0) picture_at else 0;
+        for (0..(picture_at - at) / triangle.width + triangle.height) |y| {
+            var row: [triangle.width]u32 = undefined;
+            for (&row, seen[at + y * triangle.width ..][0..triangle.width]) |*to, *from| to.* = from.*;
+            // tools/shown-check reads these lines.
+            if (y % 8 == 0) print("  screen {d} from row {d}:", .{ n, y });
+            print(" {x:0>8}{s}", .{ triangle.rowSum(&row), if (y % 8 == 7) "\n" else "" });
+        }
+        try if (n == 0) s.copied(seen) else s.direct();
+    }
+
+    /// By a resource of the device's own.
+    fn copied(s: *const Screens, seen: *const volatile Seen) !void {
+        const g = s.h.g;
+        const pixels: *volatile Pixels = @ptrCast(@alignCast(s.memory.cpu.ptr));
+        for (pixels, seen[picture_at..][0..pixels.len]) |*to, *from| to.* = from.*;
+        try expectSays("  a picture of the device's", g, .{ .create = .{ .resource = copy, .width = whole.width, .height = whole.height } }, .ok);
+        try expectSays("  with memory of ours", g, .{ .attach = .{ .resource = copy, .address = s.memory.device, .len = bytes } }, .ok);
+        try expectSays("  copied", g, .{ .copy = .{ .resource = copy, .part = whole, .offset = 0 } }, .ok);
+        try expectSays("  on the first screen", g, .{ .show = .{ .screen = 0, .resource = copy, .part = whole } }, .ok);
+        try expectSays("  to be seen", g, .{ .flush = .{ .resource = copy, .part = whole } }, .ok);
+    }
+
+    /// The memory that the GPU wrote. That the device says ok does not mean that the
+    /// host's driver can show it.
+    fn direct(s: *const Screens) !void {
+        const g = s.h.g;
+        var c: gpu.Command = .{ .show_memory = .{ .screen = 2, .resource = seen_resource, .width = whole.width, .height = triangle.above + whole.height, .row_bytes = row_bytes } };
+        try expectSays("  the GPU's memory on a third screen", g, c, .no_such_screen);
+        c.show_memory.screen = 1;
+        c.show_memory.offset = seen_len - row_bytes * c.show_memory.height + 4;
+        try expectSays("  more than there is on the second", g, c, .bad_parameter);
+        c.show_memory.offset = 0;
+        try expectSays("  the picture there, and what is before it", g, c, .ok);
+        try expectSays("  to be seen", g, .{ .flush = .{ .resource = seen_resource, .part = .{ .width = whole.width, .height = c.show_memory.height } } }, .ok);
+    }
+};
+
 /// Have the GPU draw into a picture of its own and copy that to memory that is seen here.
-fn draw(h: *Host, on: u64, seen: *volatile Seen) !void {
+fn draw(h: *Host, on: u64, seen: *volatile Seen, screens: ?*const Screens) !void {
     const N = venus.number;
     var w = try Host.writer(&submission);
     try w.newImage(its.device, picture_size, its.image);
@@ -529,7 +586,7 @@ fn draw(h: *Host, on: u64, seen: *volatile Seen) !void {
     // The GPU has nothing to do now, so the memory is ours to write.
     for (seen, 0..) |*word, i| word.* = first(i);
     var before: Want = .{ .what = .first };
-    for (&triangle.drawn) |*corners| {
+    for (&triangle.drawn, 0..) |*corners, n| {
         print("the GPU is to draw a triangle, its red corner at {d}, {d}\n", .{ corners[0][0], corners[0][1] });
         w = try Host.writer(&submission);
         try w.begin(its.list);
@@ -546,6 +603,7 @@ fn draw(h: *Host, on: u64, seen: *volatile Seen) !void {
         const after: Want = .{ .at = picture_at, .len = triangle.width * triangle.height, .what = .{ .drawn = corners } };
         try do(h, &w, seen, before, after);
         before = after;
+        if (screens) |s| try s.show(n, seen);
     }
 }
 
@@ -600,7 +658,7 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     const on = try gpus(&h);
     try open(&h, on, memory_seen);
     try compute(&h, memory_seen, try fill(&h, memory_seen));
-    try draw(&h, on, memory_seen);
+    try draw(&h, on, memory_seen, null);
     try expectSays("  taken from here", h.g, .{ .unmap = .{ .resource = seen_resource } }, .ok);
     try expectSays("  given back", h.g, .{ .destroy = .{ .resource = seen_resource } }, .ok);
 
@@ -612,8 +670,10 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
 
     try h.begin("another context");
     checkVersion(try h.version(.fence, 10));
-    try h.end();
-    try device.reset();
+    const again = try gpus(&h);
+    try open(&h, again, memory_seen);
+    // The device is not reset after this, and keeps showing them.
+    try draw(&h, again, memory_seen, &.{ .h = &h, .memory = try pool.alloc(Screens.bytes, .{ .space = null }, .both) });
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {

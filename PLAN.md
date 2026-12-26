@@ -3723,7 +3723,7 @@ To find out in the steps: whether both hosts' drivers offer descriptor heaps thr
 Venus; whether timeline semaphores work with a poll from zeL4; how large a submission may
 be.
 
-*Status: steps 1 and 2 done (2026-12-25).*
+*Status: steps 1 to 3 done (2026-12-26).*
 - Step 1, a compute shader: `user/vulkan` gives the GPU a program of 206 words
   (`fillwords.slang`), which writes a number of its own into each of 2048 words, twice,
   with another number given each time. All 64 KiB are compared, as in M16.
@@ -3804,6 +3804,34 @@ be.
     that one, but it was in `IPC1002` and `IPC1003` before (M9 step 1). Why these tests hang
     is not known. It fits the failure in step 1's matrix too, but does not prove
     that a hang was the cause of either. A failed run now leaves its sel4test logs behind.
+- Step 3, on the screen: after the context that ends with what is no command, a new one
+  draws both triangles again and leaves them on two screens of the device
+  (`max_outputs=2`), so that nothing depends on when they are looked at. The first triangle
+  is copied by the processor into a 2D resource, the second is shown straight from the
+  Vulkan memory (`SET_SCANOUT_BLOB`).
+  - `qemu-check --vnc=` adds a VNC server for each screen, reads it after the markers until
+    it looked the same three times in a row, half a second apart, and saves it.
+    `tools/shown-check` compares each row with a number (CRC-32 of its colours) that the
+    root task printed for what it read back, and each pixel with what `triangle.zig` allows.
+    So "pixel for pixel" is by a number for each row, not by the pixels in the log.
+  - Both screens are right with AMD's card. With NVIDIA's the copied one is right and the
+    direct one black, though the device says ok, as in the trial; it is reported only.
+  - **QEMU shows such memory from its start,** whatever offset or part of a larger picture
+    it is told: it checks the offset, says ok and ignores it (11.1.3, `egl-headless`, AMD).
+    So the second screen shows the 16 rows of memory in front of the picture too, and the
+    rows are compared there as well. In step 4 a picture to be shown has to be at the start
+    of its memory.
+  - The numbers of the rows are the same on both kernels, in the three configurations, in
+    Debug and ReleaseSafe, under KVM and in the emulator, and in three more runs, on each
+    of the two cards; with AMD's also on the three other CPU models. They differ between
+    the cards.
+  - Planted, 27 bugs, all caught: 14 by the host tests, 13 by `test-venus` with AMD's card,
+    three of these only with it, as they spoil the second screen alone (not flushed, other
+    memory shown, the first screen read twice). At first
+    five in the VNC reader were not: its tests were not run, as its file was not named in a
+    test of `qemu-check`.
+  - Not tested: a change of what a screen shows while it is looked at, a screen of
+    another size than the picture, other formats, and destroying what is shown.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

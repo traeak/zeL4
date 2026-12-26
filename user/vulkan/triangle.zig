@@ -8,6 +8,9 @@ const std = @import("std");
 
 pub const width = 128;
 pub const height = 64;
+/// The rows that fit in the memory it is copied to before it begins. The second screen
+/// shows these too, as QEMU can only show such memory from its start.
+pub const above = 16;
 /// A pixel: blue in the lowest byte, then green, red, and alpha.
 pub const Picture = [width * height]u32;
 
@@ -83,6 +86,20 @@ pub fn canBe(corners: *const Corners, x: usize, y: usize, pixel: u32) bool {
     return true;
 }
 
+/// Whether a screen that shows such a picture can have this pixel there: it has no alpha.
+pub fn canShow(corners: *const Corners, x: usize, y: usize, pixel: u32) bool {
+    const colour = pixel & 0xff_ffff;
+    return canBe(corners, x, y, colour | 0xff00_0000) or
+        colour == background & 0xff_ffff and canBe(corners, x, y, background);
+}
+
+/// A number for what a screen shows of a row of pixels, to compare two by.
+pub fn rowSum(row: *const [width]u32) u32 {
+    var crc: std.hash.Crc32 = .init();
+    for (row) |pixel| crc.update(&.{ @truncate(pixel), @truncate(pixel >> 8), @truncate(pixel >> 16) });
+    return crc.final();
+}
+
 // ---- host tests ----
 
 const expect = std.testing.expect;
@@ -130,6 +147,25 @@ test "pictures that can be" {
         draw(corners, off, .{ 0, 0 }, &picture);
         try expectEqual(0, wrong(corners, &picture));
     };
+}
+
+test "what a screen can show" {
+    var picture: Picture = undefined;
+    for (&drawn) |*corners| {
+        draw(corners, 0, .{ 0, 0 }, &picture);
+        var n: usize = 0;
+        for (&picture, 0..) |*pixel, i| {
+            const sum = rowSum(picture[i / width * width ..][0..width]);
+            pixel.* ^= 0xff00_0000;
+            try expect(canShow(corners, i % width, i / width, pixel.*));
+            try expectEqual(sum, rowSum(picture[i / width * width ..][0..width]));
+            pixel.* ^= 0x20_0000;
+            n += @intFromBool(canShow(corners, i % width, i / width, pixel.*));
+            try expect(sum != rowSum(picture[i / width * width ..][0..width]));
+            pixel.* ^= 0xff20_0000;
+        }
+        try expectEqual(0, n);
+    }
 }
 
 test "pictures that can't be" {

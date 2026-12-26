@@ -347,6 +347,7 @@ test "a GPU's commands with contexts" {
         .{ .command = .{ .map = .{ .resource = 7, .offset = 0x1_0000_3000 } }, .words = &.{ 0x208, 0, 0, 0, 0, 0, 7, 0, 0x3000, 1 }, .kind = 0x1106, .written = 32, .more = .{ 0xf1, 0, 0, 0 } },
         .{ .command = .{ .submit = .{ .context = 9, .words = &.{ 5, 6, 7 }, .fence = null } }, .words = &.{ 0x207, 0, 0, 0, 9, 0, 12, 0, 5, 6, 7 } },
         .{ .command = .{ .submit = .{ .context = 9, .words = &.{5}, .fence = 0x3_0000_0002 } }, .words = &.{ 0x207, 3, 2, 3, 9, 0, 4, 0, 5 } },
+        .{ .command = .{ .show_memory = .{ .screen = 5, .resource = 7, .width = 640, .height = 480, .offset = 0x3000, .row_bytes = 2560 } }, .words = &.{ 0x10d, 0, 0, 0, 0, 0, 0, 0, 640, 480, 5, 7, 640, 480, 2, 0, 2560, 0, 0, 0, 0x3000, 0, 0, 0 }, .kind = 0x1202, .is = .no_such_screen },
         .{ .command = .{ .unmap = .{ .resource = 7 } }, .words = &.{ 0x209, 0, 0, 0, 0, 0, 7, 0 }, .kind = 0x1200, .is = .failed },
         .{ .command = .{ .end = .{ .context = 9 } }, .words = &.{ 0x201, 0, 0, 0, 9, 0 }, .kind = 0x1106, .is = .unknown },
     }, 0..) |c, i| {

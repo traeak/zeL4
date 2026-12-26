@@ -6,7 +6,8 @@
 //
 // Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
 //                   [--linger-ms <ms>] [--screendump <file>]
-//                   [--monitor <command> --monitor-save=<file>] -- <command...>
+//                   [--monitor <command> --monitor-save=<file>]
+//                   [--vnc=<file>]... -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
 // --linger-ms keeps reading for that long after the marker, for output that
@@ -16,9 +17,14 @@
 // (Ctrl-A c switches to it); the saved and printed output stops before that.
 // --monitor has the monitor run any command, and writes what it answered to
 // the other file.
+// --vnc has a VNC server for a screen of the device that the command names `gpu`
+// (id=gpu): the first screen with the first of them, and so on. After the markers, what
+// it shows is written to the file (PPM), once it stays the same. The socket is beside
+// the file, whose path has to be short enough for one.
 
 const std = @import("std");
 const Io = std.Io;
+const vnc = @import("vnc.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -32,6 +38,7 @@ pub fn main(init: std.process.Init) !u8 {
     var screendump: ?[]const u8 = null;
     var monitor: ?[]const u8 = null;
     var monitor_save: ?[]const u8 = null;
+    var screens: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -59,6 +66,8 @@ pub fn main(init: std.process.Init) !u8 {
             monitor = args[i];
         } else if (std.mem.startsWith(u8, a, "--monitor-save=")) {
             monitor_save = a["--monitor-save=".len..];
+        } else if (std.mem.startsWith(u8, a, "--vnc=")) {
+            try screens.append(init.arena.allocator(), a["--vnc=".len..]);
         } else if (std.mem.eql(u8, a, "--")) {
             i += 1;
             break;
@@ -72,10 +81,17 @@ pub fn main(init: std.process.Init) !u8 {
         if (monitor != null) return usage();
         monitor = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}", .{path});
     }
-    const argv: []const []const u8 = @ptrCast(args[i..]);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(init.arena.allocator(), @ptrCast(args[i..]));
+    const sockets = try init.arena.allocator().alloc([]const u8, screens.items.len);
+    for (sockets, screens.items, 0..) |*socket, path, n| {
+        socket.* = try std.fmt.allocPrint(init.arena.allocator(), "{s}.sock", .{path});
+        try argv.appendSlice(init.arena.allocator(), &.{ "-vnc", try std.fmt.allocPrint(init.arena.allocator(), "unix:{s},display=gpu,head={d}", .{ socket.*, n }) });
+    }
+    defer for (sockets) |socket| Io.Dir.cwd().deleteFile(io, socket) catch {};
 
     var child = try std.process.spawn(io, .{
-        .argv = argv,
+        .argv = argv.items,
         .stdin = if (monitor != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -148,6 +164,19 @@ pub fn main(init: std.process.Init) !u8 {
         if (monitor_save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.buffered()[log.len..] });
         if (!dumped) why = "the monitor command failed";
     };
+    if (found and dumped) for (sockets, screens.items) |socket, path| {
+        const look: Io.Timeout = .{ .deadline = .fromNow(io, .{
+            .raw = Io.Duration.fromSeconds(30),
+            .clock = .awake,
+        }) };
+        const image = vnc.screen(io, init.arena.allocator(), socket, look) catch |err| {
+            dumped = false;
+            why = try std.fmt.allocPrint(init.arena.allocator(), "no screen from {s}: {s}", .{ socket, @errorName(err) });
+            break;
+        };
+        const data = try std.fmt.allocPrint(init.arena.allocator(), "P6\n{d} {d}\n255\n{s}", .{ image.width, image.height, image.rgb });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+    };
     child.kill(io);
 
     if (save) |path| try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = log });
@@ -193,4 +222,8 @@ fn passed(io: Io, deadline: Io.Timeout) bool {
 fn usage() u8 {
     std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] -- <command...>\n", .{});
     return 2;
+}
+
+test {
+    _ = vnc;
 }

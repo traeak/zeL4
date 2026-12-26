@@ -52,9 +52,13 @@ pub const Command = union(enum) {
     detach: struct { resource: u32 },
     /// Have a screen show that part of a resource.
     show: struct { screen: u32, resource: u32, part: Rectangle },
+    /// Have a screen show memory that the host allocated: a picture of such pixels there,
+    /// with so many bytes from one row to the next. **QEMU 11.1 checks the offset, says ok
+    /// and shows what is at the start of the memory** (with egl-headless).
+    show_memory: struct { screen: u32, resource: u32, width: u32, height: u32, offset: u32 = 0, row_bytes: u32 },
     /// Copy a rectangle from the memory. offset is where it starts there.
     copy: struct { resource: u32, part: Rectangle, offset: u64 },
-    /// What was copied is to be seen.
+    /// What was copied, or what is in the host's memory now, is to be seen.
     flush: struct { resource: u32, part: Rectangle },
     /// The kind of contexts that is this one of the device's list, counted from 0;
     /// fetch it with `offered`.
@@ -91,6 +95,7 @@ pub const Command = union(enum) {
             .detach => 0x107,
             .kind => 0x108,
             .allocate => 0x10c,
+            .show_memory => 0x10d,
             .begin => 0x200,
             .end => 0x201,
             .use => 0x202,
@@ -118,6 +123,8 @@ pub const Command = union(enum) {
             // One piece of memory.
             .attach => |x| put(b, &.{ x.resource, 1, @truncate(x.address), @intCast(x.address >> 32), x.len, 0 }),
             .show => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, x.screen, x.resource }),
+            // All of the picture. There can be four layers, each with a row and a start.
+            .show_memory => |x| put(b, &.{ 0, 0, x.width, x.height, x.screen, x.resource, x.width, x.height, format_bgrx, 0, x.row_bytes, 0, 0, 0, x.offset, 0, 0, 0 }),
             .copy => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, @truncate(x.offset), @intCast(x.offset >> 32), x.resource, 0 }),
             .flush => |x| put(b, &.{ x.part.x, x.part.y, x.part.width, x.part.height, x.resource, 0 }),
             .kind => |n| put(b, &.{ n, 0 }),

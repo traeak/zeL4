@@ -33,7 +33,7 @@ must match line for line.
 build.zig, build/config.zig   build and kernel configuration
 spec/                         .bf and .xml inputs copied from upstream
 tools/bfgen, tools/idlgen     generators (bitfields; syscalls, labels, libsel4 stubs, the typed layer's methods)
-tools/qemu-check              headless QEMU run that passes on marker strings
+tools/qemu-check              headless QEMU run that passes on marker strings; saves screens (vnc.zig: read through VNC)
 tools/bootlog-diff            compares zeL4's output with the reference's (--iommus: with zeL4's on another kind of IOMMU)
 tools/fbcon-check             decodes a screenshot of zeL4's framebuffer console against the serial log
 tools/pci-check               compares user/devices's list of PCI functions with QEMU's (test-pci)
@@ -45,6 +45,7 @@ tools/sel4test-diff           compares sel4test results test by test
 tools/ipcbench-report         tabulates the IPC benchmark's output
 tools/venus-check             checks that a virglrenderer library has what M16 needs (test-venus)
 tools/gpu-check               compares the GPUs user/vulkan lists with the host's, in /sys/class/drm (test-venus)
+tools/shown-check             compares QEMU's screens, read through VNC, with the triangles user/vulkan read back (test-venus)
 tools/ref                     reference kernel and sel4test fetch and build scripts, and virglrenderer's (QEMU's renderer, with Venus);
                               patches/ for the patched reference (GPL-2.0-only),
                               fb-patches/ for its framebuffer console variant (GPL-2.0-only),
@@ -85,7 +86,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-disk` | M14: `user/disk` drives QEMU's `virtio-blk` and `nvme`, whose image `tools/diskimg` writes: both kernels print the same, in each configuration (the IOMMU one also behind `intel-iommu`, and zeL4 behind `amd-iommu`), four CPU models |
 | `zig build test-net` | M14: `user/net` has two of QEMU's `e1000e`, on one hub, send each other frames, by a driver process each: both kernels print the same, in the configurations and on the CPU models of `test-disk` |
 | `zig build test-gpu` | M15: `user/gpu` shows a picture on QEMU's `virtio-gpu`, which `tools/screen-check` compares with a screenshot, pixel for pixel; both kernels print the same, in the configurations and on the CPU models of `test-disk`; and its terminal's text, read back from the screenshot |
-| `zig build test-venus` | M16 and M17, not one of the steps every change has to pass, only changes to what it tests: whether QEMU's renderer, built with Venus into `.ref/virglrenderer` (fetched on first use), can do what M16 needs, and `user/vulkan` gets answers from the host's GPU driver through it, lists the GPUs the host has (`tools/gpu-check`), and has one write memory that it sees too, by a command and by a program for the GPU, and draw triangles, whose pixels it checks: both kernels print the same, on the plain, SMP and SKIM configurations, one CPU model; it needs a GPU with a Vulkan driver |
+| `zig build test-venus` | M16 and M17, not one of the steps every change has to pass, only changes to what it tests: whether QEMU's renderer, built with Venus into `.ref/virglrenderer` (fetched on first use), can do what M16 needs, and `user/vulkan` gets answers from the host's GPU driver through it, lists the GPUs the host has (`tools/gpu-check`), and has one write memory that it sees too, by a command and by a program for the GPU, and draw triangles, whose pixels it checks and which it shows on two screens, copied and straight from the GPU's memory (`tools/shown-check`; the second is required with an AMD GPU only): both kernels print the same, on the plain, SMP and SKIM configurations, one CPU model; it needs a GPU with a Vulkan driver |
 | `zig build test-shaders` | M17, not one of the steps every change has to pass, only changes to `user/vulkan`'s programs for the GPU: the compiled ones in the repository (`.spv`) are what `slangc` (2026.20) makes of their sources (`.slang`) |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast, and ReleaseSafe and ReleaseFast in the release configuration, without `CONFIG_DEBUG_BUILD`) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |

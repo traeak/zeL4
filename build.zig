@@ -30,7 +30,7 @@
 //                             test-sel4test-pit-grub, sel4test on the PIT (QEMU's HPET off);
 //                             test-fbcon-remap-grub, both consoles with their own mapping
 //   zig build virglrenderer   QEMU's renderer, with Venus (.ref/virglrenderer; fetches it)
-//   zig build test-venus      Vulkan commands for the host's GPU (M16, M17)
+//   zig build test-venus      Vulkan commands for the host's GPU, and what it draws on QEMU's screens (M16, M17)
 //   zig build test-shaders    user/vulkan's programs for the GPU, compiled again (M17; needs slangc)
 //   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
@@ -109,6 +109,14 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     const gpu_check = b.addExecutable(.{ .name = "gpu-check", .root_module = gpu_check_mod });
+    // And whether QEMU's screens show what it drew.
+    const shown_check_mod = b.createModule(.{
+        .root_source_file = b.path("tools/shown-check/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "triangle", .module = b.createModule(.{ .root_source_file = b.path("user/vulkan/triangle.zig") }) }},
+    });
+    const shown_check = b.addExecutable(.{ .name = "shown-check", .root_module = shown_check_mod });
     const test_venus = b.step("test-venus", "Vulkan commands (user/vulkan) for the host's GPU, on both kernels, through QEMU's renderer built with Venus (M16)");
     const virgl_server = ".ref/virglrenderer/libexec/virgl_render_server";
     const venus_ready = ready: {
@@ -171,6 +179,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     fbcon_check_mod.addImport("font", b.createModule(.{ .root_source_file = b.path("kernel/plat/pc99/font.zig") }));
+    shown_check_mod.addImport("ppm", fbcon_check_mod);
 
     const config_check = b.addExecutable(.{
         .name = "config-check",
@@ -974,10 +983,16 @@ pub fn build(b: *std.Build) void {
                 run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", virgl_server);
                 run.addArgs(&.{ "--expect", "ZEL4-VULKAN-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
                 log.* = run.addPrefixedOutputFileArg("--save=", b.fmt("vulkan-{s}-{s}.log", .{ c[0], which }));
+                const shown = b.addRunArtifact(shown_check);
+                shown.setName(b.fmt("shown-check {s} {s}", .{ c[0], which }));
+                shown.addFileArg(log.*);
+                for (0..2) |n| shown.addFileArg(run.addPrefixedOutputFileArg("--vnc=", b.fmt("{s}-{s}-{d}.ppm", .{ c[0], which, n })));
+                shown.has_side_effects = true;
+                test_venus.dependOn(&shown.step);
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(qemu_cpu, kvm));
                 run.addArgs(c[4]);
-                run.addArgs(&.{ "-display", "egl-headless", "-vga", "none", "-device", "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M" });
+                run.addArgs(&.{ "-display", "egl-headless", "-vga", "none", "-device", "virtio-gpu-gl-pci,id=gpu,max_outputs=2,venus=on,blob=on,hostmem=256M" });
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -2456,6 +2471,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fbcon_check_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = venus_check_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpu_check_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = shown_check_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = qemu_check.root_module })).step);
     // libsel4's numeric conversions (sel4.cast).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("libsel4/cast.zig"),

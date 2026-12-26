@@ -110,6 +110,19 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     const gpu_check = b.addExecutable(.{ .name = "gpu-check", .root_module = gpu_check_mod });
+    // The parts of this machine's AMD cards, as Linux lists them: what user/amdgpu has
+    // to print there (M18).
+    const amd_parts_mod = b.createModule(.{
+        .root_source_file = b.path("tools/amd-parts/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "amdgpu", .module = b.createModule(.{ .root_source_file = b.path("user/amdgpu/host.zig") }) }},
+    });
+    const amd_parts_exe = b.addExecutable(.{ .name = "amd-parts", .root_module = amd_parts_mod });
+    const amd_parts = b.addRunArtifact(amd_parts_exe);
+    amd_parts.has_side_effects = true;
+    amd_parts.stdio = .inherit;
+    b.step("amd-parts", "Not a check: list the parts of this machine's AMD cards as Linux has them, to compare user/amdgpu's list on a real machine with (M18)").dependOn(&amd_parts.step);
     // And whether QEMU's screens show what it drew.
     const shown_check_mod = b.createModule(.{
         .root_source_file = b.path("tools/shown-check/main.zig"),
@@ -966,6 +979,58 @@ pub fn build(b: *std.Build) void {
             diff.addFileArg(logs[1]);
             diff.has_side_effects = true;
             test_gpu.dependOn(&diff.step);
+        };
+    }
+
+    // M18: user/amdgpu, where there is no card for it: QEMU has none. "other" has a card of
+    // AMD's that is not one of those it is for. "direct" and "index" have shared memory that
+    // it is built to take for a card: in the second, BAR 0 seems not to reach the
+    // table, and it writes to the index registers, which do nothing there.
+    const test_amdgpu = b.step("test-amdgpu", "The driver for AMD's cards (user/amdgpu) finds none in QEMU, and leaves another one alone, on both kernels in each configuration (M18)");
+    {
+        const halt = "Kernel entry via";
+        const ok = "ZEL4-AMDGPU-OK";
+        const image = b.addRunArtifact(amd_parts_exe);
+        image.addArg("--pretend");
+        const shared = image.addOutputFileArg("amd-card.img");
+        for ([_]struct { []const u8, *std.Build.Step.Compile, std.Build.LazyPath, std.Build.LazyPath, []const []const u8, []const []const u8 }{
+            .{ "plain", up.amdgpu, ref_kernel32, kernel32, &.{}, &.{ "cards: 0, others of AMD's: 0", ok } },
+            .{ "skim", up.amdgpu, ref_skim_kernel32, kernel_skim32, &.{}, &.{ "cards: 0, others of AMD's: 0", ok } },
+            .{ "smp", smp.amdgpu, ref_smp_kernel32, kernel_smp32, &.{ "-smp", "4" }, &.{ "cards: 0, others of AMD's: 0", ok } },
+            .{ "iommu", iommu.amdgpu, ref_iommu_kernel32, kernel_iommu32, &.{ "-device", "intel-iommu,intremap=off" }, &.{ "cards: 0, others of AMD's: 0", ok } },
+            .{ "other", up.amdgpu, ref_kernel32, kernel32, &.{ "-vga", "none", "-device", "ati-vga" }, &.{ "cards: 0, others of AMD's: 1", ok } },
+            .{ "direct", up.amdgpu_direct, ref_kernel32, kernel32, &.{}, &.{ "MP1 0, 11.0.13, at 16000 dc0000 e00000 e40000 243fc00", "DAZ 0, 127.127.63, at 4c0000 2404800", "34 parts, digest 0x7a93afd3", "ZEL4-AMDGPU-CARD-OK", ok } },
+            .{ "index", up.amdgpu_index, ref_kernel32, kernel32, &.{}, &.{ "writing to the card", "FAIL: error.BadSignature", "ZEL4-AMDGPU-END failures=1" } },
+        }) |c| for (cpus) |cpu| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ c[2], c[3] }, [_][]const u8{ "ref", "zel4" }, &logs) |k, which, *log| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("amdgpu {s} {s} {s}{s}", .{ c[0], cpu, which, if (kvm) " (kvm)" else "" }));
+                for (c[5]) |expect| run.addArgs(&.{ "--expect", expect });
+                run.addArgs(&.{ "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                log.* = run.addPrefixedOutputFileArg("--save=", b.fmt("amdgpu-{s}-{s}-{s}.log", .{ c[0], cpu, which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(cpu, kvm));
+                run.addArgs(c[4]);
+                if (c[1] == up.amdgpu_direct or c[1] == up.amdgpu_index) {
+                    // Behind a bridge, as a card is. Not shared: what is written is not kept
+                    // in the file.
+                    run.addArg("-object");
+                    run.addPrefixedFileArg("memory-backend-file,id=card,share=off,size=64M,mem-path=", shared);
+                    run.addArgs(&.{ "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0", "-device", "ivshmem-plain,memdev=card,bus=rp0" });
+                }
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c[1]);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff amdgpu {s} {s}", .{ c[0], cpu }));
+            diff.addArg(halt);
+            for (logs) |log| diff.addFileArg(log);
+            diff.has_side_effects = true;
+            test_amdgpu.dependOn(&diff.step);
         };
     }
 
@@ -2095,6 +2160,7 @@ pub fn build(b: *std.Build) void {
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
+            .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
             .{ .title = "kwindow", .rt = kwindow_task.getEmittedBin(), .markers = kwin_skim_markers },
             .{ .title = "sel4test", .rt = b.path(sel4test_patched_image), .markers = sel4test_markers },
@@ -2561,6 +2627,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = venus_check_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpu_check_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = shown_check_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = amd_parts_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = qemu_check.root_module })).step);
     // libsel4's numeric conversions (sel4.cast).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -2620,7 +2687,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host,
@@ -2736,6 +2803,9 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
     return exe;
 }
 
+/// What user/amdgpu takes for a card in QEMU.
+const AmdPretend = enum { no, direct, index };
+
 /// One that `zig build` alone does not build.
 fn userImageOnly(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
@@ -2792,6 +2862,10 @@ const Configured = struct {
     /// M11: the root task that finds the machine's devices.
     devices: *std.Build.Step.Compile,
     devices_paged: *std.Build.Step.Compile,
+    amdgpu: *std.Build.Step.Compile,
+    amdgpu_paged: *std.Build.Step.Compile,
+    amdgpu_direct: *std.Build.Step.Compile,
+    amdgpu_index: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
@@ -3086,6 +3160,23 @@ fn configure(
     for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| vulkan_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     vulkan_task.root_module.addImport("virtio", virtio_module);
     vulkan_task.root_module.addImport("venus", b.createModule(.{ .root_source_file = b.path("user/venus/venus.zig") }));
+    // amdgpu: M18, AMD's cards. For a real machine, which QEMU can't stand in for.
+    const amdgpu_task = userImage(b, b.fmt("amdgpu-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize);
+    const amdgpu_paged = userImage(b, b.fmt("amdgpu-paged-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize);
+    // And two that take something else for a card, in QEMU.
+    const amdgpu_tasks = [_]*std.Build.Step.Compile{
+        amdgpu_task,
+        amdgpu_paged,
+        userImageOnly(b, b.fmt("amdgpu-direct-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
+        userImageOnly(b, b.fmt("amdgpu-index-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
+    };
+    for (amdgpu_tasks, [_]AmdPretend{ .no, .no, .direct, .index }, 0..) |task, pretend, i| {
+        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        const o = b.addOptions();
+        o.addOption(bool, "paged", i == 1);
+        o.addOption(AmdPretend, "pretend", pretend);
+        task.root_module.addOptions("options", o);
+    }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -3157,6 +3248,10 @@ fn configure(
         .spawn_child = spawn_child,
         .devices = devices_task,
         .devices_paged = devices_paged,
+        .amdgpu = amdgpu_task,
+        .amdgpu_paged = amdgpu_paged,
+        .amdgpu_direct = amdgpu_tasks[2],
+        .amdgpu_index = amdgpu_tasks[3],
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,

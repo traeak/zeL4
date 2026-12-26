@@ -3956,6 +3956,45 @@ Steps, each with its own commit:
    around it. *Check: as in step 4, and the copy on the machine.* If starting the
    engines turns out too much for one step, it is split and the copy comes in a sixth.
 
+*Status: step 1 written (2026-12-26); its check on the machine is open.*
+
+- Step 1: `user/amdgpu` finds the card, reads its table and lists its parts; `tools/amd-parts`
+  (`zig build amd-parts`) lists them as Linux has them, in the same lines, and both print a
+  digest of the list. So a photo of the last lines is enough to compare.
+  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to end with `34 parts,
+    digest 0x7a93afd3` and `ZEL4-AMDGPU-CARD-OK` on `weak-agent`. Nothing else shows that the
+    card is read right. Of the later steps, 3, 4 and 5 rely on it; 2 does not.
+  - **Two ways to the table.** First through BAR 0, which writes nothing to the card. If the table
+    is not seen there, by the index registers: one page is mapped for writing, for the two
+    registers that say which word is read, and a line says so before. Linux only uses the
+    second way for the table on a real machine, so the first may fail there. The last lines
+    say which it was.
+  - Nothing else is written, also not to size its BARs, as `user/devices` does: the
+    Resizable BAR capability says how large BAR 0 is (`Bus.resizableSize` in `user/pci`), and
+    of BAR 5 the first 512 KiB are used, which its address has to be a multiple of.
+  - For a photo of a run that fails: the card's configuration space and the registers that were
+    read are printed before anything is made of them.
+  - The table's form and checks follow Linux (`v7.3`): two sums, places inside it, versions.
+    What Linux does not check, that every part lies within the table, is checked too.
+  - The first 64 bytes of the card's configuration space, which Linux shows without root, are as
+    the driver expects (a host test has them): BAR 0 is 64-bit memory, BAR 5 a 32-bit one.
+  - **In QEMU** (`test-amdgpu`): no card; another card of AMD's (`ati-vga`), which is left alone;
+    and shared memory (`ivshmem-plain`) in the place of a card, for root tasks built to take
+    it: a file with a table made of Linux's list, so that mapping, reading and printing are tried
+    on both kernels, behind a bridge. The registers there are only memory. With BAR 0 made to look too small
+    the writes are done and nothing can come of them: that way has only host tests, with a
+    model of the card.
+  - The digest is of 34 parts that Linux lists for the card of `weak-agent` (graphics 10.3.5). The
+    table in the tests is made from that list; the card's own bytes were not seen. A mark in the
+    table for parts that are not there is printed and not in the digest, as Linux finds that
+    out in other ways.
+  - On the stick there is one more entry, after "devices".
+  - Planted, 41 bugs, 40 caught: 32 by the host tests, 8 by `test-amdgpu` (one of each only
+    after the check was made stricter). Not caught: that functions of AMD's that are
+    no displays are passed over, as QEMU has none; they would be listed as another card.
+  - Not tested: a real card, and of Navi 22, which the driver accepts too, nothing was seen; a table of a version from 2 on, but for host tests; two cards;
+    and a card that is not at bus addresses the firmware set.
+
 Decisions to confirm; until then as proposed:
 
 - **Lending the card to QEMU** (VFIO) would let every step run on the real card without the

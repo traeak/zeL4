@@ -56,6 +56,11 @@ pub const cap = struct {
     pub const msix = 0x11;
 };
 
+/// Of the extended ones.
+pub const extended = struct {
+    pub const resizable_bar = 0x15;
+};
+
 /// Configuration space in memory. Mapper is a type with
 ///     const Error
 ///     fn map(self, paddr: u64, len: u64) Error![*]volatile u8
@@ -450,6 +455,30 @@ pub fn Bus(comptime Config: type) type {
         /// no registers there.
         pub fn extendedCapabilities(config: *Config, f: Function) ExtendedCapabilities {
             return .{ .config = config, .address = f.address };
+        }
+
+        /// The size of a memory BAR by the Resizable BAR capability, null if that does not
+        /// have it. Unlike `bars` this writes nothing.
+        pub fn resizableSize(config: *Config, f: Function, bar: u3) (Config.Error || CapError || BarError)!?u64 {
+            var it = extendedCapabilities(config, f);
+            while (try it.next()) |e| {
+                if (e.id != extended.resizable_bar) continue;
+                // Two registers for each BAR that has several sizes; the first control
+                // register says how many there are.
+                if (0xff4 < e.at) return error.BadBar;
+                const n: u12 = @intCast(try config.read(u32, f.address, e.at + 8) >> 5 & 7);
+                if (n == 0 or 6 < n or 4096 < @as(u32, e.at) + 4 + 8 * @as(u32, n)) return error.BadBar;
+                for (0..n) |i| {
+                    const control = try config.read(u32, f.address, e.at + 8 + 8 * @as(u12, @intCast(i)));
+                    if (control & 7 != bar) continue;
+                    const mib_log2 = control >> 8 & 0x3f;
+                    // 8 EiB is the most: 2^43 MiB.
+                    if (43 < mib_log2) return error.BadBar;
+                    return @as(u64, 1 << 20) << @intCast(mib_log2);
+                }
+                return null;
+            }
+            return null;
         }
 
         /// Set and clear bits of the command register; returns what it then

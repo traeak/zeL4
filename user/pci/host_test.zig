@@ -450,6 +450,43 @@ test "pci: QEMU's devices" {
     try testing.expectEqual(@as(?Ext, null), try none.next());
 }
 
+test "pci: the size of a resizable BAR" {
+    var devices = [_]Machine.Device{device(0, 0, 0, 0x743f_1002, 0)};
+    var m: Machine = .{ .devices = &devices };
+    var w: Bus.Walk = .init(&m);
+    const f = (try w.next()).?;
+    const d = &devices[0];
+    try testing.expectEqual(@as(?u64, null), try Bus.resizableSize(&m, f, 0));
+    // Another capability, then two BARs: 2, of 2 MiB, and 0, of 4 GiB.
+    d.set(u32, 0x100, 0x2001_0001);
+    d.set(u32, 0x200, 0x0001_0015);
+    d.set(u32, 0x208, 2 << 5 | 1 << 8 | 2);
+    d.set(u32, 0x210, 7 << 5 | 12 << 8 | 0);
+    try testing.expectEqual(@as(?u64, 4 << 30), try Bus.resizableSize(&m, f, 0));
+    try testing.expectEqual(@as(?u64, 2 << 20), try Bus.resizableSize(&m, f, 2));
+    try testing.expectEqual(@as(?u64, null), try Bus.resizableSize(&m, f, 1));
+    d.set(u32, 0x210, 43 << 8);
+    try testing.expectEqual(@as(?u64, 1 << 63), try Bus.resizableSize(&m, f, 0));
+    d.set(u32, 0x210, 44 << 8);
+    try testing.expectError(error.BadBar, Bus.resizableSize(&m, f, 0));
+    for ([_]u32{ 0, 7 }) |n| {
+        d.set(u32, 0x208, n << 5);
+        try testing.expectError(error.BadBar, Bus.resizableSize(&m, f, 0));
+    }
+    // One that would go past the end of the registers.
+    d.set(u32, 0x100, 0xff41_0001);
+    d.set(u32, 0xff4, 0x0001_0015);
+    d.set(u32, 0xffc, 1 << 5 | 8 << 8);
+    try testing.expectEqual(@as(?u64, 256 << 20), try Bus.resizableSize(&m, f, 0));
+    d.set(u32, 0xffc, 2 << 5 | 8 << 8 | 1);
+    try testing.expectError(error.BadBar, Bus.resizableSize(&m, f, 0));
+    d.set(u32, 0x100, 0xffc1_0001);
+    d.set(u32, 0xffc, 0x0001_0015);
+    try testing.expectError(error.BadBar, Bus.resizableSize(&m, f, 0));
+    try testing.expectEqual(@as(usize, 0), m.bad_writes);
+    try testing.expectEqual(@as(u32, 0x743f_1002), d.get(u32, 0));
+}
+
 test "pci: the command register, and BARs with pages of their own" {
     var devices = [_]Machine.Device{device(0, 0, 0, 0x1111_1234, 0)};
     devices[0].set(u32, 4, 0xffff_0405);

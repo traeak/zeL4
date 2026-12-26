@@ -3723,7 +3723,7 @@ To find out in the steps: whether both hosts' drivers offer descriptor heaps thr
 Venus; whether timeline semaphores work with a poll from zeL4; how large a submission may
 be.
 
-*Status: step 1 done (2026-12-25).*
+*Status: steps 1 and 2 done (2026-12-25).*
 - Step 1, a compute shader: `user/vulkan` gives the GPU a program of 206 words
   (`fillwords.slang`), which writes a number of its own into each of 2048 words, twice,
   with another number given each time. All 64 KiB are compared, as in M16.
@@ -3755,6 +3755,55 @@ be.
   - Not tested: NVIDIA's driver in the emulator by hand, a program with textures or
     other descriptors, one that never ends, one that writes where it has no memory, and
     how large a submission the device takes (1016 words is our own limit).
+- Step 2, a triangle into an image: `user/vulkan` has the GPU draw into a picture of
+  128 x 64 pixels in its own memory (`triangle.slang`) and copy that into the 64 KiB
+  zeL4 sees, twice, with other corners each time. All 64 KiB are compared, as in step 1.
+  - **What may be there** is in `user/vulkan/triangle.zig`, in whole numbers: the
+    background exactly, also its alpha, which no triangle has; in the triangle the colour
+    between its corners, at most 2 of 255 off; and within an eighth of a pixel of an
+    edge either of them, since Vulkan lets a GPU round corners to a sixteenth. That is
+    narrower than the pixel planned, and both cards keep to it.
+  - **An array in push constants** may only be read with an index that is the same for
+    all corners placed together (Vulkan's "dynamically uniform", in "Push Constant
+    Interface"; `VK_KHR_maintenance12` lifts it). A first `triangle.slang` used the corner's number: right
+    with NVIDIA's driver, nothing drawn with AMD's. Now the corners have names there.
+    Step 4 has to look at this in the library's shaders.
+  - The program takes Vulkan's number of a corner. Direct3D's (`SV_VertexID`), which the
+    library's triangle has, would need a feature of the device (`shaderDrawParameters`):
+    `slangc` compiles it to one number less another. The library turns that feature on.
+  - The picture has the bytes blue, green, red, alpha, for the screen of step 3. The
+    queue now has to be one that draws and computes, which both cards have.
+  - Checked before the matrix: as for step 1, but the emulator runs with AMD's card only.
+  - Planted, 40 bugs, 36 caught: 22 by the host tests, 13 by `test-venus`, two of these
+    with AMD's card only (not waiting for the fence, and copying from a picture that was
+    not made ready for that), and a changed byte of `triangle.spv` by `test-shaders`.
+    Not caught with either card: a picture not made ready to be drawn, the missing
+    barrier for the processor, as in step 1, and two changes of which side of a triangle
+    is its front, which show nothing as both sides are drawn (the host tests compare
+    that word, but were not run with these two).
+  - Not tested: other sizes and formats, pictures larger than the memory for them, depth,
+    blending, several triangles, and a GPU whose kind of queue that draws is not the
+    first.
+  - The full matrix passes but for one failure, in Debug under KVM (`bellatrix-agent`):
+    in `test-sel4test-smp-grub` zeL4's run did not finish. The log kept is cut off and does
+    not say in which test. That step alone passed three times after, on the same sources
+    (twice there, once on `weak-agent`); the rest was not run again. ReleaseSafe under KVM
+    ran on `weak-agent`.
+  - **sel4test on four cores hangs on a busy host, on both kernels.** Step 2 changes
+    neither the kernel nor `libsel4`, so that run (Debug zeL4, the patched reference) was
+    repeated. Runs that hung (no end after 300 s, where one takes 20 to 40 s):
+
+    | Host | At a time | zeL4 | Reference |
+    |---|---|---|---|
+    | `weak-agent`, idle | 1 | 0 of 25 | 0 of 25 |
+    | `weak-agent`, idle | 4 | 0 of 5 | 1 of 5 (after 900 s) |
+    | `bellatrix-agent`, beside a server using 3 of 12 threads | 4 | 15 of 32 | 18 of 32 |
+
+    They stopped in `FPU0002` (10 times on each kernel) or `MULTICORE0003` (zeL4 4 times,
+    the reference 9), and once, on zeL4, in `IPC1004`. The reference was not seen to hang in
+    that one, but it was in `IPC1002` and `IPC1003` before (M9 step 1). Why these tests hang
+    is not known. It fits the failure in step 1's matrix too, but does not prove
+    that a hang was the cause of either. A failed run now leaves its sel4test logs behind.
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

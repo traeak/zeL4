@@ -123,14 +123,14 @@ pub fn build(b: *std.Build) void {
 
     // The programs for the GPU are in the repository, so that only this needs the compiler.
     const test_shaders = b.step("test-shaders", "Whether user/vulkan's programs for the GPU (.spv) are what slangc makes of their sources (M17)");
-    {
+    for ([_][]const u8{ "fillwords", "triangle" }) |name| {
         const run = b.addSystemCommand(&.{ "slangc", "-target", "spirv", "-profile", "spirv_1_5", "-emit-spirv-directly", "-fvk-use-c-layout", "-fvk-use-entrypoint-name" });
-        run.addFileArg(b.path("user/vulkan/fillwords.slang"));
+        run.addFileArg(b.path(b.fmt("user/vulkan/{s}.slang", .{name})));
         run.addArg("-o");
-        const made = run.addOutputFileArg("fillwords.spv");
+        const made = run.addOutputFileArg(b.fmt("{s}.spv", .{name}));
         const same = b.addSystemCommand(&.{"cmp"});
         same.addFileArg(made);
-        same.addFileArg(b.path("user/vulkan/fillwords.spv"));
+        same.addFileArg(b.path(b.fmt("user/vulkan/{s}.spv", .{name})));
         test_shaders.dependOn(&same.step);
     }
 
@@ -2514,7 +2514,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host,

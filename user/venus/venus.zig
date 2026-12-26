@@ -33,12 +33,17 @@ pub const number = struct {
     pub const queue_submit = 18;
     pub const allocate_memory = 21;
     pub const bind_buffer_memory = 28;
+    pub const bind_image_memory = 29;
     pub const get_buffer_memory_requirements = 30;
+    pub const get_image_memory_requirements = 31;
     pub const create_fence = 35;
     pub const reset_fences = 37;
     pub const get_fence_status = 38;
     pub const create_buffer = 50;
+    pub const create_image = 54;
+    pub const create_image_view = 57;
     pub const create_shader_module = 59;
+    pub const create_graphics_pipelines = 65;
     pub const create_compute_pipelines = 66;
     pub const create_pipeline_layout = 68;
     pub const create_command_pool = 85;
@@ -46,7 +51,9 @@ pub const number = struct {
     pub const begin_command_buffer = 90;
     pub const end_command_buffer = 91;
     pub const cmd_bind_pipeline = 93;
+    pub const cmd_draw = 106;
     pub const cmd_dispatch = 110;
+    pub const cmd_copy_image_to_buffer = 116;
     pub const cmd_fill_buffer = 118;
     pub const cmd_pipeline_barrier = 126;
     pub const cmd_push_constants = 132;
@@ -54,6 +61,8 @@ pub const number = struct {
     pub const get_device_queue_2 = 155;
     pub const get_buffer_device_address = 175;
     pub const set_reply_command_stream = 178;
+    pub const cmd_begin_rendering = 213;
+    pub const cmd_end_rendering = 214;
 };
 
 /// The structures' numbers. Each begins with its own and a pointer to more.
@@ -66,14 +75,28 @@ const structure = struct {
     const memory_allocate_info = 5;
     const fence_create_info = 8;
     const buffer_create_info = 12;
+    const image_create_info = 14;
+    const image_view_create_info = 15;
     const shader_module_create_info = 16;
     const pipeline_shader_stage_create_info = 18;
+    const pipeline_vertex_input_state_create_info = 19;
+    const pipeline_input_assembly_state_create_info = 20;
+    const pipeline_viewport_state_create_info = 22;
+    const pipeline_rasterization_state_create_info = 23;
+    const pipeline_multisample_state_create_info = 24;
+    const pipeline_color_blend_state_create_info = 26;
+    const graphics_pipeline_create_info = 28;
     const compute_pipeline_create_info = 29;
     const pipeline_layout_create_info = 30;
     const command_pool_create_info = 39;
     const command_buffer_allocate_info = 40;
     const command_buffer_begin_info = 42;
+    const image_memory_barrier = 45;
     const memory_barrier = 46;
+    const rendering_info = 1000044000;
+    const rendering_attachment_info = 1000044001;
+    const pipeline_rendering_create_info = 1000044002;
+    const dynamic_rendering_features = 1000044003;
     const memory_allocate_flags_info = 1000060000;
     const device_queue_info_2 = 1000145003;
     const buffer_device_address_info = 1000244001;
@@ -84,7 +107,38 @@ const structure = struct {
 
 /// A bit for each kind of program on the GPU.
 const stage = struct {
+    const vertex = 1;
+    const fragment = 0x10;
     const compute = 0x20;
+};
+
+/// What a pipeline is for.
+pub const For = enum {
+    computing,
+    pictures,
+
+    /// The program that is given something with a call: for pictures, the one that
+    /// places the corners.
+    fn given(f: For) u32 {
+        return switch (f) {
+            .computing => stage.compute,
+            .pictures => stage.vertex,
+        };
+    }
+};
+
+pub const Size = struct { width: u32, height: u32 };
+
+/// Pictures have a blue byte, then green, red and alpha, each 0 to 255 for 0 to 1.
+const format = 44;
+/// All of a picture that has one layer: its colours, at its one size.
+const whole = .{ 1, 0, 1, 0, 1 };
+
+/// How the GPU keeps a picture: for its use.
+const kept = struct {
+    const anyhow = 0;
+    const to_draw = 2;
+    const to_copy_from = 6;
 };
 
 pub const WriteError = error{NoRoom};
@@ -159,11 +213,13 @@ pub const Writer = struct {
         try w.put(&(.{ number.get_physical_device_memory_properties, 1 } ++ long(gpu) ++ long(1) ++ long(Memories.most) ++ long(Memories.most_heaps)));
     }
 
-    /// Open a GPU, with one queue of this kind. Its programs can use addresses of buffers.
+    /// Open a GPU, with one queue of this kind. Its programs can use addresses of buffers,
+    /// and pictures can be drawn without objects that say in advance how.
     pub fn newDevice(w: *Writer, gpu: u64, family: u32, id: u64) WriteError!void {
         const one: f32 = 1;
         const its_queue = .{ structure.device_queue_create_info, 0, 0, 0, family, 1 } ++ long(1) ++ .{@as(u32, @bitCast(one))};
-        const addresses = .{ structure.buffer_device_address_features, 0, 0, 1, 0, 0 };
+        const drawing = .{ structure.dynamic_rendering_features, 0, 0, 1 };
+        const addresses = .{structure.buffer_device_address_features} ++ long(1) ++ drawing ++ .{ 1, 0, 0 };
         const info = .{structure.device_create_info} ++ long(1) ++ addresses ++ .{ 0, 1 } ++ long(1) ++ its_queue ++
             .{0} ++ long(0) ++ .{0} ++ long(0) ++ long(0); // layers, extensions, features
         try w.create(number.create_device, gpu, &info, id);
@@ -209,6 +265,34 @@ pub const Writer = struct {
         try w.put(&(.{ number.bind_buffer_memory, 1 } ++ long(of_device) ++ long(buffer) ++ long(to_memory) ++ long(0)));
     }
 
+    /// A picture that can be drawn into and copied from, without memory. How it lies
+    /// there is the GPU's affair.
+    pub fn newImage(w: *Writer, of_device: u64, size: Size, id: u64) WriteError!void {
+        const flat = 1;
+        const copied_from = 1;
+        const drawn_into = 0x10;
+        const info = .{ structure.image_create_info, 0, 0, 0, flat, format, size.width, size.height, 1 } ++
+            .{ 1, 1, 1, 0, copied_from | drawn_into, 0, 0 } ++ long(0) ++ .{kept.anyhow}; // one size, layer and sample
+        try w.create(number.create_image, of_device, &info, id);
+    }
+
+    /// What memory a picture needs.
+    pub fn imageRequirements(w: *Writer, of_device: u64, image: u64) WriteError!void {
+        try w.put(&(.{ number.get_image_memory_requirements, 1 } ++ long(of_device) ++ long(image) ++ long(1)));
+    }
+
+    /// Give a picture its memory.
+    pub fn bindImage(w: *Writer, of_device: u64, image: u64, to_memory: u64) WriteError!void {
+        try w.put(&(.{ number.bind_image_memory, 1 } ++ long(of_device) ++ long(image) ++ long(to_memory) ++ long(0)));
+    }
+
+    /// A picture as something to draw into: all of it, its colours as they are.
+    pub fn newView(w: *Writer, of_device: u64, image: u64, id: u64) WriteError!void {
+        const flat = 1;
+        const info = .{ structure.image_view_create_info, 0, 0, 0 } ++ long(image) ++ .{ flat, format, 0, 0, 0, 0 } ++ whole;
+        try w.create(number.create_image_view, of_device, &info, id);
+    }
+
     /// Where lists of commands for queues of a kind come from. They can be written
     /// again.
     pub fn newPool(w: *Writer, of_device: u64, family: u32, id: u64) WriteError!void {
@@ -243,39 +327,119 @@ pub const Writer = struct {
         try w.put(&(long(0) ++ long(1) ++ long(id)));
     }
 
-    /// What a program for computing is given with a call: so many bytes, and nothing else.
-    pub fn newLayout(w: *Writer, of_device: u64, len: u32, id: u64) WriteError!void {
-        const info = .{ structure.pipeline_layout_create_info, 0, 0, 0, 0 } ++ long(0) ++ .{1} ++ long(1) ++ .{ stage.compute, 0, len };
+    /// What a program is given with a call: so many bytes, and nothing else.
+    pub fn newLayout(w: *Writer, of_device: u64, what: For, len: u32, id: u64) WriteError!void {
+        const info = .{ structure.pipeline_layout_create_info, 0, 0, 0, 0 } ++ long(0) ++ .{1} ++ long(1) ++ .{ what.given(), 0, len };
         try w.create(number.create_pipeline_layout, of_device, &info, id);
     }
 
     /// Make a program for computing ready to run. It starts at its function "main".
     pub fn newComputePipeline(w: *Writer, of_device: u64, shader: u64, layout: u64, id: u64) WriteError!void {
-        const main = long(5) ++ .{ 0x6e69_616d, 0 }; // with its 0, in whole words
-        const program = .{ structure.pipeline_shader_stage_create_info, 0, 0, 0, stage.compute } ++ long(shader) ++ main ++ long(0);
+        const program = startsAt(stage.compute, shader, "main");
         const info = .{ structure.compute_pipeline_create_info, 0, 0, 0 } ++ program ++ long(layout) ++ long(0) ++ .{0};
         // From no cache; a list with one.
         try w.put(&(.{ number.create_compute_pipelines, 1 } ++ long(of_device) ++ long(0) ++ .{1} ++ long(1) ++ info ++ long(0) ++ long(1) ++ long(id)));
     }
 
-    /// In a list: which program for computing runs from here on. No answer.
-    pub fn use(w: *Writer, to_list: u64, pipeline: u64) WriteError!void {
-        const computing = 1;
-        try w.put(&(.{ number.cmd_bind_pipeline, 0 } ++ long(to_list) ++ .{computing} ++ long(pipeline)));
+    /// Make two programs ready to draw triangles into a picture of this size: one places
+    /// their corners ("corner"), one colours what is between them ("pixel"). Both are in
+    /// one shader. Triangles are drawn from either side, over what is there.
+    pub fn newPicturePipeline(w: *Writer, of_device: u64, shader: u64, layout: u64, size: Size, id: u64) WriteError!void {
+        const start = w.len;
+        errdefer w.len = start;
+        const into = .{ structure.pipeline_rendering_create_info, 0, 0, 0, 1 } ++ long(1) ++ .{ format, 0, 0 };
+        try w.put(&(.{ number.create_graphics_pipelines, 1 } ++ long(of_device) ++ long(0) ++ .{1} ++ long(1))); // from no cache; a list with one
+        try w.put(&(.{structure.graphics_pipeline_create_info} ++ long(1) ++ into ++ .{ 0, 2 } ++ long(2)));
+        try w.put(&startsAt(stage.vertex, shader, "corner"));
+        try w.put(&startsAt(stage.fragment, shader, "pixel"));
+        // Nothing is read for a corner but its number.
+        try w.put(&(long(1) ++ .{ structure.pipeline_vertex_input_state_create_info, 0, 0, 0, 0 } ++ long(0) ++ .{0} ++ long(0)));
+        const triangles = 3;
+        try w.put(&(long(1) ++ .{ structure.pipeline_input_assembly_state_create_info, 0, 0, 0, triangles, 0 }));
+        try w.put(&long(0)); // no tessellation
+        const area = .{ 0, 0, float(@floatFromInt(size.width)), float(@floatFromInt(size.height)), 0, float(1) };
+        try w.put(&(long(1) ++ .{ structure.pipeline_viewport_state_create_info, 0, 0, 0, 1 } ++ long(1) ++ area ++
+            .{1} ++ long(1) ++ .{ 0, 0, size.width, size.height }));
+        // Filled, from both sides, lines 1.0 wide.
+        try w.put(&(long(1) ++ .{ structure.pipeline_rasterization_state_create_info, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, float(1) }));
+        try w.put(&(long(1) ++ .{ structure.pipeline_multisample_state_create_info, 0, 0, 0, 1, 0, 0 } ++ long(0) ++ .{ 0, 0 }));
+        try w.put(&long(0)); // no depth
+        const all_colours = 0xf;
+        try w.put(&(long(1) ++ .{ structure.pipeline_color_blend_state_create_info, 0, 0, 0, 0, 0, 1 } ++ long(1) ++
+            .{ 0, 0, 0, 0, 0, 0, 0, all_colours } ++ long(4) ++ .{ 0, 0, 0, 0 }));
+        try w.put(&long(0)); // nothing is set later
+        try w.put(&(long(layout) ++ long(0) ++ .{0} ++ long(0) ++ .{0}));
+        try w.put(&(long(0) ++ long(1) ++ long(id)));
+    }
+
+    /// In a list: which pipeline is used from here on. No answer.
+    pub fn use(w: *Writer, to_list: u64, what: For, pipeline: u64) WriteError!void {
+        const point: u32 = switch (what) {
+            .pictures => 0,
+            .computing => 1,
+        };
+        try w.put(&(.{ number.cmd_bind_pipeline, 0 } ++ long(to_list) ++ .{point} ++ long(pipeline)));
     }
 
     /// In a list: what the program is given. No answer.
-    pub fn give(w: *Writer, to_list: u64, layout: u64, list: []const u32) WriteError!void {
+    pub fn give(w: *Writer, to_list: u64, layout: u64, what: For, list: []const u32) WriteError!void {
         const start = w.len;
         errdefer w.len = start;
         const len: u32 = @intCast(4 * list.len);
-        try w.put(&(.{ number.cmd_push_constants, 0 } ++ long(to_list) ++ long(layout) ++ .{ stage.compute, 0, len } ++ long(len)));
+        try w.put(&(.{ number.cmd_push_constants, 0 } ++ long(to_list) ++ long(layout) ++ .{ what.given(), 0, len } ++ long(len)));
         try w.put(list);
     }
 
     /// In a list: run the program for so many groups. No answer.
     pub fn compute(w: *Writer, to_list: u64, groups: u32) WriteError!void {
         try w.put(&(.{ number.cmd_dispatch, 0 } ++ long(to_list) ++ .{ groups, 1, 1 }));
+    }
+
+    /// In a list: a picture is to be drawn. What was in it is lost. No answer.
+    pub fn toDraw(w: *Writer, to_list: u64, image: u64) WriteError!void {
+        try w.turn(to_list, image, .{ .stage = 1, .access = 0, .kept = kept.anyhow }, .{ .stage = 0x400, .access = 0x100, .kept = kept.to_draw });
+    }
+
+    /// In a list: a picture is drawn, and to be copied from. No answer.
+    pub fn toCopyFrom(w: *Writer, to_list: u64, image: u64) WriteError!void {
+        try w.turn(to_list, image, .{ .stage = 0x400, .access = 0x100, .kept = kept.to_draw }, .{ .stage = 0x1000, .access = 0x800, .kept = kept.to_copy_from });
+    }
+
+    const Use = struct { stage: u32, access: u32, kept: u32 };
+
+    fn turn(w: *Writer, to_list: u64, image: u64, from: Use, to: Use) WriteError!void {
+        const same_queue = 0xffff_ffff;
+        try w.put(&(.{ number.cmd_pipeline_barrier, 0 } ++ long(to_list) ++ .{ from.stage, to.stage, 0 } ++
+            .{0} ++ long(0) ++ .{0} ++ long(0) ++ .{1} ++ long(1) ++ // for one image
+            .{ structure.image_memory_barrier, 0, 0, from.access, to.access, from.kept, to.kept, same_queue, same_queue } ++ long(image) ++ whole));
+    }
+
+    /// In a list: from here on a picture is drawn, which first has this colour (red,
+    /// green, blue, alpha) everywhere. No answer.
+    pub fn beginPicture(w: *Writer, to_list: u64, view: u64, size: Size, colour: [4]f32) WriteError!void {
+        const first_filled = 1;
+        const stored = 0;
+        const into = .{ structure.rendering_attachment_info, 0, 0 } ++ long(view) ++ .{ kept.to_draw, 0 } ++ long(0) ++ .{ 0, first_filled, stored } ++
+            .{ 0, 0 } ++ long(4) ++ @as([4]u32, @bitCast(colour)); // a colour, in floats
+        try w.put(&(.{ number.cmd_begin_rendering, 0 } ++ long(to_list) ++ long(1) ++
+            .{ structure.rendering_info, 0, 0, 0, 0, 0, size.width, size.height, 1, 0, 1 } ++ long(1) ++ into ++ long(0) ++ long(0)));
+    }
+
+    /// In a list: draw a triangle. No answer.
+    pub fn drawTriangle(w: *Writer, to_list: u64) WriteError!void {
+        try w.put(&(.{ number.cmd_draw, 0 } ++ long(to_list) ++ .{ 3, 1, 0, 0 }));
+    }
+
+    /// In a list: the picture is drawn. No answer.
+    pub fn endPicture(w: *Writer, to_list: u64) WriteError!void {
+        try w.put(&(.{ number.cmd_end_rendering, 0 } ++ long(to_list)));
+    }
+
+    /// In a list: copy a picture into a buffer, line by line without gaps. No answer.
+    pub fn copyImage(w: *Writer, to_list: u64, image: u64, size: Size, buffer: u64, offset: u64) WriteError!void {
+        const colours = .{ 1, 0, 0, 1 };
+        try w.put(&(.{ number.cmd_copy_image_to_buffer, 0 } ++ long(to_list) ++ long(image) ++ .{kept.to_copy_from} ++ long(buffer) ++ .{1} ++ long(1) ++
+            long(offset) ++ .{ 0, 0 } ++ colours ++ .{ 0, 0, 0, size.width, size.height, 1 }));
     }
 
     /// In a list: what these commands wrote before is for the processor to read, when
@@ -323,6 +487,27 @@ pub const Writer = struct {
         try w.put(list);
     }
 };
+
+/// Where in a shader the program for a stage starts.
+fn startsAt(of_stage: u32, shader: u64, comptime name: []const u8) [11 + textWords(name)]u32 {
+    return .{ structure.pipeline_shader_stage_create_info, 0, 0, 0, of_stage } ++ long(shader) ++ text(name) ++ long(0);
+}
+
+/// A text: how many bytes it has with a 0 at its end, and those in whole words.
+fn text(comptime s: []const u8) [2 + textWords(s)]u32 {
+    var list: [2 + textWords(s)]u32 = @splat(0);
+    list[0..2].* = long(s.len + 1);
+    for (s, 0..) |c, i| list[2 + i / 4] |= @as(u32, c) << @intCast(8 * (i % 4));
+    return list;
+}
+
+fn textWords(comptime s: []const u8) usize {
+    return s.len / 4 + 1;
+}
+
+fn float(x: f32) u32 {
+    return @bitCast(x);
+}
 
 fn long(x: u64) [2]u32 {
     return .{ @truncate(x), @intCast(x >> 32) };
@@ -443,10 +628,10 @@ pub const Queues = struct {
         return 6 + 6 * most;
     }
 
-    /// The first kind that can compute, if there is one. It can copy too, whether it
-    /// says so or not.
+    /// The first kind that can both draw and compute, if there is one. It can copy too,
+    /// whether it says so or not.
     pub fn read(answer: []const u32, most: u32) ReadError!?u32 {
-        const computing: u32 = 2;
+        const both: u32 = 1 | 2;
         var r: Reader = .{ .rest = answer };
         try r.answerTo(number.get_physical_device_queue_family_properties);
         try r.expect(1);
@@ -455,13 +640,13 @@ pub const Queues = struct {
         try r.expect(n);
         for (0..n) |i| {
             const family = try r.take(6);
-            if (family[0] & computing != 0 and family[1] != 0) return @intCast(i);
+            if (family[0] & both == both and family[1] != 0) return @intCast(i);
         }
         return null;
     }
 };
 
-/// The answer to `requirements`.
+/// The answer to `requirements` and to `imageRequirements`.
 pub const Requirements = struct {
     len: u64,
     alignment: u64,
@@ -470,9 +655,9 @@ pub const Requirements = struct {
 
     pub const answer_words = 8;
 
-    pub fn read(answer: []const u32) ReadError!Requirements {
+    pub fn read(answer: []const u32, command: u32) ReadError!Requirements {
         var r: Reader = .{ .rest = answer };
-        try r.answerTo(number.get_buffer_memory_requirements);
+        try r.answerTo(command);
         try r.expect(1);
         return .{ .len = try r.longWord(), .alignment = try r.longWord(), .kinds = try r.word() };
     }
@@ -484,13 +669,24 @@ pub const Memories = struct {
     const most_heaps = 16;
     pub const answer_words = 1 + 2 + 1 + 2 + 2 * most + 1 + 2 + 3 * most_heaps;
 
-    /// The first of these kinds that the processor can see, through its cache, and
-    /// where neither side has to do something for the other to see what it wrote.
-    pub fn read(answer: []const u32, kinds: u32) ReadError!?u32 {
+    pub const Where = enum {
+        /// The processor can see it too, through its cache, and neither side has to do
+        /// something for the other to see what it wrote.
+        both,
+        /// The GPU's own.
+        gpu,
+    };
+
+    /// The first of these kinds that is such memory.
+    pub fn read(answer: []const u32, kinds: u32, where: Where) ReadError!?u32 {
+        const own = 1;
         const visible = 2;
         const coherent = 4;
         const cached = 8;
-        const all: u32 = visible | coherent | cached;
+        const all: u32 = switch (where) {
+            .both => visible | coherent | cached,
+            .gpu => own,
+        };
         var r: Reader = .{ .rest = answer };
         try r.answerTo(number.get_physical_device_memory_properties);
         try r.expect(1);
@@ -646,9 +842,9 @@ test "commands for a device" {
     const cases = [_]Case{
         .{ &.{ 7, 1, 0x10, 1, 1, 0, 3, 3, 0 }, w[0].queues(gpu, 3) },
         .{ &.{ 8, 1, 0x10, 1, 1, 0, 32, 0, 16, 0 }, w[1].memories(gpu) },
-        // Addresses of buffers; one kind of queue, one of it with priority 1.0; no layers,
+        // Addresses of buffers, and pictures without render passes; one kind of queue, one of it with priority 1.0; no layers,
         // extensions, other features.
-        .{ &.{ 11, 1, 0x10, 1, 1, 0, 3, 1, 0, 1000257000, 0, 0, 1, 0, 0, 0, 1, 1, 0, 2, 0, 0, 0, 5, 1, 1, 0, 0x3f80_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x20, 2 }, w[2].newDevice(gpu, 5, dev) },
+        .{ &.{ 11, 1, 0x10, 1, 1, 0, 3, 1, 0, 1000257000, 1, 0, 1000044003, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 2, 0, 0, 0, 5, 1, 1, 0, 0x3f80_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x20, 2 }, w[2].newDevice(gpu, 5, dev) },
         .{ &.{ 155, 1, 0x20, 2, 1, 0, 1000145003, 1, 0, 1000384005, 0, 0, 1, 0, 5, 0, 1, 0, 0x30, 3 }, w[3].getQueue(dev, 5, 0x3_0000_0030) },
         .{ &.{ 50, 1, 0x20, 2, 1, 0, 12, 0, 0, 0, 0x1000, 9, 0x2_0022, 0, 0, 0, 0, 0, 0, 1, 0, 0x40, 4 }, w[4].newBuffer(dev, 0x9_0000_1000, 0x4_0000_0040) },
         .{ &.{ 30, 1, 0x20, 2, 0x40, 4, 1, 0 }, w[5].requirements(dev, 0x4_0000_0040) },
@@ -663,7 +859,7 @@ test "commands for a device" {
         .{ &.{ 175, 1, 0x20, 2, 1, 0, 1000244001, 0, 0, 0x40, 4 }, w[14].address(dev, 0x4_0000_0040) },
         .{ &.{ 59, 1, 0x20, 2, 1, 0, 16, 0, 0, 0, 12, 0, 3, 0, 7, 8, 9, 0, 0, 1, 0, 0x90, 9 }, w[15].newShader(dev, &.{ 7, 8, 9 }, 0x9_0000_0090) },
         // No sets of descriptors; one range, of the program for computing, from 0.
-        .{ &.{ 68, 1, 0x20, 2, 1, 0, 30, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0x20, 0, 16, 0, 0, 1, 0, 0xa0, 10 }, w[16].newLayout(dev, 16, 0xa_0000_00a0) },
+        .{ &.{ 68, 1, 0x20, 2, 1, 0, 30, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0x20, 0, 16, 0, 0, 1, 0, 0xa0, 10 }, w[16].newLayout(dev, .computing, 16, 0xa_0000_00a0) },
         // No cache, one; the program: its shader, "main" with 5 bytes, no constants; its
         // layout; made from no other.
         .{ &.{ 66, 1, 0x20, 2, 0, 0, 1, 1, 0, 29, 0, 0, 0, 18, 0, 0, 0, 0x20, 0x90, 9, 5, 0, 0x6e69616d, 0, 0, 0, 0xa0, 10, 0, 0, 0, 0, 0, 1, 0, 0xb0, 11 }, w[17].newComputePipeline(dev, 0x9_0000_0090, 0xa_0000_00a0, 0xb_0000_00b0) },
@@ -680,7 +876,7 @@ test "commands for a device" {
     small.buffer = room[0..21];
     try expectError(error.NoRoom, small.newShader(dev, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 1));
     small.buffer = room[0..15];
-    try expectError(error.NoRoom, small.give(1, 2, &.{ 1, 2, 3, 4, 5 }));
+    try expectError(error.NoRoom, small.give(1, 2, .computing, &.{ 1, 2, 3, 4, 5 }));
     try expectEqual(0, small.words().len);
 }
 
@@ -700,10 +896,10 @@ test "a list" {
     try w.forProcessor(id, .computing);
     try expectEqualSlices(u32, &.{ 126, 0, 0x70, 7, 0x800, 0x4000, 0, 1, 1, 0, 46, 0, 0, 0x40, 0x2000, 0, 0, 0, 0, 0, 0 }, w.words());
     w.len = 0;
-    try w.use(id, 0xb_0000_00b0);
+    try w.use(id, .computing, 0xb_0000_00b0);
     try expectEqualSlices(u32, &.{ 93, 0, 0x70, 7, 1, 0xb0, 11 }, w.words());
     w.len = 0;
-    try w.give(id, 0xa_0000_00a0, &.{ 5, 6, 7 });
+    try w.give(id, 0xa_0000_00a0, .computing, &.{ 5, 6, 7 });
     try expectEqualSlices(u32, &.{ 132, 0, 0x70, 7, 0xa0, 10, 0x20, 0, 12, 12, 0, 5, 6, 7 }, w.words());
     w.len = 0;
     try w.compute(id, 32);
@@ -711,6 +907,92 @@ test "a list" {
     w.len = 0;
     try w.end(id);
     try expectEqualSlices(u32, &.{ 91, 1, 0x70, 7 }, w.words());
+}
+
+test "commands for pictures" {
+    var room: [256]u32 = undefined;
+    var w: Writer = .{ .buffer = &room };
+    const dev = 0x2_0000_0020;
+    const list = 0x7_0000_0070;
+    const image = 0xc_0000_00c0;
+    const view = 0xd_0000_00d0;
+    const size: Size = .{ .width = 128, .height = 64 };
+    try w.newImage(dev, size, image);
+    // Flat, blue green red alpha, 128 x 64 x 1; one size, one layer, one sample, laid out
+    // as the GPU likes; copied from and drawn into; one queue; in no layout yet.
+    try expectEqualSlices(u32, &.{ 54, 1, 0x20, 2, 1, 0, 14, 0, 0, 0, 1, 44, 128, 64, 1, 1, 1, 1, 0, 0x11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0xc0, 12 }, w.words());
+    w.len = 0;
+    try w.imageRequirements(dev, image);
+    try expectEqualSlices(u32, &.{ 31, 1, 0x20, 2, 0xc0, 12, 1, 0 }, w.words());
+    w.len = 0;
+    try w.bindImage(dev, image, 0x5_0000_0050);
+    try expectEqualSlices(u32, &.{ 29, 1, 0x20, 2, 0xc0, 12, 0x50, 5, 0, 0 }, w.words());
+    w.len = 0;
+    try w.newView(dev, image, view);
+    try expectEqualSlices(u32, &.{ 57, 1, 0x20, 2, 1, 0, 15, 0, 0, 0, 0xc0, 12, 1, 44, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0xd0, 13 }, w.words());
+    w.len = 0;
+    try w.newLayout(dev, .pictures, 24, 0xa_0000_00a0);
+    try expectEqualSlices(u32, &.{ 68, 1, 0x20, 2, 1, 0, 30, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 24, 0, 0, 1, 0, 0xa0, 10 }, w.words());
+    w.len = 0;
+    try w.newPicturePipeline(dev, 0x9_0000_0090, 0xa_0000_00a0, size, 0xb_0000_00b0);
+    try expectEqualSlices(u32, &([_]u32{ 65, 1, 0x20, 2, 0, 0, 1, 1, 0 } ++
+        // For one picture of that format, without depth and stencil.
+        [_]u32{ 28, 1, 0, 1000044002, 0, 0, 0, 1, 1, 0, 44, 0, 0, 0 } ++
+        // Two programs: "corner", 7 bytes with the 0, and "pixel", 6.
+        [_]u32{ 2, 2, 0 } ++
+        [_]u32{ 18, 0, 0, 0, 1, 0x90, 9, 7, 0, 0x6e72_6f63, 0x7265, 0, 0 } ++
+        [_]u32{ 18, 0, 0, 0, 0x10, 0x90, 9, 6, 0, 0x6578_6970, 0x6c, 0, 0 } ++
+        [_]u32{ 1, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0 } ++
+        [_]u32{ 1, 0, 20, 0, 0, 0, 3, 0 } ++
+        [_]u32{ 0, 0 } ++
+        // 0, 0, 128.0, 64.0, 0, 1.0; and that no pixel is outside.
+        [_]u32{ 1, 0, 22, 0, 0, 0, 1, 1, 0, 0, 0, 0x4300_0000, 0x4280_0000, 0, 0x3f80_0000, 1, 1, 0, 0, 0, 128, 64 } ++
+        [_]u32{ 1, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3f80_0000 } ++
+        [_]u32{ 1, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 } ++
+        [_]u32{ 0, 0 } ++
+        [_]u32{ 1, 0, 26, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xf, 4, 0, 0, 0, 0, 0 } ++
+        [_]u32{ 0, 0 } ++
+        // Its layout, no render pass, made from no other.
+        [_]u32{ 0xa0, 10, 0, 0, 0, 0, 0, 0 } ++
+        [_]u32{ 0, 0, 1, 0, 0xb0, 11 }), w.words());
+    const pipeline_words = w.len;
+    for (0..pipeline_words) |n| {
+        var small: Writer = .{ .buffer = room[0..n] };
+        try expectError(error.NoRoom, small.newPicturePipeline(dev, 1, 2, size, 3));
+        try expectEqual(0, small.words().len);
+    }
+
+    w.len = 0;
+    try w.toDraw(list, image);
+    try expectEqualSlices(u32, &.{ 126, 0, 0x70, 7, 1, 0x400, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 45, 0, 0, 0, 0x100, 0, 2, 0xffff_ffff, 0xffff_ffff, 0xc0, 12, 1, 0, 1, 0, 1 }, w.words());
+    w.len = 0;
+    try w.toCopyFrom(list, image);
+    try expectEqualSlices(u32, &.{ 126, 0, 0x70, 7, 0x400, 0x1000, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 45, 0, 0, 0x100, 0x800, 2, 6, 0xffff_ffff, 0xffff_ffff, 0xc0, 12, 1, 0, 1, 0, 1 }, w.words());
+    w.len = 0;
+    try w.use(list, .pictures, 0xb_0000_00b0);
+    try expectEqualSlices(u32, &.{ 93, 0, 0x70, 7, 0, 0xb0, 11 }, w.words());
+    w.len = 0;
+    try w.give(list, 0xa_0000_00a0, .pictures, &.{ 5, 6 });
+    try expectEqualSlices(u32, &.{ 132, 0, 0x70, 7, 0xa0, 10, 1, 0, 8, 8, 0, 5, 6 }, w.words());
+    w.len = 0;
+    try w.beginPicture(list, view, size, .{ 0, 0.5, 1, 2 });
+    // All of it, one layer; one picture: no other to resolve into, filled first and kept.
+    try expectEqualSlices(u32, &.{ 213, 0, 0x70, 7, 1, 0, 1000044000, 0, 0, 0, 0, 0, 128, 64, 1, 0, 1, 1, 0, 1000044001, 0, 0, 0xd0, 13, 2, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0x3f00_0000, 0x3f80_0000, 0x4000_0000, 0, 0, 0, 0 }, w.words());
+    w.len = 0;
+    try w.drawTriangle(list);
+    try expectEqualSlices(u32, &.{ 106, 0, 0x70, 7, 3, 1, 0, 0 }, w.words());
+    w.len = 0;
+    try w.endPicture(list);
+    try expectEqualSlices(u32, &.{ 214, 0, 0x70, 7 }, w.words());
+    w.len = 0;
+    try w.copyImage(list, image, size, 0x4_0000_0040, 0x1_0000_2000);
+    try expectEqualSlices(u32, &.{ 116, 0, 0x70, 7, 0xc0, 12, 6, 0x40, 4, 1, 1, 0, 0x2000, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 128, 64, 1 }, w.words());
+}
+
+test "a text" {
+    try expectEqualSlices(u32, &.{ 5, 0, 0x6e69_616d, 0 }, &text("main"));
+    try expectEqualSlices(u32, &.{ 4, 0, 0x63_6261 }, &text("abc"));
+    try expectEqualSlices(u32, &.{ 1, 0, 0 }, &text(""));
 }
 
 test "answers of a device" {
@@ -740,27 +1022,28 @@ test "answers of a device" {
 
     const needs = [_]u32{ 30, 1, 0, 0x1000, 2, 0x100, 3, 0x81 };
     try expectEqual(needs.len, Requirements.answer_words);
-    try expectEqual(Requirements{ .len = 0x2_0000_1000, .alignment = 0x3_0000_0100, .kinds = 0x81 }, try Requirements.read(&needs));
-    for (0..needs.len) |n| try expectError(error.CutShort, Requirements.read(needs[0..n]));
-    try expectError(error.OtherAnswer, Requirements.read(&.{ 28, 1, 0, 0, 0, 0, 0, 0 }));
-    try expectError(error.Missing, Requirements.read(&.{ 30, 0, 0, 0, 0, 0, 0, 0 }));
+    try expectEqual(Requirements{ .len = 0x2_0000_1000, .alignment = 0x3_0000_0100, .kinds = 0x81 }, try Requirements.read(&needs, 30));
+    for (0..needs.len) |n| try expectError(error.CutShort, Requirements.read(needs[0..n], 30));
+    try expectError(error.OtherAnswer, Requirements.read(&needs, 31));
+    try expectError(error.Missing, Requirements.read(&.{ 30, 0, 0, 0, 0, 0, 0, 0 }, 30));
 }
 
 test "kinds of queues" {
-    // One for pictures only, one without queues, and one for computing.
-    const good = [_]u32{ 7, 1, 0, 3, 3, 0 } ++ [_]u32{ 5, 1, 0, 1, 1, 1 } ++ [_]u32{ 1, 0, 0, 1, 1, 1 } ++ [_]u32{ 2, 4, 64, 1, 1, 1 };
-    try expectEqual(good.len, Queues.answerWords(3));
-    try expectEqual(2, try Queues.read(&good, 3));
-    try expectEqual(2, try Queues.read(&good, 16));
-    for (0..good.len) |n| try expectError(error.CutShort, Queues.read(good[0..n], 3));
+    // One for pictures only, one for both without queues, one for computing only, and
+    // one for both.
+    const good = [_]u32{ 7, 1, 0, 4, 4, 0 } ++ [_]u32{ 5, 1, 0, 1, 1, 1 } ++ [_]u32{ 3, 0, 0, 1, 1, 1 } ++ [_]u32{ 6, 4, 64, 1, 1, 1 } ++ [_]u32{ 7, 1, 64, 1, 1, 1 };
+    try expectEqual(good.len, Queues.answerWords(4));
+    try expectEqual(3, try Queues.read(&good, 4));
+    try expectEqual(3, try Queues.read(&good, 16));
+    for (0..good.len) |n| try expectError(error.CutShort, Queues.read(good[0..n], 4));
     var none = good;
-    none[18] = 0x20;
-    try expectEqual(null, try Queues.read(&none, 3));
-    try expectError(error.Missing, Queues.read(&good, 2));
+    none[24] = 0x22;
+    try expectEqual(null, try Queues.read(&none, 4));
+    try expectError(error.Missing, Queues.read(&good, 3));
     for ([_]struct { usize, u32, ReadError }{ .{ 0, 8, error.OtherAnswer }, .{ 1, 0, error.Missing }, .{ 4, 2, error.Missing } }) |b| {
         var a = good;
         a[b[0]] = b[1];
-        try expectError(b[2], Queues.read(&a, 3));
+        try expectError(b[2], Queues.read(&a, 4));
     }
 }
 
@@ -770,14 +1053,16 @@ test "kinds of memory" {
     // The GPU's own; seen, but not through the cache; with it but not coherent; all.
     for ([_]u32{ 1, 6, 0xa, 0xe, 0xe }, 0..) |flags, i| good[6 + 2 * i] = flags;
     @memcpy(good[70..73], &[_]u32{ 2, 16, 0 });
-    try expectEqual(3, try Memories.read(&good, 0xffff_ffff));
+    try expectEqual(3, try Memories.read(&good, 0xffff_ffff, .both));
+    try expectEqual(0, try Memories.read(&good, 0xffff_ffff, .gpu));
+    try expectEqual(null, try Memories.read(&good, 0xffff_fffe, .gpu));
     // Not one that will do, and one behind the last.
-    try expectEqual(null, try Memories.read(&good, 0xffff_fff7));
-    for (0..good.len) |n| try expectError(error.CutShort, Memories.read(good[0..n], 0xffff_ffff));
+    try expectEqual(null, try Memories.read(&good, 0xffff_fff7, .both));
+    for (0..good.len) |n| try expectError(error.CutShort, Memories.read(good[0..n], 0xffff_ffff, .both));
     for ([_]struct { usize, u32, ReadError }{ .{ 0, 7, error.OtherAnswer }, .{ 1, 0, error.Missing }, .{ 3, 33, error.Missing }, .{ 4, 31, error.Missing }, .{ 70, 17, error.Missing }, .{ 71, 15, error.Missing } }) |b| {
         var a = good;
         a[b[0]] = b[1];
-        try expectError(b[2], Memories.read(&a, 0xffff_ffff));
+        try expectError(b[2], Memories.read(&a, 0xffff_ffff, .both));
     }
 }
 

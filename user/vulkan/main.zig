@@ -7,12 +7,14 @@
 // their IDs with those the host has. It has the first one fill a part of a buffer, in
 // memory that the host allocates for Vulkan and that we see too, twice, and looks at
 // all of that memory. Then a program for the GPU (M17, fillwords.slang) computes what
-// goes there, twice. Then it submits something that is no command: the device says ok to it,
-// and that context answers nothing any more; a new one does. From then on a fence
-// may be reached or not (the renderer's process for the context has ended), so
-// there the answer is waited for in the memory, for a second. The version differs
-// between hosts and is checked, not printed; the GPUs are printed, and are the same for
-// both kernels on one host. For QEMU only, with a renderer that has Venus
+// goes there, twice. Two more draw a triangle into a picture in the GPU's own memory
+// (triangle.slang), which is copied to the memory that we see (triangle.zig checks it),
+// twice too. Then it submits something that is no command: the device says ok to it, and
+// that context answers nothing any more; a new one does. From then on a fence may be
+// reached or not (the renderer's process for the context has ended), so there the
+// answer is waited for in the memory, for a second. The version differs between hosts
+// and is checked, not printed; the GPUs are printed, and are the same for both kernels
+// on one host. For QEMU only, with a renderer that has Venus
 // (zig build virglrenderer). Marker ZEL4-VULKAN-OK.
 
 const std = @import("std");
@@ -25,6 +27,7 @@ const pci = @import("pci");
 const dma = @import("dma");
 const virtio = @import("virtio");
 const venus = @import("venus");
+const triangle = @import("triangle.zig");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
@@ -271,36 +274,44 @@ fn first(i: usize) u32 {
     return 0x1357_0000 + cast(u32, i);
 }
 
-/// What has to be in the part the GPU writes.
-const Want = union(enum) {
-    /// What was there first.
-    first,
-    /// The same word everywhere.
-    word: u32,
-    /// What fillwords.slang computes with this.
-    computed: u32,
+/// What has to be in the memory: in a part of it what the GPU writes there, and
+/// everywhere else what was there first.
+const Want = struct {
+    at: usize = filled_at,
+    len: usize = filled_len,
+    what: What,
 
-    fn at(want: Want, i: usize) u32 {
-        return switch (want) {
-            .first => first(filled_at + i),
-            .word => |word| word,
-            .computed => |seed| cast(u32, i) *% 0x9e37_79b1 ^ seed,
+    const What = union(enum) {
+        first,
+        /// The same word everywhere.
+        word: u32,
+        /// What fillwords.slang computes with this.
+        computed: u32,
+        /// What triangle.slang draws with these.
+        drawn: *const triangle.Corners,
+    };
+
+    fn right(want: Want, i: usize, word: u32) bool {
+        return switch (want.what) {
+            .first => word == first(want.at + i),
+            .word => |same| word == same,
+            .computed => |seed| word == cast(u32, i) *% 0x9e37_79b1 ^ seed,
+            .drawn => |corners| triangle.canBe(corners, i % triangle.width, i / triangle.width, word),
         };
     }
 };
 
-/// How many words are not as they have to be: in the part, and everywhere else, where
-/// it is what was there first.
+/// How many words are not as they have to be, in the part and around it.
 fn wrong(seen: *const volatile Seen, want: Want) struct { part: usize, around: usize } {
     var part: usize = 0;
     var around: usize = 0;
     for (seen, 0..) |*w, i| {
-        const inside = filled_at <= i and i < filled_at + filled_len;
-        if (w.* != if (inside) want.at(i - filled_at) else first(i)) if (inside) {
-            part += 1;
+        const word = w.*;
+        if (want.at <= i and i < want.at + want.len) {
+            part += @intFromBool(!want.right(i - want.at, word));
         } else {
-            around += 1;
-        };
+            around += @intFromBool(word != first(i));
+        }
     }
     return .{ .part = part, .around = around };
 }
@@ -323,6 +334,12 @@ const its = struct {
     const shader = 0x27;
     const layout = 0x28;
     const pipeline = 0x29;
+    const image = 0x2a;
+    const image_memory = 0x2b;
+    const view = 0x2c;
+    const picture_shader = 0x2d;
+    const picture_layout = 0x2e;
+    const picture_pipeline = 0x2f;
 };
 /// For one submission.
 var submission: [Gpu.max_submission]u32 = undefined;
@@ -354,13 +371,13 @@ fn open(h: *Host, on: u64, seen: *volatile Seen) !void {
     try w.requirements(its.device, its.buffer);
     var needs: [venus.Requirements.answer_words]u32 = undefined;
     try h.ask(&w, &needs);
-    const r = try venus.Requirements.read(&needs);
+    const r = try venus.Requirements.read(&needs, N.get_buffer_memory_requirements);
     if (r.len < seen_len) return error.BufferTooSmall;
     w = try Host.writer(&submission);
     try w.memories(on);
     var memories: [venus.Memories.answer_words]u32 = undefined;
     try h.ask(&w, &memories);
-    const kind = try venus.Memories.read(&memories, r.kinds) orelse return error.NoMemoryForBoth;
+    const kind = try venus.Memories.read(&memories, r.kinds, .both) orelse return error.NoMemoryForBoth;
     w = try Host.writer(&submission);
     try w.newMemory(its.device, r.len, kind, its.memory);
     try h.make(&w, N.allocate_memory, its.memory);
@@ -413,7 +430,7 @@ fn do(h: *Host, w: *const venus.Writer, seen: *const volatile Seen, before: Want
 
 /// Have the GPU fill the part, with one word and then with another.
 fn fill(h: *Host, seen: *const volatile Seen) !Want {
-    var before: Want = .first;
+    var before: Want = .{ .what = .first };
     for ([_]u32{ 0x2233_4455, 0xcafe_f00d }) |word| {
         print("the GPU is to write {x}\n", .{word});
         var w = try Host.writer(&submission);
@@ -421,8 +438,8 @@ fn fill(h: *Host, seen: *const volatile Seen) !Want {
         try w.fill(its.list, its.buffer, 4 * filled_at, 4 * filled_len, word);
         try w.forProcessor(its.list, .copies);
         try w.end(its.list);
-        try do(h, &w, seen, before, .{ .word = word });
-        before = .{ .word = word };
+        try do(h, &w, seen, before, .{ .what = .{ .word = word } });
+        before = .{ .what = .{ .word = word } };
     }
     return before;
 }
@@ -439,7 +456,7 @@ fn compute(h: *Host, seen: *const volatile Seen, there: Want) !void {
     try h.make(&w, N.create_shader_module, its.shader);
     // The address of the part, the number, and a word that fills it up to 16 bytes.
     w = try Host.writer(&submission);
-    try w.newLayout(its.device, 16, its.layout);
+    try w.newLayout(its.device, .computing, 16, its.layout);
     try h.make(&w, N.create_pipeline_layout, its.layout);
     w = try Host.writer(&submission);
     try w.newComputePipeline(its.device, its.shader, its.layout, its.pipeline);
@@ -456,13 +473,79 @@ fn compute(h: *Host, seen: *const volatile Seen, there: Want) !void {
         print("the GPU is to compute with {x}\n", .{seed});
         w = try Host.writer(&submission);
         try w.begin(its.list);
-        try w.use(its.list, its.pipeline);
-        try w.give(its.list, its.layout, &.{ @truncate(part), cast(u32, part >> 32), seed, 0 });
+        try w.use(its.list, .computing, its.pipeline);
+        try w.give(its.list, its.layout, .computing, &.{ @truncate(part), cast(u32, part >> 32), seed, 0 });
         try w.compute(its.list, filled_len / group);
         try w.forProcessor(its.list, .computing);
         try w.end(its.list);
-        try do(h, &w, seen, before, .{ .computed = seed });
-        before = .{ .computed = seed };
+        try do(h, &w, seen, before, .{ .what = .{ .computed = seed } });
+        before = .{ .what = .{ .computed = seed } };
+    }
+}
+
+/// The programs that draw, and where in the memory the picture goes, in words.
+const drawing align(4) = @embedFile("triangle.spv").*;
+const picture_at = 0x2000 / 4;
+const picture_size: venus.Size = .{ .width = triangle.width, .height = triangle.height };
+
+/// Have the GPU draw into a picture of its own and copy that to memory that is seen here.
+fn draw(h: *Host, on: u64, seen: *volatile Seen) !void {
+    const N = venus.number;
+    var w = try Host.writer(&submission);
+    try w.newImage(its.device, picture_size, its.image);
+    try h.make(&w, N.create_image, its.image);
+    w = try Host.writer(&submission);
+    try w.imageRequirements(its.device, its.image);
+    var needs: [venus.Requirements.answer_words]u32 = undefined;
+    try h.ask(&w, &needs);
+    const r = try venus.Requirements.read(&needs, N.get_image_memory_requirements);
+    w = try Host.writer(&submission);
+    try w.memories(on);
+    var memories: [venus.Memories.answer_words]u32 = undefined;
+    try h.ask(&w, &memories);
+    const kind = try venus.Memories.read(&memories, r.kinds, .gpu) orelse return error.NoMemoryForPictures;
+    w = try Host.writer(&submission);
+    try w.newMemory(its.device, r.len, kind, its.image_memory);
+    try h.make(&w, N.allocate_memory, its.image_memory);
+    w = try Host.writer(&submission);
+    try w.bindImage(its.device, its.image, its.image_memory);
+    try h.do(&w, N.bind_image_memory);
+    w = try Host.writer(&submission);
+    try w.newView(its.device, its.image, its.view);
+    try h.make(&w, N.create_image_view, its.view);
+    print("a picture of {d} x {d}, in the GPU's memory\n", .{ triangle.width, triangle.height });
+
+    w = try Host.writer(&submission);
+    try w.newShader(its.device, std.mem.bytesAsSlice(u32, &drawing), its.picture_shader);
+    try h.make(&w, N.create_shader_module, its.picture_shader);
+    w = try Host.writer(&submission);
+    try w.newLayout(its.device, .pictures, 24, its.picture_layout);
+    try h.make(&w, N.create_pipeline_layout, its.picture_layout);
+    w = try Host.writer(&submission);
+    try w.newPicturePipeline(its.device, its.picture_shader, its.picture_layout, picture_size, its.picture_pipeline);
+    try h.make(&w, N.create_graphics_pipelines, its.picture_pipeline);
+    print("programs that draw, {d} words\n", .{drawing.len / 4});
+
+    // The GPU has nothing to do now, so the memory is ours to write.
+    for (seen, 0..) |*word, i| word.* = first(i);
+    var before: Want = .{ .what = .first };
+    for (&triangle.drawn) |*corners| {
+        print("the GPU is to draw a triangle, its red corner at {d}, {d}\n", .{ corners[0][0], corners[0][1] });
+        w = try Host.writer(&submission);
+        try w.begin(its.list);
+        try w.toDraw(its.list, its.image);
+        try w.beginPicture(its.list, its.view, picture_size, triangle.backgroundColour());
+        try w.use(its.list, .pictures, its.picture_pipeline);
+        try w.give(its.list, its.picture_layout, .pictures, &triangle.given(corners));
+        try w.drawTriangle(its.list);
+        try w.endPicture(its.list);
+        try w.toCopyFrom(its.list, its.image);
+        try w.copyImage(its.list, its.image, picture_size, its.buffer, 4 * picture_at);
+        try w.forProcessor(its.list, .copies);
+        try w.end(its.list);
+        const after: Want = .{ .at = picture_at, .len = triangle.width * triangle.height, .what = .{ .drawn = corners } };
+        try do(h, &w, seen, before, after);
+        before = after;
     }
 }
 
@@ -514,8 +597,10 @@ fn vulkan(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function)
     checkVersion(try h.version(.memory, 10));
 
     const memory_seen: *volatile Seen = @ptrCast(@alignCast(seen));
-    try open(&h, try gpus(&h), memory_seen);
+    const on = try gpus(&h);
+    try open(&h, on, memory_seen);
     try compute(&h, memory_seen, try fill(&h, memory_seen));
+    try draw(&h, on, memory_seen);
     try expectSays("  taken from here", h.g, .{ .unmap = .{ .resource = seen_resource } }, .ok);
     try expectSays("  given back", h.g, .{ .destroy = .{ .resource = seen_resource } }, .ok);
 

@@ -549,7 +549,7 @@ const Screens = struct {
 fn draw(h: *Host, on: u64, seen: *volatile Seen, screens: ?*const Screens) !void {
     const N = venus.number;
     var w = try Host.writer(&submission);
-    try w.newImage(its.device, picture_size, its.image);
+    try w.newImage(its.device, picture_size, .linear, its.image);
     try h.make(&w, N.create_image, its.image);
     w = try Host.writer(&submission);
     try w.imageRequirements(its.device, its.image);
@@ -568,7 +568,7 @@ fn draw(h: *Host, on: u64, seen: *volatile Seen, screens: ?*const Screens) !void
     try w.bindImage(its.device, its.image, its.image_memory);
     try h.do(&w, N.bind_image_memory);
     w = try Host.writer(&submission);
-    try w.newView(its.device, its.image, its.view);
+    try w.newView(its.device, its.image, .linear, its.view);
     try h.make(&w, N.create_image_view, its.view);
     print("a picture of {d} x {d}, in the GPU's memory\n", .{ triangle.width, triangle.height });
 
@@ -579,7 +579,9 @@ fn draw(h: *Host, on: u64, seen: *volatile Seen, screens: ?*const Screens) !void
     try w.newLayout(its.device, .pictures, 24, its.picture_layout);
     try h.make(&w, N.create_pipeline_layout, its.picture_layout);
     w = try Host.writer(&submission);
-    try w.newPicturePipeline(its.device, its.picture_shader, its.picture_layout, picture_size, its.picture_pipeline);
+    const corner: venus.Program = .{ .shader = its.picture_shader, .start = "corner" };
+    const pixel: venus.Program = .{ .shader = its.picture_shader, .start = "pixel" };
+    try w.newPicturePipeline(its.device, corner, pixel, its.picture_layout, picture_size, .linear, its.picture_pipeline);
     try h.make(&w, N.create_graphics_pipelines, its.picture_pipeline);
     print("programs that draw, {d} words\n", .{drawing.len / 4});
 
@@ -594,7 +596,7 @@ fn draw(h: *Host, on: u64, seen: *volatile Seen, screens: ?*const Screens) !void
         try w.beginPicture(its.list, its.view, picture_size, triangle.backgroundColour());
         try w.use(its.list, .pictures, its.picture_pipeline);
         try w.give(its.list, its.picture_layout, .pictures, &triangle.given(corners));
-        try w.drawTriangle(its.list);
+        try w.draw(its.list, 3, 1, 0, 0);
         try w.endPicture(its.list);
         try w.toCopyFrom(its.list, its.image);
         try w.copyImage(its.list, its.image, picture_size, its.buffer, 4 * picture_at);

@@ -3723,7 +3723,7 @@ To find out in the steps: whether both hosts' drivers offer descriptor heaps thr
 Venus; whether timeline semaphores work with a poll from zeL4; how large a submission may
 be.
 
-*Status: steps 1 to 3 done (2026-12-26).*
+*Status: steps 1 to 3 and the first part of step 4 done (2026-12-26).*
 - Step 1, a compute shader: `user/vulkan` gives the GPU a program of 206 words
   (`fillwords.slang`), which writes a number of its own into each of 2048 words, twice,
   with another number given each time. All 64 KiB are compared, as in M16.
@@ -3832,6 +3832,63 @@ be.
     test of `qemu-check`.
   - Not tested: a change of what a screen shows while it is looked at, a screen of
     another size than the picture, other formats, and destroying what is shown.
+- Step 4, the first part, the library's triangle: `user/nographicsapi/vulkan.zig` is a
+  backend with the functions that the triangle example of `zig-nographicsapi` (commit
+  `1b8a157`) calls, and `user/nographicsapi/main.zig` makes the example's calls in their
+  order. `test-nographicsapi` runs it on both kernels, in the configurations of
+  `test-venus`: every frame is the picture it has to be, and so is the screen at the end.
+  - **The library is used as it is,** by its public API, and none of its files are in this
+    repository, also not its shaders compiled: the step compiles them from the library's
+    source, so unlike the steps before it needs `slangc`. It says so if that or the library is
+    missing; `zig build` and `zig build test` need neither.
+  - Two pieces of text do come from the library, which is MIT: the function `triangle` in
+    `main.zig`, which follows the example, and two small functions in `vulkan.zig`. Both files
+    have its notice.
+  - `DeviceDesc.window` points to a `Window` of ours (`window.zig`), which has the device
+    and its memory. So the backend needs nothing global to find them, and the library's API
+    no change.
+  - **A frame is shown before `submitAndPresent` returns:** the backend waits until the GPU
+    has drawn it, and the processor copies it to the screen, the way that is right with
+    both cards. So frames never overlap, and the example's own wait for the frame before
+    finds it done. To show a frame later somebody would have to be woken when the GPU is
+    done, by an interrupt or in a thread; that is left for when speed matters.
+  - **Timeline semaphores work with a poll,** on both cards. Each submission sets the one it
+    is told to and one of the backend's, by which `waitIdle` knows when all is done: Vulkan's
+    own commands for that are refused by the renderer or would hold it up.
+  - What the backend does not have is `error.Unsupported`, or a panic where the API has no
+    errors, or does not compile. That is: memory, data and textures for programs, depth,
+    blending, culling, more than one colour target or queue, a window that changes its size.
+  - `newDevice` in `user/venus` now also turns on timeline semaphores and
+    `shaderDrawParameters`, for `user/vulkan` too, whose test was run again on both cards.
+  - **The check** (`picture.zig`): the picture is 192 x 128, so that its slanted edges go
+    through the middles of no pixels, as they would at twice as wide as high. The example's
+    target is in sRGB: the colours are mixed in equal steps and then converted, and may be off by
+    0.002 before and one step of 255 after that. Each frame has another colour around
+    the triangle, the only change to the example's arguments, as otherwise all frames would
+    be the same and one that was not drawn would not show. The last has the example's black.
+    All is made and given back twice, and once more before, for what is refused.
+  - Checked before the matrix: Debug and ReleaseSafe, KVM and emulator, and three more runs,
+    on both cards, with AMD's (`weak-agent`) also the other three CPU models. What the root task
+    prints is the same in all of these for each card. The two machines that run the tests have
+    no `slangc`: in its place they had a script that hands out the shaders made on the
+    development machine, by the commands of this step.
+  - Planted, 43 bugs, 40 caught: 22 by the host tests, 18 by `test-nographicsapi` on each of
+    both cards. One of the first was only caught after a test was added (a pixel just outside
+    the triangle in the colours of its edge). Not caught: the missing barrier for the
+    processor, as in the steps before; memory that is not given back to Vulkan, as the end
+    of the context does that; and another first corner in `draw`, which the
+    library's shader does not see, as it subtracts it (the host tests compare that word).
+    Without the wait in `submitAndPresent` the picture is wrong with both cards, so here the
+    test does show that the wait is needed.
+  - Not tested: `waitTimeline` for something that takes long (see above), `setViewport` and
+    `setScissor` as the caller's own, a format in equal steps, other than two pictures, a GPU
+    that is lost, full tables of objects, `submit` with command buffers (only one without any
+    is), several of them in one submission, one with more than its 512 words,
+    `createDevice` failing half-way, and `getDrawableExtent`.
+  - Of what was to be found out in the steps, two things are open: whether both hosts'
+    drivers offer descriptor heaps through Venus (`virglrenderer` 1.3.0 does not know them, so
+    that needs a later one; it matters for the second part), and how large a submission may be
+    (the largest here, with a shader in it, has about 300 words; our own limit is 1016).
 
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.

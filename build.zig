@@ -31,6 +31,7 @@
 //                             test-fbcon-remap-grub, both consoles with their own mapping
 //   zig build virglrenderer   QEMU's renderer, with Venus (.ref/virglrenderer; fetches it)
 //   zig build test-venus      Vulkan commands for the host's GPU, and what it draws on QEMU's screens (M16, M17)
+//   zig build test-nographicsapi  zig-nographicsapi's triangle example on the host's GPU (M17; needs that library beside this repository, and slangc)
 //   zig build test-shaders    user/vulkan's programs for the GPU, compiled again (M17; needs slangc)
 //   zig build bench-ipc       the IPC benchmark on zeL4 and the reference, as a table (not a check)
 //   zig build usb             the USB stick's boot partition tree in zig-out/usb (M7 step 5)
@@ -114,7 +115,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/shown-check/main.zig"),
         .target = host,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "triangle", .module = b.createModule(.{ .root_source_file = b.path("user/vulkan/triangle.zig") }) }},
+        .imports = &.{
+            .{ .name = "triangle", .module = b.createModule(.{ .root_source_file = b.path("user/vulkan/triangle.zig") }) },
+            .{ .name = "example", .module = b.createModule(.{ .root_source_file = b.path("user/nographicsapi/picture.zig") }) },
+        },
     });
     const shown_check = b.addExecutable(.{ .name = "shown-check", .root_module = shown_check_mod });
     const test_venus = b.step("test-venus", "Vulkan commands (user/vulkan) for the host's GPU, on both kernels, through QEMU's renderer built with Venus (M16)");
@@ -1012,6 +1016,91 @@ pub fn build(b: *std.Build) void {
             diff.addFileArg(logs[1]);
             diff.has_side_effects = true;
             test_venus.dependOn(&diff.step);
+        }
+    }
+
+    // M17: the triangle example of a graphics library, zig-nographicsapi, whose backend for
+    // zeL4 is user/nographicsapi. The library is beside this repository, not in it: it is only
+    // looked for by this step, which also compiles the example's shaders.
+    const test_nographicsapi = b.step("test-nographicsapi", "The triangle example of zig-nographicsapi (user/nographicsapi) on the host's GPU, on both kernels (M17)");
+    {
+        const library = b.option([]const u8, "nographicsapi", "Path to zig-nographicsapi (default: ../zig-nographicsapi)") orelse "../zig-nographicsapi";
+        const example = b.pathJoin(&.{ library, "examples/triangle/triangle.slang" });
+        const there = b.addSystemCommand(&.{ "sh", "-c", "for f; do [ -f \"$f\" ] || { echo \"no $f: this step needs zig-nographicsapi (-Dnographicsapi=)\" >&2; exit 1; }; done; command -v slangc >/dev/null || { echo 'no slangc: this step needs it for the shaders of zig-nographicsapi' >&2; exit 1; }", "sh", b.pathJoin(&.{ library, "src/NoGraphicsAPI.zig" }), example });
+        there.setName("zig-nographicsapi is there");
+        there.has_side_effects = true;
+
+        // Its API with our backend in the place of its own.
+        const files = b.addWriteFiles();
+        files.step.dependOn(&there.step);
+        const api = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ library, "src/NoGraphicsAPI.zig" }) }, "NoGraphicsAPI.zig");
+        _ = files.addCopyFile(b.path("user/nographicsapi/vulkan.zig"), "vulkan.zig");
+        _ = files.add("metal.zig", "");
+        var shaders: [2]std.Build.LazyPath = undefined;
+        for ([_][3][]const u8{ .{ "vertexMain", "vertex", "triangle.vert.spv" }, .{ "fragmentMain", "fragment", "triangle.frag.spv" } }, &shaders) |c, *made| {
+            // As the library's build does it, but for descriptor heaps, which these don't use.
+            const run = b.addSystemCommand(&.{ "slangc", "-entry", c[0], "-stage", c[1], "-target", "spirv", "-profile", "spirv_1_5", "-emit-spirv-directly", "-fvk-use-c-layout", "-fvk-use-entrypoint-name", "-matrix-layout-row-major" });
+            run.setName(b.fmt("slangc {s}", .{c[2]}));
+            run.step.dependOn(&there.step);
+            run.addFileArg(.{ .cwd_relative = example });
+            run.addArg("-o");
+            made.* = run.addOutputFileArg(c[2]);
+        }
+
+        const halt = "Kernel entry via";
+        for ([_]struct { []const u8, *std.Build.Step.Compile, std.Build.LazyPath, std.Build.LazyPath, []const []const u8 }{
+            .{ "plain", up.vulkan, ref_kernel32, kernel32, &.{} },
+            .{ "skim", up.vulkan, ref_skim_kernel32, kernel_skim32, &.{} },
+            .{ "smp", smp.vulkan, ref_smp_kernel32, kernel_smp32, &.{ "-smp", "4" } },
+        }) |c| {
+            // With the modules of user/vulkan for this configuration.
+            const task = userImageOnly(b, b.fmt("nographicsapi-roottask-{s}", .{c[0]}), "user/nographicsapi/main.zig", user_target, optimize);
+            const with = &c[1].root_module.import_table;
+            for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "virtio" }) |name| task.root_module.addImport(name, with.get(name).?);
+            const window = b.createModule(.{ .root_source_file = b.path("user/nographicsapi/window.zig") });
+            for ([_][]const u8{ "virtio", "venus", "dma" }) |name| window.addImport(name, with.get(name).?);
+            const graphics = b.createModule(.{ .root_source_file = api });
+            graphics.addImport("venus", with.get("venus").?);
+            graphics.addImport("window", window);
+            task.root_module.addImport("window", window);
+            task.root_module.addImport("NoGraphicsAPI", graphics);
+            task.root_module.addImport("triangle", b.createModule(.{ .root_source_file = b.path("user/vulkan/triangle.zig") }));
+            task.root_module.addAnonymousImport("triangle.vert.spv", .{ .root_source_file = shaders[0] });
+            task.root_module.addAnonymousImport("triangle.frag.spv", .{ .root_source_file = shaders[1] });
+
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]std.Build.LazyPath{ c[2], c[3] }, [_][]const u8{ "ref", "zel4" }, &logs) |k, which, *log| {
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("nographicsapi {s} {s}{s}", .{ c[0], which, if (kvm) " (kvm)" else "" }));
+                run.step.dependOn(venus_ready);
+                run.setEnvironmentVariable("LD_LIBRARY_PATH", ".ref/virglrenderer/lib");
+                run.setEnvironmentVariable("RENDER_SERVER_EXEC_PATH", virgl_server);
+                run.addArgs(&.{ "--expect", "ZEL4-NOGRAPHICSAPI-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                log.* = run.addPrefixedOutputFileArg("--save=", b.fmt("nographicsapi-{s}-{s}.log", .{ c[0], which }));
+                const shown = b.addRunArtifact(shown_check);
+                shown.setName(b.fmt("shown-check nographicsapi {s} {s}", .{ c[0], which }));
+                shown.addArg("--example");
+                shown.addFileArg(log.*);
+                shown.addFileArg(run.addPrefixedOutputFileArg("--vnc=", b.fmt("nographicsapi-{s}-{s}.ppm", .{ c[0], which })));
+                shown.has_side_effects = true;
+                test_nographicsapi.dependOn(&shown.step);
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(qemu_cpu, kvm));
+                run.addArgs(c[4]);
+                run.addArgs(&.{ "-display", "egl-headless", "-vga", "none", "-device", "virtio-gpu-gl-pci,id=gpu,venus=on,blob=on,hostmem=256M" });
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(task);
+                run.has_side_effects = true;
+            }
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff nographicsapi {s}", .{c[0]}));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_nographicsapi.dependOn(&diff.step);
         }
     }
 
@@ -2531,7 +2620,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host,
@@ -2642,6 +2731,13 @@ fn bfgenRun(b: *std.Build, bfgen: *std.Build.Step.Compile, defines: []const []co
 
 /// A freestanding x86-64-v3 root task image linked at the fixed user layout.
 fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const exe = userImageOnly(b, name, src, target, optimize);
+    b.installArtifact(exe);
+    return exe;
+}
+
+/// One that `zig build` alone does not build.
+fn userImageOnly(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -2657,7 +2753,6 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
     });
     exe.entry = .{ .symbol_name = "_start" };
     exe.setLinkerScript(b.path("user/user.ld"));
-    b.installArtifact(exe);
     return exe;
 }
 

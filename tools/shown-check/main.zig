@@ -9,13 +9,41 @@
 // comes of it with another is only said: with NVIDIA's driver QEMU can't show it, and
 // does not say so.
 //
+// Or that its one screen shows the last picture of the graphics library's example, which
+// user/nographicsapi had drawn (its picture.zig), and which the processor copied too.
+//
 // Usage: shown-check <serial log> <first.ppm> <second.ppm>
+//        shown-check --example <serial log> <screen.ppm>
 
 const std = @import("std");
 const triangle = @import("triangle");
+const example = @import("example");
 const ppm = @import("ppm");
 
 const width = triangle.width;
+
+/// A triangle of user/vulkan's.
+const Drawn = struct {
+    corners: *const triangle.Corners,
+
+    pub const width = triangle.width;
+    pub const height = triangle.height;
+
+    pub fn canShow(d: Drawn, x: usize, y: usize, pixel: u24) bool {
+        return triangle.canShow(d.corners, x, y, pixel);
+    }
+};
+
+/// The example's.
+const Example = struct {
+    pub const width = example.width;
+    pub const height = example.height;
+
+    pub fn canShow(_: Example, x: usize, y: usize, pixel: u24) bool {
+        return example.canShow(example.backgrounds[example.backgrounds.len - 1], x, y, pixel);
+    }
+};
+
 /// The rows a screen has before the picture.
 const above = [2]usize{ 0, triangle.above };
 const most = triangle.above + triangle.height;
@@ -30,10 +58,11 @@ fn vendor(text: []const u8) !u32 {
     return std.fmt.parseInt(u32, rest[0..end], 16);
 }
 
-/// The numbers printed for the rows of a screen: each once, and none missing.
-fn sums(text: []const u8, screen: usize, room: *[most]u32) ![]const u32 {
-    const height = above[screen] + triangle.height;
-    var list: [most]?u32 = @splat(null);
+/// The numbers printed for the rows of a screen, as many as there are to be: each once, and
+/// none missing.
+fn sums(text: []const u8, screen: usize, rows: []u32) !void {
+    const height = rows.len;
+    var list: [@max(most, example.height)]?u32 = @splat(null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         var words = std.mem.tokenizeAny(u8, line, " :\r");
@@ -46,8 +75,7 @@ fn sums(text: []const u8, screen: usize, room: *[most]u32) ![]const u32 {
             list[y] = try std.fmt.parseInt(u32, word, 16);
         }
     }
-    for (room[0..height], list[0..height]) |*to, from| to.* = from orelse return error.RowMissing;
-    return room[0..height];
+    for (rows, list[0..height]) |*to, from| to.* = from orelse return error.RowMissing;
 }
 
 const Wrong = struct {
@@ -62,16 +90,17 @@ const Wrong = struct {
     }
 };
 
-fn compare(img: ppm.Image, corners: *const triangle.Corners, want: []const u32) !Wrong {
-    if (img.width != width or img.height != want.len) return error.OtherSize;
+fn compare(img: ppm.Image, picture: anytype, want: []const u32) !Wrong {
+    const P = @TypeOf(picture);
+    if (img.width != P.width or img.height != want.len) return error.OtherSize;
     var wrong: Wrong = .{};
     for (want, 0..) |sum, y| {
-        var row: [width]u32 = undefined;
+        var row: [P.width]u32 = undefined;
         for (&row, 0..) |*pixel, x| {
-            const p = img.rgb[(y * width + x) * 3 ..][0..3];
+            const p = img.rgb[(y * P.width + x) * 3 ..][0..3];
             pixel.* = @as(u32, p[0]) << 16 | @as(u32, p[1]) << 8 | p[2];
-            const before = want.len - triangle.height;
-            if (y < before or triangle.canShow(corners, x, y - before, pixel.*)) continue;
+            const before = want.len - P.height;
+            if (y < before or picture.canShow(x, y - before, @truncate(pixel.*))) continue;
             if (wrong.pixels == 0) wrong.first = .{ x, y };
             wrong.pixels += 1;
         }
@@ -84,19 +113,35 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len != 4) {
-        std.debug.print("usage: shown-check <serial log> <first.ppm> <second.ppm>\n", .{});
+        std.debug.print("usage: shown-check <serial log> <first.ppm> <second.ppm>\n       shown-check --example <serial log> <screen.ppm>\n", .{});
         return 2;
     }
     const cwd = std.Io.Dir.cwd();
+    if (std.mem.eql(u8, args[1], "--example")) {
+        var want: [example.height]u32 = undefined;
+        try sums(try cwd.readFileAlloc(init.io, args[2], arena, .limited(16 << 20)), 0, &want);
+        const img = try ppm.parsePpm(try cwd.readFileAlloc(init.io, args[3], arena, .limited(64 << 20)));
+        const wrong = compare(img, Example{}, &want) catch |e| {
+            std.debug.print("shown-check: {d}x{d}, {s}\n", .{ img.width, img.height, @errorName(e) });
+            return 1;
+        };
+        if (wrong.none()) {
+            std.debug.print("shown-check: the example's picture, as it was read\n", .{});
+            return 0;
+        }
+        std.debug.print("shown-check: {d} of {d} rows not as read, {d} pixels wrong, the first at {d},{d}: FAIL\n", .{ wrong.rows, want.len, wrong.pixels, wrong.first[0], wrong.first[1] });
+        return 1;
+    }
     const text = try cwd.readFileAlloc(init.io, args[1], arena, .limited(16 << 20));
     const has_to = [2]bool{ true, try vendor(text) == amd };
     var bad = false;
     for (&triangle.drawn, args[2..4], has_to, 0..) |*corners, path, must, n| {
         var room: [most]u32 = undefined;
-        const want = try sums(text, n, &room);
+        const want = room[0 .. above[n] + triangle.height];
+        try sums(text, n, want);
         const img = try ppm.parsePpm(try cwd.readFileAlloc(init.io, path, arena, .limited(64 << 20)));
         const how = if (n == 0) "copied" else "straight from the GPU's memory";
-        const wrong = compare(img, corners, want) catch |e| {
+        const wrong = compare(img, Drawn{ .corners = corners }, want) catch |e| {
             std.debug.print("shown-check: screen {d}, {s}: {d}x{d}, {s}\n", .{ n, how, img.width, img.height, if (must) "FAIL" else "not required with this GPU" });
             if (e != error.OtherSize) return e;
             bad = bad or must;
@@ -124,10 +169,10 @@ test "what the log says" {
         try log.print(gpa, " {x:0>8}{s}", .{ 100 + y, if (y % 8 == 7) "\r\n" else "" });
     }
     var room: [most]u32 = undefined;
-    const got = try sums(log.items, 1, &room);
-    try std.testing.expectEqual(80, got.len);
-    for (got, 0..) |sum, y| try std.testing.expectEqual(100 + y, sum);
-    try std.testing.expectError(error.RowMissing, sums(log.items, 0, &room));
+    try sums(log.items, 1, &room);
+    try std.testing.expectEqual(80, room.len);
+    for (room, 0..) |sum, y| try std.testing.expectEqual(100 + y, sum);
+    try std.testing.expectError(error.RowMissing, sums(log.items, 0, room[0..triangle.height]));
     try log.appendSlice(gpa, "  screen 1 from row 63: 00000001\n");
     try std.testing.expectError(error.BadLine, sums(log.items, 1, &room));
 }
@@ -148,27 +193,43 @@ test "a screen" {
         sum.* = triangle.rowSum(&row);
     }
     const img: ppm.Image = .{ .width = width, .height = height, .rgb = &rgb };
-    try std.testing.expect((try compare(img, corners, &want)).none());
+    try std.testing.expect((try compare(img, Drawn{ .corners = corners }, &want)).none());
     // One that can be, but is not what was read: a colour off by one, in the triangle.
     const at = 3 * (36 * width + 56);
     rgb[at] ^= 1;
-    try std.testing.expectEqual(Wrong{ .rows = 1 }, try compare(img, corners, &want));
+    try std.testing.expectEqual(Wrong{ .rows = 1 }, try compare(img, Drawn{ .corners = corners }, &want));
     rgb[at] ^= 0x41;
-    try std.testing.expectEqual(Wrong{ .rows = 1, .pixels = 1, .first = .{ 56, 36 } }, try compare(img, corners, &want));
+    try std.testing.expectEqual(Wrong{ .rows = 1, .pixels = 1, .first = .{ 56, 36 } }, try compare(img, Drawn{ .corners = corners }, &want));
     rgb[at] ^= 0x40;
     // The other triangle, and nothing.
-    try std.testing.expect(1000 < (try compare(img, &triangle.drawn[1], &want)).pixels);
+    try std.testing.expect(1000 < (try compare(img, Drawn{ .corners = &triangle.drawn[1] }, &want)).pixels);
     @memset(&rgb, 0);
-    try std.testing.expectEqual(height, (try compare(img, corners, &want)).rows);
-    try std.testing.expectError(error.OtherSize, compare(.{ .width = height, .height = width, .rgb = &rgb }, corners, &want));
+    try std.testing.expectEqual(height, (try compare(img, Drawn{ .corners = corners }, &want)).rows);
+    try std.testing.expectError(error.OtherSize, compare(.{ .width = height, .height = width, .rgb = &rgb }, Drawn{ .corners = corners }, &want));
 }
 
 test "the rows before the picture" {
     // Black, which can be before it and not in it.
     const rgb: [3 * width * most]u8 = @splat(0);
-    const want: [most]u32 = @splat(triangle.rowSum(&@splat(0)));
-    const w = try compare(.{ .width = width, .height = most, .rgb = &rgb }, &triangle.drawn[1], &want);
+    const want: [most]u32 = @splat(triangle.rowSum(&@as([width]u32, @splat(0))));
+    const w = try compare(.{ .width = width, .height = most, .rgb = &rgb }, Drawn{ .corners = &triangle.drawn[1] }, &want);
     try std.testing.expectEqual(Wrong{ .pixels = width * triangle.height, .first = .{ 0, triangle.above } }, w);
+}
+
+test "the example's screen" {
+    const w = example.width;
+    const h = example.height;
+    // Nothing but what is around the triangle: that is missing, and all rows are as read.
+    var rgb: [3 * w * h]u8 = @splat(0);
+    const want: [h]u32 = @splat(triangle.rowSum(&@as([w]u32, @splat(0))));
+    const img: ppm.Image = .{ .width = w, .height = h, .rgb = &rgb };
+    const bare = try compare(img, Example{}, &want);
+    try std.testing.expectEqual(0, bare.rows);
+    try std.testing.expect(2000 < bare.pixels and bare.pixels < 4000);
+    // One more, far from it, which was not read so either.
+    rgb[3 * (5 * w + 5)] = 9;
+    try std.testing.expectEqual(Wrong{ .rows = 1, .pixels = bare.pixels + 1, .first = .{ 5, 5 } }, try compare(img, Example{}, &want));
+    try std.testing.expectError(error.OtherSize, compare(img, Drawn{ .corners = &triangle.drawn[0] }, &want));
 }
 
 /// A colour of the triangle there, found by trying what the corners' shares can be. With

@@ -45,7 +45,7 @@ tools/sel4test-diff           compares sel4test results test by test
 tools/ipcbench-report         tabulates the IPC benchmark's output
 tools/venus-check             checks that a virglrenderer library has what M16 needs (test-venus)
 tools/gpu-check               compares the GPUs user/vulkan lists with the host's, in /sys/class/drm (test-venus)
-tools/shown-check             compares QEMU's screens, read through VNC, with the triangles user/vulkan read back (test-venus)
+tools/shown-check             compares QEMU's screens, read through VNC, with the triangles user/vulkan read back (test-venus), and with that of user/nographicsapi (test-nographicsapi)
 tools/ref                     reference kernel and sel4test fetch and build scripts, and virglrenderer's (QEMU's renderer, with Venus);
                               patches/ for the patched reference (GPL-2.0-only),
                               fb-patches/ for its framebuffer console variant (GPL-2.0-only),
@@ -53,7 +53,7 @@ tools/ref                     reference kernel and sel4test fetch and build scri
 tools/cmpcheck                enforces the comparison rule
 kernel/                       the kernel, mirroring upstream src/ (GPL-2.0-only)
 libsel4/                      Zig libsel4 (BSD-2-Clause); caps.zig is the core of the typed layer (sel4.caps), whose methods tools/idlgen generates; cast.zig the numeric conversions (sel4.cast: cast(u32, x))
-user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), acpi (ACPI tables), pci (PCI functions), irq (interrupts from devices), dma (DMA memory), virtio (virtio devices, disks, and a GPU in 2D and for contexts with commands to the host's renderer), venus (writes and reads Vulkan commands for that), nvme (NVMe disks), e1000e (a network card), gpu (a picture and text on QEMU's virtio-gpu; not for the USB stick), vulkan (Vulkan commands for the host's GPU, programs for it, and triangles; not for the USB stick), net (drives two of QEMU's network cards by a process each; not for the USB stick), disk (drives QEMU's disks, itself and by driver processes with a client; not for the USB stick), alloc and devices (what the machine has, a device for a child process, and interrupts), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
+user/                         root tasks: stub, bidump, tests (and races, regs, dma, dma_clear, hda), rt, hello, caps, mem (allocators, device memory), acpi (ACPI tables), pci (PCI functions), irq (interrupts from devices), dma (DMA memory), virtio (virtio devices, disks, and a GPU in 2D and for contexts with commands to the host's renderer), venus (writes and reads Vulkan commands for that), nvme (NVMe disks), e1000e (a network card), gpu (a picture and text on QEMU's virtio-gpu; not for the USB stick), vulkan (Vulkan commands for the host's GPU, programs for it, and triangles; not for the USB stick), nographicsapi (a backend for the library zig-nographicsapi, by the same commands, and its triangle example; not for the USB stick, and needs the library), net (drives two of QEMU's network cards by a process each; not for the USB stick), disk (drives QEMU's disks, itself and by driver processes with a client; not for the USB stick), alloc and devices (what the machine has, a device for a child process, and interrupts), proc (processes, ELF loading) and spawn (with the child it embeds), kwindow, ipcbench (BSD-2-Clause)
 .ref/                         reference build output (gitignored)
 ```
 
@@ -62,7 +62,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | Command | What it checks |
 |---|---|
 | `zig build` | builds everything; every kernel function is type-checked (`kernel/kernel.zig`) |
-| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/acpi, user/pci, user/irq, user/dma, user/virtio, user/nvme, user/disk's image, user/e1000e, user/net's frames, user/gpu's picture, user/venus, user/vulkan's triangle, user/proc's ELF reader), and `check-style` |
+| `zig build test` | host unit tests (tools, libsel4's cast, user/mem, user/acpi, user/pci, user/irq, user/dma, user/virtio, user/nvme, user/disk's image, user/e1000e, user/net's frames, user/gpu's picture, user/venus, user/vulkan's triangle, user/nographicsapi's picture, user/proc's ELF reader), and `check-style` |
 | `zig build check-style` | the comparison rule, in sources and generated code (`tools/cmpcheck`) |
 | `zig build test-gen` | generators against the reference build (bfgen, idlgen, libsel4 stubs, config), and the typed libsel4 layer against the stubs |
 | `zig build test-kernel` | each root task on zeL4, four CPU models |
@@ -87,13 +87,14 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-net` | M14: `user/net` has two of QEMU's `e1000e`, on one hub, send each other frames, by a driver process each: both kernels print the same, in the configurations and on the CPU models of `test-disk` |
 | `zig build test-gpu` | M15: `user/gpu` shows a picture on QEMU's `virtio-gpu`, which `tools/screen-check` compares with a screenshot, pixel for pixel; both kernels print the same, in the configurations and on the CPU models of `test-disk`; and its terminal's text, read back from the screenshot |
 | `zig build test-venus` | M16 and M17, not one of the steps every change has to pass, only changes to what it tests: whether QEMU's renderer, built with Venus into `.ref/virglrenderer` (fetched on first use), can do what M16 needs, and `user/vulkan` gets answers from the host's GPU driver through it, lists the GPUs the host has (`tools/gpu-check`), and has one write memory that it sees too, by a command and by a program for the GPU, and draw triangles, whose pixels it checks and which it shows on two screens, copied and straight from the GPU's memory (`tools/shown-check`; the second is required with an AMD GPU only): both kernels print the same, on the plain, SMP and SKIM configurations, one CPU model; it needs a GPU with a Vulkan driver |
+| `zig build test-nographicsapi` | M17, not one of the steps every change has to pass, only changes to what it tests: the triangle example of `zig-nographicsapi`, whose backend here is `user/nographicsapi`, on the host's GPU: each frame has to be the picture, and QEMU's screen to show the last one (`tools/shown-check`); both kernels print the same, on the configurations of `test-venus`. It needs what `test-venus` does, the library beside this repository (`-Dnographicsapi=`; none of its files are in this one), and `slangc` for its shaders |
 | `zig build test-shaders` | M17, not one of the steps every change has to pass, only changes to `user/vulkan`'s programs for the GPU: the compiled ones in the repository (`.spv`) are what `slangc` (2026.20) makes of their sources (`.slang`) |
 | `zig build test-sel4test` | sel4test's results on zeL4 equal the reference's, test by test (opt-in; fetches sel4test into `.ref/sel4test` on first use) |
 | `zig build bench-ipc` | not a check: the IPC benchmark (`user/ipcbench`) on zeL4 (ReleaseSafe without and with the fastpath, ReleaseFast, and ReleaseSafe and ReleaseFast in the release configuration, without `CONFIG_DEBUG_BUILD`) and the reference (as tested, release, release with fastpath), as a table of TSC ticks (PLAN.md, "IPC benchmark") |
 | `zig build usb` | writes the USB stick's boot partition tree (GRUB, and zeL4's SKIM-window kernel with `devices` (a page of output at a time), `tests`, `kwindow` and the patched sel4test, its SMP one with those and `races`, and the IPC benchmark on its two kernels without `CONFIG_DEBUG_BUILD`; framebuffer console) to `zig-out/usb`; build it with `--release=safe`, after removing `zig-out/usb` (installing leaves old files). `-Dusb-all` (also for `test-usb`) has those first, then zeL4's IOMMU configuration with each root task and `hda`, zeL4 and the console reference (`.ref/build-patched-fb`), each with each root task and the patched sel4test, a submenu with the same for the SMP configuration (`.ref/build-patched-fb-smp`) and zeL4's `races`, and a submenu with the IPC benchmark on all the kernels of `bench-ipc` (the reference's with the console: `.ref/build-patched-fb-bench*`); use it when a change touches the console, SMP or the IOMMU |
 | `zig build test-grub` | the kernel, reference and boot-log checks with both kernels booted by GRUB under OVMF (Multiboot 2), and sel4test, against the patched reference (`.ref/build-patched`) with the patched sel4test (`.ref/sel4test-patched`, fetched and built on first use), and with QEMU's HPET off, sel4test on the PIT (`test-sel4test-pit-grub`), and the framebuffer console (`test-fbcon-grub`: serial output unchanged, screen equal to the serial log; `test-fbcon-ref-grub`: the same for the reference with the console patch, against zeL4's serial output; `test-fbcon-remap-grub`: both consoles with the mapping a framebuffer above 4 GiB gets, forced by `fb_console_remap`), and `test-pci`'s machine with bridges (`test-pci-grub`), and the USB stick tree (`test-usb`: each menu entry), and the SMP configuration (`test-bootlog-smp-grub`, `test-sel4test-smp-grub`, and on the PIT `test-sel4test-smp-pit-grub`, against `.ref/build-patched-smp`); needs `grub-mkstandalone` and OVMF (`-Dovmf=`) |
 
-A change is done when all of these (but `test-venus` and `test-shaders`, see there) pass under KVM and under the emulator
+A change is done when all of these (but `test-venus`, `test-nographicsapi` and `test-shaders`, see there) pass under KVM and under the emulator
 (`-Dkvm=false`), in Debug and ReleaseSafe (`--release=safe`). `zig build ref`
 builds the reference kernel; the reference-comparing steps build it on
 demand.
@@ -133,7 +134,9 @@ demand.
   `tools/ref/patches/` and `tools/ref/fb-patches/` (patches to the upstream
   kernel), which are GPL-2.0-only (the font header in the fb patch is
   Spleen's, BSD-2-Clause); `tools/ref/sel4test-patches/` (patches to sel4test and
-  its libraries) is BSD-2-Clause, as they are. Don't derive BSD code from GPL code.
+  its libraries) is BSD-2-Clause, as they are. `user/nographicsapi/main.zig` and
+  `vulkan.zig` have parts that follow `zig-nographicsapi` (MIT), with its notice.
+  Don't derive BSD code from GPL code.
 - **SMP** is a second configuration (`-smp` names; four nodes). Code only it
   uses sits behind `config.enable_smp_support`; the files in `kernel.zig`'s
   `smp_files` are compiled for it alone. Where zeL4 fixes an upstream race, a

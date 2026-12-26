@@ -94,7 +94,7 @@ pub fn canShow(corners: *const Corners, x: usize, y: usize, pixel: u32) bool {
 }
 
 /// A number for what a screen shows of a row of pixels, to compare two by.
-pub fn rowSum(row: *const [width]u32) u32 {
+pub fn rowSum(row: []const u32) u32 {
     var crc: std.hash.Crc32 = .init();
     for (row) |pixel| crc.update(&.{ @truncate(pixel), @truncate(pixel >> 8), @truncate(pixel >> 16) });
     return crc.final();

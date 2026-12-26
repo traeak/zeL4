@@ -3893,6 +3893,87 @@ be.
 **Later, as wanted:** MCS, a Zig UEFI loader, virtualisation (AMD SVM,
 Intel VT-x), other architectures.
 
+**M18. The AMD card: found, started, and copying** (planned 2026-12-26). The first part of a
+native driver, for AMD's RDNA2 cards: a root task finds the card, starts the processors on it
+with AMD's firmware, and has it copy memory. No Vulkan and no Linux below. The card is the
+Radeon RX 6500 XT (1002:743f, Navi 24, "Beige Goby" in Linux) of `weak-agent`, the machine
+that boots the USB stick. It needs no kernel change.
+
+Not in it: drawing, programs for the GPU, setting a screen's mode, clocks and fans, and
+other cards. What comes after: the graphics and compute engines, a compiler from SPIR-V to
+the GPU's instructions, and the display, each a milestone or more.
+
+**QEMU has no such card.** So the steps that every change has to pass can show that the driver
+finds nothing and says so, and that what it reads and builds is right by host tests, but
+not that the card does what it is told. That only the machine can show, from the stick. Hence:
+
+- What only reads comes before anything that writes to the card, and a step that writes
+  is only relied on after it ran on the machine. Until then its commit and this
+  file say that the check is open.
+- Every wait on the card has an end. A line is printed before each thing it is told,
+  so that a photo of a screen that stopped shows where, and the last line sums up.
+
+What the sources say (Linux's `drivers/gpu/drm/amd`, read 2026-12-26; not tried):
+
+- **Its files may be used:** the 20 looked at, with the main ones for these steps, have a
+  permissive licence (MIT's terms); any other is looked at before it is used. Code that follows them keeps AMD's notice, and
+  `AGENTS.md` names it. Nothing is taken from the rest of Linux, which is GPL. The
+  version to follow is `v7.3`, as `weak-agent` runs 7.3.10.
+- **The card describes itself:** a table in the last 64 KiB of its memory lists its parts, their
+  versions and where their registers are. Linux shows it in `/sys` without
+  root (`ip_discovery`), so there is something to compare with.
+- **The table may be out of reach.** Under Linux all 4 GiB of the card's memory are in BAR 0,
+  but Linux may have enlarged it; the firmware may leave 256 MiB, by its Resizable
+  BAR setting. Then the table is read through a pair of registers, and the
+  place to read is written to one of them.
+- **The security processor starts everything.** It takes AMD's signed firmware: first its own
+  (a boot loader on the card loads that), then by a ring of commands the rest.
+- **The copy engine can't be started alone:** on this chip Linux hands over the power
+  controller's firmware first and then that of all engines, and one command
+  starts them together. So the last step needs nearly the whole set.
+
+Steps, each with its own commit:
+
+1. **Find it.** `user/amdgpu` finds the card, maps its registers and prints its
+   memory's size and the table. It writes nothing to the card, but for the
+   place to read if the table is out of reach. *Check: host tests with tables made for
+   them, also broken ones; without the card both kernels print the same. On the machine:
+   the list is Linux's, compared by a tool or by eye from the photo.*
+2. **The firmware files.** A step fetches them in one fixed version, and a reader takes them
+   apart. They are not in this repository. Nothing here touches the card. *Check: sums; the
+   versions are those that Linux reports on `weak-agent`; broken files are refused.*
+3. **What state it is in.** Still reading: whether the security processor's boot loader
+   waits and its system already runs, where the card's memory is in its own addresses, and
+   which part the screen shows. *Check: host tests against a model of the registers. On the
+   machine: the values make sense together, and the screen is where the boot loader said.*
+4. **The security processor.** The first writes: firmware into the card's memory, away from
+   the screen's; its system started; the ring, and one command that changes
+   nothing. *Check: the model again, in which the order of writes is compared with that of
+   Linux's code. On the machine: the processor says that it runs and answers.* This is written
+   after steps 1 and 3 ran on the machine.
+5. **A copy.** The rest of the firmware, the copy engine and its ring; it copies
+   memory of the card, as in M16 step 4: all is compared, before and after, and what is
+   around it. *Check: as in step 4, and the copy on the machine.* If starting the
+   engines turns out too much for one step, it is split and the copy comes in a sixth.
+
+Decisions to confirm; until then as proposed:
+
+- **Lending the card to QEMU** (VFIO) would let every step run on the real card without the
+  stick, from here, many times a day. The card is alone in its IOMMU group, so it may work;
+  not tried. It needs root on `weak-agent`, its screen is dark while the card is lent, and
+  `test-venus` can't run there then. The stick stays the last check, as a lent card may have
+  been started by Linux before. *Proposed: yes, before step 4; steps 1 to 3 do without.*
+- **Firmware on the stick:** from step 4 on the stick's files have AMD's firmware in them. They
+  are not published. *Proposed: yes, after its licence was read in step 2.*
+- **The stick's menu** gets one more entry at the top level, for `user/amdgpu`, with the kernel
+  of the others (SKIM window, one core).
+- **A screen that goes dark:** if starting the firmware disturbs the picture, nothing can be
+  read. *Proposed: find out in step 4; a serial port on that machine would settle it.*
+
+What to find out in the steps: how large BAR 0 is at boot; whether the picture survives the
+firmware; whether the copy engine needs the page tables (GART) if all is in the card's memory;
+and whether a card that Linux used before a warm restart differs from one just switched on.
+
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether
 they are right.
@@ -4187,7 +4268,7 @@ A staged path that gets pixels early and defers the hardest work:
 2. `virtio-gpu` with Venus in QEMU, which forwards Vulkan to the host. This
    lets a zeL4 backend for `zig-nographicsapi` be developed and tested long
    before a native driver exists.
-3. One native driver, for one GPU family you own, chosen when we get there.
+3. One native driver, for one GPU family you own: AMD's RDNA2 (M18).
 
 NoGraphicsAPI's model (GPU pointers, application-owned heaps, no binding
 tables) is a good fit for a from-scratch driver because it needs far less API

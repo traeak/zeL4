@@ -228,6 +228,9 @@ pub fn build(b: *std.Build) void {
     // the SMP configuration adds TCBSetAffinity, which shifts every later
     // label), libsel4 and root tasks; see configure().
     const up = configure(b, bfgen, idlgen, kconfig, user_target, optimize, "");
+    // As it is, from AMD; its licence goes with it, onto the stick.
+    up.amdgpu_paged.root_module.addAnonymousImport("sos", .{ .root_source_file = b.path(".ref/amd-firmware/beige_goby_sos.bin") });
+    up.amdgpu_paged.step.dependOn(&amd_firmware_fetch.step);
     const smp = configure(b, bfgen, idlgen, zconfig.smp, user_target, optimize, "-smp");
     const iommu = configure(b, bfgen, idlgen, zconfig.iommu, user_target, optimize, "-iommu");
     // Without CONFIG_DEBUG_BUILD: only the IPC benchmark's kernels use it,
@@ -998,7 +1001,9 @@ pub fn build(b: *std.Build) void {
     // M18: user/amdgpu, where there is no card for it: QEMU has none. "other" has a card of
     // AMD's that is not one of those it is for. "direct" and "index" have shared memory that
     // it is built to take for a card: in the second, BAR 0 seems not to reach the
-    // table, and it writes to the index registers, which do nothing there.
+    // table, and it writes to the index registers, which do nothing there. "train" and "hand"
+    // start the security processor as step 4 does, which never answers there: the first waits
+    // for the memory's training, the second for the first piece of firmware, which is made up.
     const test_amdgpu = b.step("test-amdgpu", "The driver for AMD's cards (user/amdgpu) finds none in QEMU, and leaves another one alone, on both kernels in each configuration (M18)");
     {
         const halt = "Kernel entry via";
@@ -1012,8 +1017,10 @@ pub fn build(b: *std.Build) void {
             .{ "smp", smp.amdgpu, ref_smp_kernel32, kernel_smp32, &.{ "-smp", "4" }, &.{ "cards: 0, others of AMD's: 0", ok } },
             .{ "iommu", iommu.amdgpu, ref_iommu_kernel32, kernel_iommu32, &.{ "-device", "intel-iommu,intremap=off" }, &.{ "cards: 0, others of AMD's: 0", ok } },
             .{ "other", up.amdgpu, ref_kernel32, kernel32, &.{ "-vga", "none", "-device", "ati-vga" }, &.{ "cards: 0, others of AMD's: 1", ok } },
-            .{ "direct", up.amdgpu_direct, ref_kernel32, kernel32, &.{}, &.{ "MP1 0, 11.0.13, at 16000 dc0000 e00000 e40000 243fc00", "DAZ 0, 127.127.63, at 4c0000 2404800", "34 parts, digest 0x7a93afd3", "its boot loader waits", "the memory is at 0x8000000000 to 0x8002000000", "the screen shows 1024x768 from 0x100000 on", "ZEL4-AMDGPU-CARD-OK", ok } },
+            .{ "direct", up.amdgpu_direct, ref_kernel32, kernel32, &.{}, &.{ "MP1 0, 11.0.13, at 16000 dc0000 e00000 e40000 243fc00", "DAZ 0, 127.127.63, at 4c0000 2404800", "34 parts, digest 0x7a93afd3", "its boot loader waits", "the memory is at 0x8000000000 to 0x8006000000", "the screen shows 1024x768 from 0x100000 on", "ZEL4-AMDGPU-CARD-OK", ok } },
             .{ "index", up.amdgpu_index, ref_kernel32, kernel32, &.{}, &.{ "writing to the card", "FAIL: error.BadSignature", "ZEL4-AMDGPU-END failures=1" } },
+            .{ "train", up.amdgpu_train, ref_kernel32, kernel32, &.{}, &.{ "the memory is to be trained", "trained: no answer, 3000 ms, 00100000", "last: training the memory; trained: no", "FAIL: error.TrainingUnanswered", "ZEL4-AMDGPU-END failures=1" } },
+            .{ "hand", up.amdgpu_hand, ref_kernel32, kernel32, &.{}, &.{ "the memory is not to be trained", "last: handing over kdb; trained: no", "pieces taken: 0 of 4; the boot loader said 00080000", "FAIL: error.PieceRefused", "ZEL4-AMDGPU-END failures=1" } },
         }) |c| for (cpus) |cpu| {
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]std.Build.LazyPath{ c[2], c[3] }, [_][]const u8{ "ref", "zel4" }, &logs) |k, which, *log| {
@@ -1025,11 +1032,11 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(cpu, kvm));
                 run.addArgs(c[4]);
-                if (c[1] == up.amdgpu_direct or c[1] == up.amdgpu_index) {
+                if (c[1] == up.amdgpu_direct or c[1] == up.amdgpu_index or c[1] == up.amdgpu_train or c[1] == up.amdgpu_hand) {
                     // Behind a bridge, as a card is. Not shared: what is written is not kept
                     // in the file.
                     run.addArg("-object");
-                    run.addPrefixedFileArg("memory-backend-file,id=card,share=off,size=64M,mem-path=", shared);
+                    run.addPrefixedFileArg("memory-backend-file,id=card,share=off,size=128M,mem-path=", shared);
                     run.addArgs(&.{ "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0", "-device", "ivshmem-plain,memdev=card,bus=rp0" });
                 }
                 run.addArg("-kernel");
@@ -2163,6 +2170,9 @@ pub fn build(b: *std.Build) void {
     const usb_tree = b.addWriteFiles();
     if (usb_all) for ([_]*std.Build.Step{ &build_st_patched.step, &build_st_patched_smp.step, &ref_fb_build.step, &ref_fb_smp_build.step }) |s| usb_tree.step.dependOn(s);
     _ = usb_tree.addCopyFile(grub.efi, "EFI/BOOT/BOOTX64.EFI");
+    // Of what is in amdgpu-skim.
+    usb_tree.step.dependOn(&amd_firmware_fetch.step);
+    _ = usb_tree.addCopyFile(b.path(".ref/amd-firmware/LICENSE.amdgpu"), "boot/zel4/LICENSE.amdgpu");
     {
         var cfg: std.ArrayList(u8) = .empty;
         cfg.appendSlice(b.allocator, usb_cfg_head) catch @panic("OOM");
@@ -2817,7 +2827,7 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
 }
 
 /// What user/amdgpu takes for a card in QEMU.
-const AmdPretend = enum { no, direct, index };
+const AmdPretend = enum { no, direct, index, train, hand };
 
 /// One that `zig build` alone does not build.
 fn userImageOnly(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
@@ -2879,6 +2889,8 @@ const Configured = struct {
     amdgpu_paged: *std.Build.Step.Compile,
     amdgpu_direct: *std.Build.Step.Compile,
     amdgpu_index: *std.Build.Step.Compile,
+    amdgpu_train: *std.Build.Step.Compile,
+    amdgpu_hand: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
@@ -3175,18 +3187,22 @@ fn configure(
     vulkan_task.root_module.addImport("venus", b.createModule(.{ .root_source_file = b.path("user/venus/venus.zig") }));
     // amdgpu: M18, AMD's cards. For a real machine, which QEMU can't stand in for.
     const amdgpu_task = userImage(b, b.fmt("amdgpu-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize);
-    const amdgpu_paged = userImage(b, b.fmt("amdgpu-paged-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize);
-    // And two that take something else for a card, in QEMU.
+    // With AMD's firmware in it, for the USB stick only: `zig build` alone does not need that.
+    const amdgpu_paged = userImageOnly(b, b.fmt("amdgpu-paged-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize);
+    // And four that take something else for a card, in QEMU.
     const amdgpu_tasks = [_]*std.Build.Step.Compile{
         amdgpu_task,
         amdgpu_paged,
         userImageOnly(b, b.fmt("amdgpu-direct-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
         userImageOnly(b, b.fmt("amdgpu-index-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
+        userImageOnly(b, b.fmt("amdgpu-train-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
+        userImageOnly(b, b.fmt("amdgpu-hand-roottask{s}", .{suffix}), "user/amdgpu/main.zig", user_target, optimize),
     };
-    for (amdgpu_tasks, [_]AmdPretend{ .no, .no, .direct, .index }, 0..) |task, pretend, i| {
+    for (amdgpu_tasks, [_]AmdPretend{ .no, .no, .direct, .index, .train, .hand }, 0..) |task, pretend, i| {
         for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
         const o = b.addOptions();
         o.addOption(bool, "paged", i == 1);
+        o.addOption(bool, "start", i == 1 or 4 <= i);
         o.addOption(AmdPretend, "pretend", pretend);
         task.root_module.addOptions("options", o);
     }
@@ -3265,6 +3281,8 @@ fn configure(
         .amdgpu_paged = amdgpu_paged,
         .amdgpu_direct = amdgpu_tasks[2],
         .amdgpu_index = amdgpu_tasks[3],
+        .amdgpu_train = amdgpu_tasks[4],
+        .amdgpu_hand = amdgpu_tasks[5],
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,

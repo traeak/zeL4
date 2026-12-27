@@ -10,7 +10,7 @@ const discovery = @import("discovery.zig");
 const state = @import("state.zig");
 
 pub const memory_at = 32 << 20;
-pub const memory_len = 32 << 20;
+pub const memory_len = 96 << 20;
 pub const len = memory_at + memory_len;
 
 pub fn fill(file: []u8) void {

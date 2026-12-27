@@ -7,12 +7,16 @@ pub const discovery = @import("discovery.zig");
 pub const firmware = @import("firmware.zig");
 pub const state = @import("state.zig");
 pub const pretend = @import("pretend.zig");
+pub const psp = @import("psp.zig");
+pub const vbios = @import("vbios.zig");
 
 test {
     _ = card;
     _ = discovery;
     _ = firmware;
     _ = state;
+    _ = psp;
+    _ = vbios;
 }
 
 test "the file that stands in for a card" {

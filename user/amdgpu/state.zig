@@ -41,10 +41,10 @@ const discovery = @import("discovery.zig");
 
 /// A register, as Linux's headers have it: the part it belongs to, which of the part's bases
 /// it counts from, and its number from there.
-const Register = struct { part: u16, base: u8, number: u32 };
+pub const Register = struct { part: u16, base: u8, number: u32 };
 
-const mp0 = 255;
-const mmhub = 34;
+pub const mp0 = 255;
+pub const mmhub = 34;
 const dmu = 271;
 
 /// What is read, in this order.
@@ -114,7 +114,10 @@ pub const Error = error{
 
 /// Its number among the card's registers.
 pub fn number(parts: []const discovery.Part, name: Name) Error!u32 {
-    const r = registers.get(name);
+    return numberOf(parts, registers.get(name));
+}
+
+pub fn numberOf(parts: []const discovery.Part, r: Register) Error!u32 {
     const part = discovery.find(parts, r.part) orelse return error.NoPart;
     if (part.bases.len / 4 <= r.base) return error.NoPart;
     const base = std.mem.readInt(u32, part.bases[4 * @as(usize, r.base) ..][0..4], .little);

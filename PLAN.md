@@ -3956,12 +3956,22 @@ Steps, each with its own commit:
    around it. *Check: as in step 4, and the copy on the machine.* If starting the
    engines turns out too much for one step, it is split and the copy comes in a sixth.
 
-*Status: steps 1 to 3 written (2026-12-26); the checks of steps 1 and 3 on the machine are open.*
+*Status: steps 1 to 3 done (written 2026-12-26, on the machine 2026-12-27); step 4 written (2026-12-27), its check on
+the machine is open.*
+
+- **On the machine** (2026-12-27, the stick with step 3's files, `weak-agent`, a Ryzen 5 3600, SKIM-window kernels): all
+  eleven entries passed. `amdgpu` gave `34 parts, digest 0x7a93afd3`, the list Linux has; the table was read
+  through BAR 0, which is 4096 MiB from the stick too; memory of 4080 MiB, at 0x8000000000 to 0x8100000000 in the card's
+  addresses; the security processor's boot loader waits, after 0 ms; the screen shows 800x600 from the
+  memory's start, 3328 bytes a line, "the same place" as the boot loader's; `ZEL4-AMDGPU-CARD-OK`. Only the last screen
+  of it was photographed. sel4test: 127 passed on one core, 130 on four; `races`, `tests`, `kwindow` and `devices`
+  without a failure. IPC benchmark, the two entries in the menu's order (ReleaseFast, ReleaseSafe): `call0` 2382.0
+  and 2391.4 ticks, `call4` 2388.8 and 2399.1, `call10` 2654.3 and 2685.4, `yield` 764.8 and 839.1.
 
 - Step 1: `user/amdgpu` finds the card, reads its table and lists its parts; `tools/amd-parts`
   (`zig build amd-parts`) lists them as Linux has them, in the same lines, and both print a
   digest of the list. So a photo of the last lines is enough to compare.
-  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to end with `34 parts,
+  - **The machine** (done, see above). From the stick, "zeL4 SKIM: amdgpu" has to end with `34 parts,
     digest 0x7a93afd3` and `ZEL4-AMDGPU-CARD-OK` on `weak-agent`. Nothing else shows that the
     card is read right. Of the later steps, 3, 4 and 5 rely on it; 2 does not.
   - **Two ways to the table.** First through BAR 0, which writes nothing to the card. If the table
@@ -4021,7 +4031,7 @@ Steps, each with its own commit:
     as well, and no file can have more pieces than there is room for.
 - Step 3: `user/amdgpu/state.zig` reads 21 registers and says what they mean; `main.zig` prints them
   all first, five to a line, then the meaning, after what step 1 prints. It writes nothing.
-  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to say that the security
+  - **The machine** (done, see above). From the stick, "zeL4 SKIM: amdgpu" has to say that the security
     processor's boot loader waits, where the card's memory is in the card's addresses, and
     that the screen shows the place the boot loader handed over ("that is the same place"), and
     end with `ZEL4-AMDGPU-CARD-OK`. That the register numbers are right only this shows. Steps 4 and 5
@@ -4043,6 +4053,39 @@ Steps, each with its own commit:
   - Planted, 23 bugs, all caught by the host tests (one after a test was corrected).
   - Not tested: a real card; Navi 22, whose display has more of those units than two; a card whose
     screen is not the first one's.
+- Step 4: `user/amdgpu/psp.zig` starts the security processor, and `user/amdgpu/vbios.zig` reads what the card's BIOS
+  says about its memory. Only the stick's `amdgpu` does it (`start` in `build.zig`), with AMD's
+  `beige_goby_sos.bin` in it, unchanged; `zig build` alone and the other images do without the file.
+  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to end with four pieces taken, "the security
+    processor runs, and wants 0xa00000 bytes" (what Linux is told there), and `ZEL4-AMDGPU-STARTED-OK`. Nothing else
+    shows that it works. Step 5 relies on it. It has to be a cold start: after Linux and a warm restart the
+    system runs already, and then nothing is written. Afterwards the machine is to be switched off, before
+    Linux uses the card.
+  - **The order:** the hub to the card's memory is set as Linux does (no page tables); the memory for the firmware is
+    tried, with a pattern; the memory is trained; the pieces `kdb`, `spl`, `sys` and `sos` are handed over, each by a
+    zeroed MiB in the middle of the card's memory; the ring is made; and one command, Linux's first too, asks
+    how much memory the rest of the firmware needs.
+  - **The training** was not in the plan. The card's BIOS trains the memory in a first stage and leaves the second
+    to the driver (a bit in its `firmwareinfo`); Linux does it on this card at every cold start. It overwrites the first
+    32 MiB, where the screen is, so these are kept in the machine's memory and put back, also if no answer comes, and
+    nothing is printed meanwhile. The picture may break for some seconds.
+  - **The BIOS** comes from the ACPI table `VFCT`, as in Linux on that machine. Without it, or with a form not known
+    here, nothing is started. The reader was tried on the machine's own table, which is not in this repository: training
+    needed, 3 MiB kept by the firmware, the training's place 0xfec00000.
+  - **Unlike Linux**, the firmware is handed over in the card's memory (Linux can do that too), so what is written is
+    flushed first. The hub's second-level cache and page tables are left as the BIOS had them: if a piece is not taken,
+    look there first. The registers are printed before they are changed, and the fault register at the end.
+  - **In QEMU** the stand-in for a card never answers: one image gives up on the training, one on the first piece, with the
+    same lines on both kernels. What an answer does has host tests only, with a model that has two views of the memory,
+    so that a missing flush shows, and that compares every write with the order Linux has.
+  - Decided: AMD's firmware and its licence are on the stick (`boot/zel4/LICENSE.amdgpu`), and in no other place.
+  - Planted, 33 bugs, 30 caught (29 by the host tests, one by `test-amdgpu`); of these, a missing restore of the first
+    32 MiB only after the model was corrected. Two of the others change nothing: the ring's pages are zero already, and
+    keeping nothing instead of 64 KiB gives the same place. The third waited 1 ms less for the training: if no answer
+    comes, the limit is printed, not what was waited.
+  - Another kind of card, such as Navi 22, needs another file: it is refused by its security processor's version (it
+    has to be 11.0.13) before anything is written.
+  - Not tested: a real card; that refusal, as the stand-in has the right version; a card whose BIOS wants no training, but for host tests.
 
 Decisions to confirm; until then as proposed:
 
@@ -4058,7 +4101,7 @@ Decisions to confirm; until then as proposed:
 - **A screen that goes dark:** if starting the firmware disturbs the picture, nothing can be
   read. *Proposed: find out in step 4; a serial port on that machine would settle it.*
 
-What to find out in the steps: how large BAR 0 is at boot; whether the picture survives the
+What to find out in the steps: how large BAR 0 is at boot (4096 MiB, seen 2026-12-27); whether the picture survives the
 firmware; whether the copy engine needs the page tables (GART) if all is in the card's memory;
 and whether a card that Linux used before a warm restart differs from one just switched on.
 

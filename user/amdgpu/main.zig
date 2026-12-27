@@ -4,7 +4,11 @@
 //   Step 1, finding it: the card's place on the PCI bus, its registers, the size of
 //   its memory, and the table in which it describes itself (discovery.zig).
 //
-// Step 1 writes nothing to the card, not even to size its BARs, but for one thing: if the
+//   Step 3, what state it is in (state.zig).
+//   Step 4, if it is built with `start`: its security processor is started with AMD's firmware
+//   (psp.zig, vbios.zig, firmware.zig). The first that writes to the card.
+//
+// Steps 1 and 3 write nothing to the card, not even to size its BARs, but for one thing: if the
 // table, at the end of the card's memory, is not seen through BAR 0, it writes to two registers
 // which word it wants to read (card.zig), and says so before. The registers are mapped
 // for reading until then.
@@ -24,8 +28,11 @@ const acpi = @import("acpi");
 const pci = @import("pci");
 const card = @import("card.zig");
 const discovery = @import("discovery.zig");
+const firmware = @import("firmware.zig");
 const pretend = @import("pretend.zig");
+const psp = @import("psp.zig");
 const state = @import("state.zig");
+const vbios = @import("vbios.zig");
 const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -124,8 +131,10 @@ const Io = struct {
     dev: *mem.Device,
     registers_at: u64,
     registers: [*]const volatile u32,
-    /// Mapped when the first is written.
+    /// Mapped when the first is written: the first page, or all of them for step 4.
     writable: ?[*]volatile u32 = null,
+    writable_count: u32 = 0,
+    card: vbios.Card = .{ .bus = 0, .dev = 0, .func = 0, .vendor = 0, .device = 0 },
     memory_at: u64,
     /// Of BAR 0; 0 if that is not known.
     memory_len: u64,
@@ -139,7 +148,9 @@ const Io = struct {
             print("\n", .{});
         }
         const place: card.Place = try .of(&header);
-        return mapped(dev, place.registers, place.memory, try Bus.resizableSize(config, f, 0) orelse 0);
+        var io = try mapped(dev, place.registers, place.memory, try Bus.resizableSize(config, f, 0) orelse 0);
+        io.card = .{ .bus = f.address.bus, .dev = f.address.dev, .func = f.address.func, .vendor = f.vendor, .device = f.device };
+        return io;
     }
 
     fn mapped(dev: *mem.Device, registers_at: u64, memory_at: u64, memory_len: u64) !Io {
@@ -159,7 +170,7 @@ const Io = struct {
         const high = try config.read(u32, f.address, pci.reg.bar0 + 4 * 3);
         const base = @as(u64, high) << 32 | (low & ~@as(u32, 0xf));
         // The index registers are only memory there, so nothing is found by them.
-        return mapped(dev, base, base + pretend.memory_at, if (options.pretend == .direct) pretend.memory_len else 1 << 20);
+        return mapped(dev, base, base + pretend.memory_at, if (options.pretend == .index) 1 << 20 else pretend.memory_len);
     }
 
     pub fn read(io: *Io, register: u32) u32 {
@@ -170,10 +181,31 @@ const Io = struct {
         if (io.writable == null) {
             print("writing to the card: which word of its memory to read\n", .{});
             // The first page has all that step 1 writes to.
-            io.writable = @ptrCast(@alignCast(try io.dev.map(io.registers_at, 4096, t.seL4_AllRights, t.seL4_X86_Uncacheable)));
+            try io.open(4096);
         }
-        if (1024 <= register) return error.NotForWriting;
+        if (io.writable_count <= register) return error.NotForWriting;
         io.writable.?[register] = v;
+    }
+
+    /// Make the registers in the first `len` bytes writable.
+    fn open(io: *Io, len: u32) !void {
+        io.writable = @ptrCast(@alignCast(try io.dev.map(io.registers_at, len, t.seL4_AllRights, t.seL4_X86_Uncacheable)));
+        io.writable_count = len / 4;
+    }
+
+    /// The card's memory, for reading and writing.
+    pub fn area(io: *Io, at: u64, len: usize) ![*]align(4096) volatile u8 {
+        if (io.memory_len < len or io.memory_len - len < at) return error.NotInBar0;
+        return @alignCast(try io.dev.map(io.memory_at + at, len, t.seL4_AllRights, t.seL4_X86_Uncacheable));
+    }
+
+    pub fn say(_: *Io, comptime fmt: []const u8, args: anytype) void {
+        print(fmt, args);
+    }
+
+    /// Time to read what the screen says, or to photograph it.
+    pub fn settle(_: *Io) void {
+        if (options.paged) pause(5 * second);
     }
 
     pub fn memory(io: *Io, at: u64, len: usize) ?[*]const volatile u32 {
@@ -228,14 +260,16 @@ fn identify(card_io: Io) !void {
     const gc = discovery.find(parts, discovery.gc) orelse return error.NoGraphics;
     print("graphics {d}.{d}.{d}; {d} parts, digest 0x{x:0>8}\n", .{ gc.version[0], gc.version[1], gc.version[2], parts.len, discovery.digest(parts) });
     if (gc.version[0] != 10 or gc.version[1] != 3) return error.NotRdna2;
-    return look(&io, parts, @as(u64, state_of.memory_size) << 20);
+    const size = @as(u64, state_of.memory_size) << 20;
+    const m = try look(&io, parts, size);
+    if (options.start) return startIt(&io, parts, m, size);
 }
 
 /// The screen that the boot loader handed over, if there is one.
 var handed: ?state.Handed = null;
 
 /// Step 3: what state the card is in. Every value is printed before anything is made of it.
-fn look(io: *Io, parts: []const discovery.Part, size: u64) !void {
+fn look(io: *Io, parts: []const discovery.Part, size: u64) !state.Memory {
     const s: state.State = try .read(io, parts);
     // Five to a line.
     const names = comptime std.enums.values(state.Name);
@@ -254,16 +288,82 @@ fn look(io: *Io, parts: []const discovery.Part, size: u64) !void {
     if (screen) |x| print("the screen shows {d}x{d} from 0x{x} on in it (fetched by {d})\n", .{ x.width, x.height, x.at, x.from }) else print("the screen shows no picture from it\n", .{});
     const h = handed orelse {
         print("the boot loader handed over no screen\n", .{});
-        return;
+        return m;
     };
     print("the boot loader handed over {d}x{d}, {d} bytes a line, at 0x{x}\n", .{ h.width, h.height, h.pitch, h.address });
     // Without the size of BAR 0: no more than the memory.
     const at = h.in(io.memory_at, if (io.memory_len == 0) size else io.memory_len) orelse {
         print("that is not in this card's BAR 0\n", .{});
-        return;
+        return m;
     };
     try state.shows(screen, at);
     print("that is the same place\n", .{});
+    return m;
+}
+
+/// The ACPI table with the card's BIOS, if there is one.
+var vfct: ?[]const u8 = null;
+
+/// Not on the stack, which it would fill.
+var notes_room: [vbios.notes_len]u8 align(4) = undefined;
+
+/// Step 4. All that can be found out without writing to the card comes first.
+fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !void {
+    // The firmware is for one kind of card. Linux too chooses it by this part's version.
+    const mp0 = discovery.find(parts, state.mp0) orelse return error.NoSecurityProcessor;
+    if (!std.mem.eql(u8, &mp0.version, &.{ 11, 0, 13 })) return error.NoFirmwareForIt;
+    const numbers = try psp.numbers(parts);
+    var room: [firmware.max_pieces]firmware.Piece = undefined;
+    const handover: psp.Pieces = if (options.pretend == .no) found: {
+        const f = try firmware.parse(.sos, @embedFile("sos"), &room);
+        print("AMD's firmware, version 0x{x}\n", .{f.version});
+        break :found .{
+            .kdb = f.find(.kdb) orelse return error.Missing,
+            .spl = f.find(.spl) orelse return error.Missing,
+            .sys = f.find(.sys) orelse return error.Missing,
+            .sos = f.find(.sos) orelse return error.Missing,
+            .toc = f.find(.toc) orelse return error.Missing,
+        };
+    } else .{ .kdb = "none", .spl = "of", .sys = "it", .sos = "is", .toc = "AMD's" };
+    var needs: vbios.Needs = if (options.pretend == .no)
+        try vbios.needs(try vbios.find(vfct orelse return error.NoVfct, io.card))
+    else
+        .{ .training = options.pretend == .train, .reserved = 3 << 20 };
+    if (needs.training) {
+        const notes = io.memory(size - vbios.notes_from_end, vbios.notes_len) orelse return error.NotInBar0;
+        const words: *[notes_room.len / 4]u32 = @ptrCast(&notes_room);
+        for (words, 0..) |*w, i| w.* = notes[i];
+        print("the card's notes begin {x:0>8} {x:0>8}\n", .{ words[0], words[1] });
+        if (try vbios.forbidsTraining(&notes_room)) needs.training = false;
+    }
+    print("its BIOS keeps {d} KiB; the memory is {s}to be trained\n", .{ needs.reserved >> 10, if (needs.training) "" else "not " });
+    const plan: psp.Plan = try .of(size, needs, psp.Plan.usual_trampled);
+    const saved: []align(32) u8 = if (plan.training == null) &.{} else try ram(io.dev.vspace, plan.trampled);
+
+    try io.open(card.register.len);
+    var r: psp.Report = .{};
+    const result = psp.start(io, &numbers, plan, m, handover, saved, &r);
+    // For the photo, whatever happened.
+    print("last: {s}; trained: ", .{r.stage});
+    if (r.trained) |ms| print("{d} ms\n", .{ms}) else print("no\n", .{});
+    print("pieces taken: {d} of 4; the boot loader said {x:0>8} {x:0>8} {x:0>8} {x:0>8}\n", .{ r.taken, r.said[0], r.said[1], r.said[2], r.said[3] });
+    print("alive {x:0>8}, ring {x:0>8}, fence {x}, status {x:0>8}, fault {x:0>8}\n", .{ r.alive, r.ring, r.fence, r.status, r.fault });
+    print("before anything else uses the card, switch the machine off: a restart may not reset it\n", .{});
+    try result;
+    print("the security processor runs, and wants 0x{x} bytes\n", .{r.wants});
+    print("ZEL4-AMDGPU-STARTED-OK\n", .{});
+}
+
+/// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.
+fn ram(vspace: *mem.VSpace, len: usize) ![]align(32) u8 {
+    const base = 0x5000_0000_0000;
+    const large = 2 << 20;
+    for (0..len / large) |i| {
+        const frame = try vspace.objects.alloc(t.seL4_X86_LargePageObject, 0);
+        try vspace.map(.from(frame), base + large * i, t.seL4_AllRights, t.seL4_X86_Default_VMAttributes);
+    }
+    const p: [*]align(32) u8 = @ptrFromInt(base);
+    return p[0..len];
 }
 
 fn run(bi: *const t.seL4_BootInfo) !usize {
@@ -290,6 +390,10 @@ fn run(bi: *const t.seL4_BootInfo) !usize {
     objects.untypeds = entries[0..n];
 
     const tables: acpi.Tables(AcpiMapper) = try .init(.{ .dev = &dev }, extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp);
+    if (options.start and options.pretend == .no) vfct = tables.find("VFCT") catch |e| bad: {
+        print("the table with the card's BIOS: error.{s}\n", .{@errorName(e)});
+        break :bad null;
+    };
     const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
     const window = for (0..mcfg.count()) |i| {
         const e = try mcfg.get(i);

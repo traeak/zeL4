@@ -25,6 +25,7 @@ const pci = @import("pci");
 const card = @import("card.zig");
 const discovery = @import("discovery.zig");
 const pretend = @import("pretend.zig");
+const state = @import("state.zig");
 const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -196,10 +197,10 @@ fn identify(card_io: Io) !void {
     var io = card_io;
     print("registers at 0x{x}, memory at 0x{x}, BAR 0 of ", .{ io.registers_at, io.memory_at });
     if (io.memory_len == 0) print("unknown size\n", .{}) else print("{d} MiB\n", .{io.memory_len >> 20});
-    const state: card.State = .read(&io);
-    print("ready 0x{x} after {d} ms, memory {d} MiB, scratch 0x{x} 0x{x} 0x{x}\n", .{ state.ready, state.waited, state.memory_size, state.scratch[0], state.scratch[1], state.scratch[2] });
-    if (state.ready & 1 << 31 == 0) print("its firmware is not done; going on\n", .{});
-    const found = try card.readTable(&io, state, &table_room);
+    const state_of: card.State = .read(&io);
+    print("ready 0x{x} after {d} ms, memory {d} MiB, scratch 0x{x} 0x{x} 0x{x}\n", .{ state_of.ready, state_of.waited, state_of.memory_size, state_of.scratch[0], state_of.scratch[1], state_of.scratch[2] });
+    if (state_of.ready & 1 << 31 == 0) print("its firmware is not done; going on\n", .{});
+    const found = try card.readTable(&io, state_of, &table_room);
     if (io.not_mapped) |e| print("BAR 0 can't be mapped: error.{s}\n", .{@errorName(e)});
     var room: [128]discovery.Part = undefined;
     const parts = discovery.parse(found.bytes, &room) catch |e| {
@@ -218,7 +219,7 @@ fn identify(card_io: Io) !void {
         print("{s}\n", .{std.mem.trimEnd(u8, w.buffered(), "\n")});
     }
     for (parts) |p| if (p.harvested) print("marked as not there: {d} {d}\n", .{ p.id, p.instance });
-    print("memory: {d} MiB, BAR 0: {d} MiB\n", .{ state.memory_size, io.memory_len >> 20 });
+    print("memory: {d} MiB, BAR 0: {d} MiB\n", .{ state_of.memory_size, io.memory_len >> 20 });
     print("the table: at 0x{x}, {s} place, read {s}\n", .{
         found.at,
         if (found.usual) "the usual" else "another",
@@ -227,6 +228,42 @@ fn identify(card_io: Io) !void {
     const gc = discovery.find(parts, discovery.gc) orelse return error.NoGraphics;
     print("graphics {d}.{d}.{d}; {d} parts, digest 0x{x:0>8}\n", .{ gc.version[0], gc.version[1], gc.version[2], parts.len, discovery.digest(parts) });
     if (gc.version[0] != 10 or gc.version[1] != 3) return error.NotRdna2;
+    return look(&io, parts, @as(u64, state_of.memory_size) << 20);
+}
+
+/// The screen that the boot loader handed over, if there is one.
+var handed: ?state.Handed = null;
+
+/// Step 3: what state the card is in. Every value is printed before anything is made of it.
+fn look(io: *Io, parts: []const discovery.Part, size: u64) !void {
+    const s: state.State = try .read(io, parts);
+    // Five to a line.
+    const names = comptime std.enums.values(state.Name);
+    for (names, 0..) |n, i| {
+        rt.print(" {s} {x:0>8}", .{ @tagName(n), s.values.get(n) });
+        if (i % 5 == 4 or i + 1 == names.len) print("\n", .{});
+    }
+    print("security processor, after {d} ms: {s}\n", .{ s.waited, switch (s.psp()) {
+        .waits => "its boot loader waits",
+        .runs => "its system runs already",
+        .silent => "neither its boot loader nor its system answers",
+    } });
+    const m = try s.memory(size);
+    print("the memory is at 0x{x} to 0x{x} in the card's addresses\n", .{ m.base, m.end });
+    const screen = try s.screen(m, size);
+    if (screen) |x| print("the screen shows {d}x{d} from 0x{x} on in it (fetched by {d})\n", .{ x.width, x.height, x.at, x.from }) else print("the screen shows no picture from it\n", .{});
+    const h = handed orelse {
+        print("the boot loader handed over no screen\n", .{});
+        return;
+    };
+    print("the boot loader handed over {d}x{d}, {d} bytes a line, at 0x{x}\n", .{ h.width, h.height, h.pitch, h.address });
+    // Without the size of BAR 0: no more than the memory.
+    const at = h.in(io.memory_at, if (io.memory_len == 0) size else io.memory_len) orelse {
+        print("that is not in this card's BAR 0\n", .{});
+        return;
+    };
+    try state.shows(screen, at);
+    print("that is the same place\n", .{});
 }
 
 fn run(bi: *const t.seL4_BootInfo) !usize {
@@ -298,6 +335,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     const mhz: u64 = if (extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ)) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
     second = mhz * 1_000_000;
     print("ZEL4-AMDGPU-BEGIN\n", .{});
+    if (extra(bi, t.SEL4_BOOTINFO_HEADER_X86_FRAMEBUFFER)) |b| handed = .of(b);
     const cards = run(bi) catch |e| blk: {
         fail("error.{s}", .{@errorName(e)});
         break :blk 0;

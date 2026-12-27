@@ -1012,7 +1012,7 @@ pub fn build(b: *std.Build) void {
             .{ "smp", smp.amdgpu, ref_smp_kernel32, kernel_smp32, &.{ "-smp", "4" }, &.{ "cards: 0, others of AMD's: 0", ok } },
             .{ "iommu", iommu.amdgpu, ref_iommu_kernel32, kernel_iommu32, &.{ "-device", "intel-iommu,intremap=off" }, &.{ "cards: 0, others of AMD's: 0", ok } },
             .{ "other", up.amdgpu, ref_kernel32, kernel32, &.{ "-vga", "none", "-device", "ati-vga" }, &.{ "cards: 0, others of AMD's: 1", ok } },
-            .{ "direct", up.amdgpu_direct, ref_kernel32, kernel32, &.{}, &.{ "MP1 0, 11.0.13, at 16000 dc0000 e00000 e40000 243fc00", "DAZ 0, 127.127.63, at 4c0000 2404800", "34 parts, digest 0x7a93afd3", "ZEL4-AMDGPU-CARD-OK", ok } },
+            .{ "direct", up.amdgpu_direct, ref_kernel32, kernel32, &.{}, &.{ "MP1 0, 11.0.13, at 16000 dc0000 e00000 e40000 243fc00", "DAZ 0, 127.127.63, at 4c0000 2404800", "34 parts, digest 0x7a93afd3", "its boot loader waits", "the memory is at 0x8000000000 to 0x8002000000", "the screen shows 1024x768 from 0x100000 on", "ZEL4-AMDGPU-CARD-OK", ok } },
             .{ "index", up.amdgpu_index, ref_kernel32, kernel32, &.{}, &.{ "writing to the card", "FAIL: error.BadSignature", "ZEL4-AMDGPU-END failures=1" } },
         }) |c| for (cpus) |cpu| {
             var logs: [2]std.Build.LazyPath = undefined;

@@ -5,12 +5,14 @@
 pub const card = @import("card.zig");
 pub const discovery = @import("discovery.zig");
 pub const firmware = @import("firmware.zig");
+pub const state = @import("state.zig");
 pub const pretend = @import("pretend.zig");
 
 test {
     _ = card;
     _ = discovery;
     _ = firmware;
+    _ = state;
 }
 
 test "the file that stands in for a card" {

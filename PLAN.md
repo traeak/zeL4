@@ -3956,7 +3956,7 @@ Steps, each with its own commit:
    around it. *Check: as in step 4, and the copy on the machine.* If starting the
    engines turns out too much for one step, it is split and the copy comes in a sixth.
 
-*Status: steps 1 and 2 written (2026-12-26); step 1's check on the machine is open.*
+*Status: steps 1 to 3 written (2026-12-26); the checks of steps 1 and 3 on the machine are open.*
 
 - Step 1: `user/amdgpu` finds the card, reads its table and lists its parts; `tools/amd-parts`
   (`zig build amd-parts`) lists them as Linux has them, in the same lines, and both print a
@@ -4019,6 +4019,30 @@ Steps, each with its own commit:
   - Planted, 21 bugs in the reader, 19 caught by the host tests (two after a test was added). The
     others change nothing: an offset that wraps round ends in the header, where it is refused
     as well, and no file can have more pieces than there is room for.
+- Step 3: `user/amdgpu/state.zig` reads 21 registers and says what they mean; `main.zig` prints them
+  all first, five to a line, then the meaning, after what step 1 prints. It writes nothing.
+  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to say that the security
+    processor's boot loader waits, where the card's memory is in the card's addresses, and
+    that the screen shows the place the boot loader handed over ("that is the same place"), and
+    end with `ZEL4-AMDGPU-CARD-OK`. That the register numbers are right only this shows. Steps 4 and 5
+    rely on all of it.
+  - **The security processor:** `waits` (bit 31 of one register, and no error from the last
+    command), `runs` (another is not 0: a driver was here since the last reset, as after Linux
+    and a warm restart), or `silent`, after two seconds. Each is an answer and none a failure
+    here; step 4 needs `waits`. On `runs`, Linux resets the card first.
+  - **The memory:** the graphics engine and the others have to agree on where it is, and it has to
+    have at least the size that step 1 read. What the display has is printed only.
+  - **The screen:** the card's two units that fetch pictures are looked at in turn; the first that is
+    on, with a size, counts. The place is compared with the framebuffer in the bootinfo, if that is in
+    this card's BAR 0. The length of a line and the size are printed and not compared.
+  - Where the registers are comes from the card's table: a part and one of its bases. A register
+    that would lie outside of what is mapped is refused.
+  - **In QEMU** the stand-in for a card holds the values of one just started (made up, not seen on a
+    card), so both kernels print the same lines there; no screen is handed over in those runs. The
+    comparison with it has host tests only.
+  - Planted, 23 bugs, all caught by the host tests (one after a test was corrected).
+  - Not tested: a real card; Navi 22, whose display has more of those units than two; a card whose
+    screen is not the first one's.
 
 Decisions to confirm; until then as proposed:
 

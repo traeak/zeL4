@@ -7,6 +7,7 @@
 const std = @import("std");
 const card = @import("card.zig");
 const discovery = @import("discovery.zig");
+const state = @import("state.zig");
 
 pub const memory_at = 32 << 20;
 pub const memory_len = 32 << 20;
@@ -18,6 +19,9 @@ pub fn fill(file: []u8) void {
     put(file, 4 * card.register.memory_size, memory_len >> 20);
     const table: discovery.Made = .init(&discovery.navi24);
     @memcpy(file[len - discovery.from_end ..][0..table.bytes.len], &table.bytes);
+    var room: [64]discovery.Part = undefined;
+    const parts = discovery.parse(&table.bytes, &room) catch unreachable;
+    for (std.enums.values(state.Name)) |n| put(file, 4 * @as(usize, state.number(parts, n) catch unreachable), state.example(n, memory_len >> 20));
 }
 
 fn put(file: []u8, at: usize, v: u32) void {

@@ -123,6 +123,19 @@ pub fn build(b: *std.Build) void {
     amd_parts.has_side_effects = true;
     amd_parts.stdio = .inherit;
     b.step("amd-parts", "Not a check: list the parts of this machine's AMD cards as Linux has them, to compare user/amdgpu's list on a real machine with (M18)").dependOn(&amd_parts.step);
+    // AMD's firmware for the card, fetched, and taken apart (M18).
+    const amd_firmware_fetch = b.addSystemCommand(&.{ "sh", "tools/ref/amd-firmware.sh", ".ref/amd-firmware" });
+    amd_firmware_fetch.has_side_effects = true;
+    const amd_firmware = b.addRunArtifact(b.addExecutable(.{ .name = "amd-firmware", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/amd-firmware/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "amdgpu", .module = amd_parts_mod.import_table.get("amdgpu").? }},
+    }) }));
+    amd_firmware.addArg(".ref/amd-firmware");
+    amd_firmware.has_side_effects = true;
+    amd_firmware.step.dependOn(&amd_firmware_fetch.step);
+    b.step("test-amd-firmware", "AMD's firmware for the card of user/amdgpu, fetched into .ref/amd-firmware on first use, is taken apart as expected (M18)").dependOn(&amd_firmware.step);
     // And whether QEMU's screens show what it drew.
     const shown_check_mod = b.createModule(.{
         .root_source_file = b.path("tools/shown-check/main.zig"),

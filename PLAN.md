@@ -3956,7 +3956,7 @@ Steps, each with its own commit:
    around it. *Check: as in step 4, and the copy on the machine.* If starting the
    engines turns out too much for one step, it is split and the copy comes in a sixth.
 
-*Status: step 1 written (2026-12-26); its check on the machine is open.*
+*Status: steps 1 and 2 written (2026-12-26); step 1's check on the machine is open.*
 
 - Step 1: `user/amdgpu` finds the card, reads its table and lists its parts; `tools/amd-parts`
   (`zig build amd-parts`) lists them as Linux has them, in the same lines, and both print a
@@ -3994,6 +3994,31 @@ Steps, each with its own commit:
     no displays are passed over, as QEMU has none; they would be listed as another card.
   - Not tested: a real card, and of Navi 22, which the driver accepts too, nothing was seen; a table of a version from 2 on, but for host tests; two cards;
     and a card that is not at bus addresses the firmware set.
+- Step 2: `tools/ref/amd-firmware.sh` fetches the card's twelve files and their licence into
+  `.ref/amd-firmware`, and `user/amdgpu/firmware.zig` takes them apart into the pieces that Linux
+  hands to the card one by one. It needs no memory of its own, so that the driver can use it as it
+  is. `zig build test-amd-firmware` does both and compares versions, places and lengths.
+  Nothing of the driver uses it yet, and nothing of it needs step 1's check.
+  - **The version** is `linux-firmware` 20260810, the one `weak-agent` has installed. The four files
+    first fetched to try it, and then all twelve and the licence, are byte for byte those of that
+    machine, and the versions in them are those Linux reports there (`fw_version`, all of
+    them). Two servers have it; a sum for each file says that it is the right one.
+  - **The licence** (AMD's, `LICENSE.amdgpu`) lets anyone copy the files, as they are, if its text goes
+    along. It forbids taking the programs in them apart, and has a notice on export
+    laws. So: the files may be on the stick, with the licence beside them, and are not in this
+    repository; only their headers, whose form Linux publishes, are read, and the tests' files
+    are made up.
+  - The header has a field `crc32`. It is the usual CRC of the payload in `vcn` alone; what it is
+    in the others was not found, and Linux doesn't look at it. The sums above take its place.
+  - Refused, where Linux looks only at a file's length: forms of the header not known here, and
+    pieces that are not between the header and the file's end. Known are the forms this card's files
+    have, and the older ones of `rlc`. Navi 22's files were not tried.
+  - Read but perhaps never handed over: `dmcub` (the display), `vcn` (video), and `ta`'s `hdcp`, `dtm` and `rap`.
+    The tables behind `smc`'s payload are left out: Linux uses them only if the board's own
+    firmware names one, which steps 4 and 5 have to look at.
+  - Planted, 21 bugs in the reader, 19 caught by the host tests (two after a test was added). The
+    others change nothing: an offset that wraps round ends in the header, where it is refused
+    as well, and no file can have more pieces than there is room for.
 
 Decisions to confirm; until then as proposed:
 

@@ -47,7 +47,8 @@ tools/venus-check             checks that a virglrenderer library has what M16 n
 tools/gpu-check               compares the GPUs user/vulkan lists with the host's, in /sys/class/drm (test-venus)
 tools/amd-parts               lists the parts of the host's AMD cards from /sys, as user/amdgpu prints them (amd-parts), and writes what stands in for a card (test-amdgpu)
 tools/shown-check             compares QEMU's screens, read through VNC, with the triangles user/vulkan read back (test-venus), and with that of user/nographicsapi (test-nographicsapi)
-tools/ref                     reference kernel and sel4test fetch and build scripts, and virglrenderer's (QEMU's renderer, with Venus);
+tools/amd-firmware            takes AMD's firmware files apart with user/amdgpu's reader and compares what it finds (test-amd-firmware)
+tools/ref                     reference kernel and sel4test fetch and build scripts, virglrenderer's (QEMU's renderer, with Venus), and the one that fetches AMD's firmware;
                               patches/ for the patched reference (GPL-2.0-only),
                               fb-patches/ for its framebuffer console variant (GPL-2.0-only),
                               sel4test-patches/ for the patched sel4test (BSD-2-Clause)
@@ -89,6 +90,7 @@ user/                         root tasks: stub, bidump, tests (and races, regs, 
 | `zig build test-gpu` | M15: `user/gpu` shows a picture on QEMU's `virtio-gpu`, which `tools/screen-check` compares with a screenshot, pixel for pixel; both kernels print the same, in the configurations and on the CPU models of `test-disk`; and its terminal's text, read back from the screenshot |
 | `zig build test-amdgpu` | M18: `user/amdgpu` finds no card in QEMU, leaves another one of AMD's alone, and reads shared memory that stands in for a card: both kernels print the same, in each configuration, four CPU models. What it does with a real card only the USB stick shows ("zeL4 SKIM: amdgpu"; PLAN.md, M18) |
 | `zig build amd-parts` | not a check: the parts of this machine's AMD cards as Linux lists them, with the digest that `user/amdgpu` has to print there |
+| `zig build test-amd-firmware` | M18: AMD's firmware files for the card of `user/amdgpu` (fetched into `.ref/amd-firmware` on first use; under AMD's licence, never in this repository) are taken apart as expected |
 | `zig build test-venus` | M16 and M17, not one of the steps every change has to pass, only changes to what it tests: whether QEMU's renderer, built with Venus into `.ref/virglrenderer` (fetched on first use), can do what M16 needs, and `user/vulkan` gets answers from the host's GPU driver through it, lists the GPUs the host has (`tools/gpu-check`), and has one write memory that it sees too, by a command and by a program for the GPU, and draw triangles, whose pixels it checks and which it shows on two screens, copied and straight from the GPU's memory (`tools/shown-check`; the second is required with an AMD GPU only): both kernels print the same, on the plain, SMP and SKIM configurations, one CPU model; it needs a GPU with a Vulkan driver |
 | `zig build test-nographicsapi` | M17, not one of the steps every change has to pass, only changes to what it tests: the triangle example of `zig-nographicsapi`, whose backend here is `user/nographicsapi`, on the host's GPU: each frame has to be the picture, and QEMU's screen to show the last one (`tools/shown-check`); both kernels print the same, on the configurations of `test-venus`. It needs what `test-venus` does, the library beside this repository (`-Dnographicsapi=`; none of its files are in this one), and `slangc` for its shaders |
 | `zig build test-shaders` | M17, not one of the steps every change has to pass, only changes to `user/vulkan`'s programs for the GPU: the compiled ones in the repository (`.spv`) are what `slangc` (2026.20) makes of their sources (`.slang`) |
@@ -139,8 +141,9 @@ demand.
   Spleen's, BSD-2-Clause); `tools/ref/sel4test-patches/` (patches to sel4test and
   its libraries) is BSD-2-Clause, as they are. `user/nographicsapi/main.zig` and
   `vulkan.zig` have parts that follow `zig-nographicsapi` (MIT), with its notice.
-  `user/amdgpu/discovery.zig` and `card.zig` follow Linux's `amdgpu` driver (MIT), with
-  AMD's notice; look at each file's licence before using more of it.
+  `user/amdgpu/discovery.zig`, `card.zig` and `firmware.zig` follow Linux's `amdgpu` driver (MIT), with
+  AMD's notice; look at each file's licence before using more of it. AMD's firmware may be copied
+  as it is and with its licence only, and not taken apart: none of it in this repository.
   Don't derive BSD code from GPL code.
 - **SMP** is a second configuration (`-smp` names; four nodes). Code only it
   uses sits behind `config.enable_smp_support`; the files in `kernel.zig`'s

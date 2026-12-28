@@ -3956,8 +3956,8 @@ Steps, each with its own commit:
    around it. *Check: as in step 4, and the copy on the machine.* If starting the
    engines turns out too much for one step, it is split and the copy comes in a sixth.
 
-*Status: steps 1 to 3 done (written 2026-12-26, on the machine 2026-12-27); step 4 written (2026-12-27), its check on
-the machine is open.*
+*Status: steps 1 to 3 done (written 2026-12-26, on the machine 2026-12-27); step 4 done, without the memory's training
+(2026-12-27).*
 
 - **On the machine** (2026-12-27, the stick with step 3's files, `weak-agent`, a Ryzen 5 3600, SKIM-window kernels): all
   eleven entries passed. `amdgpu` gave `34 parts, digest 0x7a93afd3`, the list Linux has; the table was read
@@ -4056,11 +4056,12 @@ the machine is open.*
 - Step 4: `user/amdgpu/psp.zig` starts the security processor, and `user/amdgpu/vbios.zig` reads what the card's BIOS
   says about its memory. Only the stick's `amdgpu` does it (`start` in `build.zig`), with AMD's
   `beige_goby_sos.bin` in it, unchanged; `zig build` alone and the other images do without the file.
-  - **Open: the machine.** From the stick, "zeL4 SKIM: amdgpu" has to end with four pieces taken, "the security
-    processor runs, and wants 0xa00000 bytes" (what Linux is told there), and `ZEL4-AMDGPU-STARTED-OK`. Nothing else
-    shows that it works. Step 5 relies on it. It has to be a cold start: after Linux and a warm restart the
-    system runs already, and then nothing is written. Afterwards the machine is to be switched off, before
-    Linux uses the card.
+  - **On the machine** (2026-12-27, from the stick, by photos): four pieces taken, each after 3 ms, the last after 27 ms;
+    the ring after 20 ms; "the security processor runs, and wants 0xa00000 bytes" (what Linux is told there), no fault, and
+    `ZEL4-AMDGPU-STARTED-OK`; the picture stays. That was a trial image that leaves out the training below, as the driver
+    does since. With the training the screen went dark in each of three cold starts and did not come back.
+  - It has to be a cold start: after Linux and a warm restart the system runs already, and then nothing is
+    written. Afterwards the machine is to be switched off, before Linux uses the card.
   - **The order:** the hub to the card's memory is set as Linux does (no page tables); the memory for the firmware is
     tried, with a pattern; the memory is trained; the pieces `kdb`, `spl`, `sys` and `sos` are handed over, each by a
     zeroed MiB in the middle of the card's memory; the ring is made; and one command, Linux's first too, asks
@@ -4068,7 +4069,13 @@ the machine is open.*
   - **The training** was not in the plan. The card's BIOS trains the memory in a first stage and leaves the second
     to the driver (a bit in its `firmwareinfo`); Linux does it on this card at every cold start. It overwrites the first
     32 MiB, where the screen is, so these are kept in the machine's memory and put back, also if no answer comes, and
-    nothing is printed meanwhile. The picture may break for some seconds.
+    nothing is printed meanwhile.
+  - **The training is left out on a real card.** The last line seen is the one just before it; whether it was answered, or
+    the program went on, is not known, as that machine has no serial port. Stopping the units that fetch the picture
+    before it, and starting them after it, did not help (the monitor then had no signal). Linux sets the
+    display up anew later, which this driver does not do. The code stays, for the stand-in in QEMU and the host tests.
+    What may need the training is a faster memory clock, so the driver must not ask for one: to keep in mind in
+    step 5, which loads the firmware that sets the clocks.
   - **The BIOS** comes from the ACPI table `VFCT`, as in Linux on that machine. Without it, or with a form not known
     here, nothing is started. The reader was tried on the machine's own table, which is not in this repository: training
     needed, 3 MiB kept by the firmware, the training's place 0xfec00000.
@@ -4085,7 +4092,8 @@ the machine is open.*
     comes, the limit is printed, not what was waited.
   - Another kind of card, such as Navi 22, needs another file: it is refused by its security processor's version (it
     has to be 11.0.13) before anything is written.
-  - Not tested: a real card; that refusal, as the stand-in has the right version; a card whose BIOS wants no training, but for host tests.
+  - Not tested: the training on a real card, but for what is said above; that refusal, as the stand-in has the right version; a card whose BIOS wants no training, but for host tests; that the training
+    is left out, as QEMU has no real card; and this very build on the card, as what ran there was the trial image.
 
 Decisions to confirm; until then as proposed:
 
@@ -4099,7 +4107,8 @@ Decisions to confirm; until then as proposed:
 - **The stick's menu** gets one more entry at the top level, for `user/amdgpu`, with the kernel
   of the others (SKIM window, one core).
 - **A screen that goes dark:** if starting the firmware disturbs the picture, nothing can be
-  read. *Proposed: find out in step 4; a serial port on that machine would settle it.*
+  read. *Found out in step 4: the firmware does not, the memory's training does, so that is left out. The
+  machine has no serial port.*
 
 What to find out in the steps: how large BAR 0 is at boot (4096 MiB, seen 2026-12-27); whether the picture survives the
 firmware; whether the copy engine needs the page tables (GART) if all is in the card's memory;

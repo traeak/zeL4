@@ -337,6 +337,12 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
         if (try vbios.forbidsTraining(&notes_room)) needs.training = false;
     }
     print("its BIOS keeps {d} KiB; the memory is {s}to be trained\n", .{ needs.reserved >> 10, if (needs.training) "" else "not " });
+    // On the card of `weak-agent` the picture does not come back after it (PLAN.md, M18), and the
+    // security processor starts without it.
+    if (needs.training and options.pretend != .train) {
+        print("that is left out: it takes the picture away\n", .{});
+        needs.training = false;
+    }
     const plan: psp.Plan = try .of(size, needs, psp.Plan.usual_trampled);
     const saved: []align(32) u8 = if (plan.training == null) &.{} else try ram(io.dev.vspace, plan.trampled);
 

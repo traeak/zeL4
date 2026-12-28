@@ -32,7 +32,8 @@
 //
 // Differences from Linux: the firmware is handed over in the card's own memory, where Linux
 // by default has the card fetch it from the machine's (it can do it this way too). So what
-// was written has to be flushed first, and no page tables are needed.
+// was written has to be flushed first, and no page tables are needed. And the memory's second
+// training is here, but no real card is given it: see main.zig.
 //
 // Everything reaches the card through an Io, a type with
 //     fn read(self, register: u32) u32

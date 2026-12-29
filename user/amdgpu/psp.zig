@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause AND MIT
 //
-// M18 step 4: starting the card's security processor. Its boot loader is given AMD's
-// firmware, piece by piece, by way of the card's memory; then its system runs, takes commands
-// from a ring, and is asked one thing that changes nothing.
+// M18 steps 4 and 5: starting the card's security processor, and by it the card's engines. Its
+// boot loader is given AMD's firmware, piece by piece, by way of the card's memory; then its
+// system runs, takes commands from a ring, and says how much memory it wants for itself. It
+// gets that, and by one command each the firmware of the power controller and the engines;
+// the last command has the engines take theirs.
 //
 // The registers, what is written to them, and the order follow Linux's amdgpu driver, v7.3
-// (drivers/gpu/drm/amd/amdgpu: psp_v11_0.c, amdgpu_psp.c, psp_gfx_if.h, mmhub_v2_0.c,
-// hdp_v5_0.c, amdgpu_hdp.c, nbio_v2_3.c and amdgpu_ttm.c; include/asic_reg: mp_11_0,
-// mmhub_2_0_0, hdp_5_0_0 and nbio_2_3), which has this licence (MIT):
+// (drivers/gpu/drm/amd/amdgpu: psp_v11_0.c, amdgpu_psp.c, psp_gfx_if.h, amdgpu_ucode.h,
+// mmhub_v2_0.c, gfxhub_v2_1.c, gfx_v10_0.c, hdp_v5_0.c, amdgpu_hdp.c, nbio_v2_3.c and
+// amdgpu_ttm.c; include/asic_reg: mp_11_0, mmhub_2_0_0, gc_10_3_0, hdp_5_0_0 and nbio_2_3), which has this licence (MIT):
 //
 // Copyright 2016, 2017, 2018, 2019, 2020, 2023 Advanced Micro Devices, Inc.
 // Copyright 2009 Jerome Glisse.
@@ -47,6 +49,7 @@
 const std = @import("std");
 const card = @import("card.zig");
 const discovery = @import("discovery.zig");
+const firmware = @import("firmware.zig");
 const state = @import("state.zig");
 const vbios = @import("vbios.zig");
 
@@ -73,6 +76,19 @@ const Name = enum {
     system_last,
     tlb,
     fault,
+    /// The same of the hub by which the engines reach it; and where that memory is in the
+    /// machine's own addresses, in pieces of 16 MiB.
+    gc_agp_base,
+    gc_agp_first,
+    gc_agp_last,
+    gc_system_first,
+    gc_system_last,
+    gc_tlb,
+    gc_fault,
+    gc_offset,
+    /// Not 0: the graphics engine is busy. And bit 31: the engines have their firmware.
+    cp_busy,
+    booted,
     /// The way from BAR 0 to the card's memory: written, what was written before is there;
     /// written, what is read after is fresh.
     flush,
@@ -100,6 +116,16 @@ const registers = std.EnumArray(Name, state.Register).init(.{
     .system_last = .{ .part = state.mmhub, .base = 0, .number = 0x872 },
     .tlb = .{ .part = state.mmhub, .base = 0, .number = 0x873 },
     .fault = .{ .part = state.mmhub, .base = 0, .number = 0x68c },
+    .gc_agp_base = .{ .part = discovery.gc, .base = 0, .number = 0x1700 },
+    .gc_agp_first = .{ .part = discovery.gc, .base = 0, .number = 0x16ff },
+    .gc_agp_last = .{ .part = discovery.gc, .base = 0, .number = 0x16fe },
+    .gc_system_first = .{ .part = discovery.gc, .base = 0, .number = 0x1701 },
+    .gc_system_last = .{ .part = discovery.gc, .base = 0, .number = 0x1702 },
+    .gc_tlb = .{ .part = discovery.gc, .base = 0, .number = 0x1703 },
+    .gc_fault = .{ .part = discovery.gc, .base = 0, .number = 0x15c8 },
+    .gc_offset = .{ .part = discovery.gc, .base = 0, .number = 0x16e7 },
+    .cp_busy = .{ .part = discovery.gc, .base = 0, .number = 0xf40 },
+    .booted = .{ .part = discovery.gc, .base = 1, .number = 0x4e8d },
     .flush = .{ .part = nbif, .base = 2, .number = 0xf7 },
     .invalidate = .{ .part = hdp, .base = 0, .number = 0xd1 },
     .hdp = .{ .part = hdp, .base = 0, .number = 0xd3 },
@@ -120,8 +146,36 @@ pub const Pieces = struct {
     spl: []const u8,
     sys: []const u8,
     sos: []const u8,
-    /// Not started: what the one command is about.
+    /// Not started: what the first command is about.
     toc: []const u8,
+    /// The power controller's.
+    smc: []const u8,
+    /// The engines', as in `engines`.
+    engines: []const []const u8,
+};
+
+pub const Engine = struct { file: firmware.Kind, name: firmware.Name, type: u32 };
+
+const type_smc = 18;
+
+/// What the engines need, by the security processor's number for it, in Linux's order. Not here:
+/// the tables of `mec` and `mec2`, which Linux leaves out too for this card; and what is for
+/// video and the display's processor.
+pub const engines = [_]Engine{
+    .{ .file = .sdma, .name = .sdma, .type = 9 },
+    .{ .file = .ce, .name = .ce, .type = 3 },
+    .{ .file = .pfp, .name = .pfp, .type = 2 },
+    .{ .file = .me, .name = .me, .type = 1 },
+    .{ .file = .mec, .name = .mec, .type = 4 },
+    .{ .file = .mec2, .name = .mec2, .type = 4 },
+    .{ .file = .rlc, .name = .tap_delays, .type = 27 },
+    .{ .file = .rlc, .name = .tap_delays_se0, .type = 28 },
+    .{ .file = .rlc, .name = .rlc_list_cntl, .type = 22 },
+    .{ .file = .rlc, .name = .rlc_list_gpm, .type = 20 },
+    .{ .file = .rlc, .name = .rlc_list_srm, .type = 21 },
+    .{ .file = .rlc, .name = .rlc_iram, .type = 26 },
+    .{ .file = .rlc, .name = .rlc_dram, .type = 48 },
+    .{ .file = .rlc, .name = .rlc, .type = 8 },
 };
 
 const Command = enum(u32) {
@@ -130,6 +184,14 @@ const Command = enum(u32) {
     sys = 0x10000,
     sos = 0x20000,
     train = 0x100000,
+};
+
+/// By the ring.
+const Request = enum(u32) {
+    protect = 0x5,
+    load = 0x6,
+    contents = 0x20,
+    start_engines = 0x21,
 };
 
 /// Where things are in the card's memory, from its start.
@@ -144,19 +206,27 @@ pub const Plan = struct {
     training: ?u64,
     /// The training's own mark, from which one sees that it was done.
     mark: u64,
+    /// For the security processor's system alone, once it is given it; it ends before `top`.
+    protected: u64,
+    top: u64,
 
     pub const work_len = 2 * mib;
     pub const usual_trampled = 32 * mib;
+    pub const usual_tail = 32 * mib;
 
-    /// `size` is the memory's.
-    pub fn of(size: u64, n: vbios.Needs, trampled: usize) error{NoRoom}!Plan {
+    /// `size` is the memory's. `tail`: how far before its end the protected part starts. The usual
+    /// one gives the place that Linux takes on the card of `weak-agent`.
+    pub fn of(size: u64, n: vbios.Needs, trampled: usize, tail: usize) error{NoRoom}!Plan {
         // Linux keeps at least this for the firmware.
         const reserved = @max(n.reserved, 64 << 10);
         const work = size / 2 & ~@as(u64, mib - 1);
         if (work < trampled or size < reserved + 2 * mib) return error.NoRoom;
         const training = std.mem.alignForward(u64, size - reserved - mib, mib);
         if (training < work + work_len or size < training + 0x1000 + reserved) return error.NoRoom;
-        return .{ .size = size, .trampled = trampled, .work = work, .training = if (n.training) training else null, .mark = size - 0x8000 };
+        if (size < tail) return error.NoRoom;
+        const protected = (size - tail) & ~@as(u64, mib - 1);
+        if (protected < work + work_len or training <= protected) return error.NoRoom;
+        return .{ .size = size, .trampled = trampled, .work = work, .training = if (n.training) training else null, .mark = size - 0x8000, .protected = protected, .top = training };
     }
 };
 
@@ -174,6 +244,10 @@ pub const Error = error{
     RingRefused,
     CommandUnanswered,
     CommandFailed,
+    /// The system wants more memory than there is for it, or an odd size.
+    WantsTooMuch,
+    /// The engines did not take their firmware.
+    EnginesSilent,
 };
 
 /// What came of it, to be printed last, whatever happened.
@@ -191,6 +265,16 @@ pub const Report = struct {
     /// How much memory the system wants for the rest of the firmware.
     wants: u32 = 0,
     fault: u32 = 0,
+    /// Commands by the ring; pieces of firmware given by them, and how many of these got a status
+    /// that is not 0.
+    sent: u32 = 0,
+    loaded: usize = 0,
+    complaints: usize = 0,
+    /// After how many milliseconds the engines had theirs, and the registers that say so.
+    engines: ?u32 = null,
+    busy: u32 = 0,
+    booted: u32 = 0,
+    gc_fault: u32 = 0,
 };
 
 const mask_all = 0x8000_ffff;
@@ -272,37 +356,47 @@ fn Session(comptime Io: type) type {
         }
 
         fn hub(s: Self) !void {
-            const names = [_]Name{ .agp_base, .agp_first, .agp_last, .system_first, .system_last, .tlb, .hdp, .enabled, .fault };
-            for ([_][]const Name{ names[0..5], names[5..] }) |line| {
+            const names = [_]Name{
+                .agp_base,    .agp_first,    .agp_last,    .system_first,    .system_last,    .tlb,    .hdp,      .enabled,   .fault,
+                .gc_agp_base, .gc_agp_first, .gc_agp_last, .gc_system_first, .gc_system_last, .gc_tlb, .gc_fault, .gc_offset, .cp_busy,
+                .booted,
+            };
+            for ([_][]const Name{ names[0..5], names[5..9], names[9..13], names[13..16], names[16..] }) |line| {
                 for (line) |name| s.io.say(" {s} {x:0>8}", .{ @tagName(name), s.get(name) });
                 s.io.say("\n", .{});
             }
-            // Nothing by AGP: its last is before its first.
-            try s.set(.agp_base, 0);
-            try s.set(.agp_first, 0xff_ffff);
-            try s.set(.agp_last, 0);
-            // The card's memory, in pieces of 256 KiB, is reached without page tables.
-            try s.set(.system_first, @intCast(s.memory.base >> 18));
-            try s.set(.system_last, @intCast((s.memory.base + s.plan.size - 1) >> 18));
-            // On; by that range; faults are not passed on; the driver's model; uncached.
-            try s.set(.tlb, s.get(.tlb) & ~@as(u32, 0x3879) | 0x1 | 3 << 3 | 1 << 6 | 3 << 11);
+            // The engines' first, as in Linux.
+            for ([_][6]Name{
+                .{ .gc_agp_base, .gc_agp_first, .gc_agp_last, .gc_system_first, .gc_system_last, .gc_tlb },
+                .{ .agp_base, .agp_first, .agp_last, .system_first, .system_last, .tlb },
+            }) |r| {
+                // Nothing by AGP: its last is before its first.
+                try s.set(r[0], 0);
+                try s.set(r[1], 0xff_ffff);
+                try s.set(r[2], 0);
+                // The card's memory, in pieces of 256 KiB, is reached without page tables.
+                try s.set(r[3], @intCast(s.memory.base >> 18));
+                try s.set(r[4], @intCast((s.memory.base + s.plan.size - 1) >> 18));
+                // On; by that range; faults are not passed on; the driver's model; uncached.
+                try s.set(r[5], s.get(r[5]) & ~@as(u32, 0x3879) | 0x1 | 3 << 3 | 1 << 6 | 3 << 11);
+            }
             try s.set(.hdp, s.get(.hdp) | 1);
             try s.flush();
         }
 
-        /// Whether the memory that is to be used holds what is written.
-        fn tryMemory(s: Self) !void {
-            const p: Words = @ptrCast(s.work);
+        /// Whether memory that is to be used holds what is written. It is zeroed.
+        fn tryMemory(s: Self, bytes: [*]align(4096) volatile u8, len: usize) !void {
+            const p: Words = @ptrCast(bytes);
             const pattern = struct {
                 fn of(i: usize) u64 {
                     return (i + 1) *% 0x9e37_79b9_7f4a_7c15;
                 }
             };
-            for (0..Plan.work_len / 8) |i| p[i] = pattern.of(i);
+            for (0..len / 8) |i| p[i] = pattern.of(i);
             try s.flush();
             try s.invalidate();
-            for (0..Plan.work_len / 8) |i| if (p[i] != pattern.of(i)) return error.MemoryWrong;
-            for (0..Plan.work_len / 8) |i| p[i] = 0;
+            for (0..len / 8) |i| if (p[i] != pattern.of(i)) return error.MemoryWrong;
+            for (0..len / 8) |i| p[i] = 0;
             try s.flush();
         }
 
@@ -392,24 +486,20 @@ fn Session(comptime Io: type) type {
             if (took == null) return error.RingRefused;
         }
 
-        /// Have the system read the table of contents, and say how much memory all that is in it
-        /// needs. Linux's first command too.
-        fn ask(s: Self, toc: []const u8) !void {
-            s.begin("asking how much memory the firmware needs");
-            try s.put(toc);
+        const Answer = struct { ms: u32, status: u32, at: u64, wants: u32 };
+
+        /// One command by the ring. Its status is for the caller to judge.
+        fn send(s: Self, what: Request, words: []const u32) !Answer {
             const command: [*]align(4096) volatile u32 = @ptrCast(@alignCast(s.work + command_at));
-            for (0..1024) |i| command[i] = 0;
-            command[2] = 0x20;
-            const at = s.addressOf(0);
-            command[7] = @truncate(at);
-            command[8] = @intCast(at >> 32);
-            command[9] = @intCast(toc.len);
+            for (0..1024 / 4) |i| command[i] = 0;
+            command[2] = @backingInt(what);
+            for (words, 7..) |w, i| command[i] = w;
 
             // A frame of 16 words, where the ring is written next.
             const written = s.get(.ring_written);
             if (ring_len / 4 - 16 < written or written % 16 != 0) return error.RingRefused;
             const frame: [*]volatile u32 = @ptrCast(@alignCast(s.work + ring_at + 4 * @as(usize, written)));
-            const value = 1;
+            const value = s.r.sent + 1;
             for ([16]u32{
                 @truncate(s.addressOf(command_at)), @intCast(s.addressOf(command_at) >> 32), 0,
                 @truncate(s.addressOf(fence_at)),   @intCast(s.addressOf(fence_at) >> 32),   value,
@@ -420,6 +510,7 @@ fn Session(comptime Io: type) type {
             }, 0..) |w, i| frame[i] = w;
             try s.flush();
             try s.set(.ring_written, (written + 16) % (ring_len / 4));
+            s.r.sent = value;
 
             const fence: *volatile u32 = @ptrCast(@alignCast(s.work + fence_at));
             var ms: u32 = 0;
@@ -430,11 +521,74 @@ fn Session(comptime Io: type) type {
                 s.io.wait();
             }
             s.r.status = command[864 / 4];
-            s.r.wants = command[864 / 4 + 4];
-            s.io.say("  after {d} ms: fence {x}, status {x:0>8}, 0x{x} bytes\n", .{ ms, s.r.fence, s.r.status, s.r.wants });
-            if (s.r.fence != value) return error.CommandUnanswered;
+            const answer: Answer = .{
+                .ms = ms,
+                .status = s.r.status,
+                .at = @as(u64, command[864 / 4 + 3]) << 32 | command[864 / 4 + 2],
+                .wants = command[864 / 4 + 4],
+            };
+            if (s.r.fence != value) {
+                s.io.say("  no answer after {d} ms: fence {x}, status {x:0>8}\n", .{ ms, s.r.fence, s.r.status });
+                return error.CommandUnanswered;
+            }
+            return answer;
+        }
+
+        /// Have the system read the table of contents, and say how much memory all that is in it
+        /// needs. Linux's first command too.
+        fn ask(s: Self, toc: []const u8) !void {
+            s.begin("asking how much memory the firmware needs");
+            try s.put(toc);
+            const at = s.addressOf(0);
+            const a = try s.send(.contents, &.{ @truncate(at), @intCast(at >> 32), @intCast(toc.len) });
+            s.io.say("  after {d} ms: status {x:0>8}, 0x{x} bytes\n", .{ a.ms, a.status, a.wants });
             // Linux only warns of a status that is not 0. Here the size has to be there.
-            if (s.r.status != 0 or s.r.wants == 0) return error.CommandFailed;
+            if (a.status != 0 or a.wants == 0) return error.CommandFailed;
+            s.r.wants = a.wants;
+        }
+
+        /// Give the system that memory. From then on it is for nobody else.
+        fn protect(s: Self) !void {
+            s.begin("giving the security processor its memory");
+            const len = s.r.wants;
+            if (len % 0x1000 != 0 or s.plan.top - s.plan.protected < len) return error.WantsTooMuch;
+            try s.tryMemory(try s.io.area(s.plan.protected, len), len);
+            const at = s.memory.base + s.plan.protected;
+            const physical = (@as(u64, s.get(.gc_offset)) << 24) + s.plan.protected;
+            s.io.settle();
+            // Bit 1: both addresses are given.
+            const a = try s.send(.protect, &.{ @truncate(at), @intCast(at >> 32), len, 1 << 1, @truncate(physical), @intCast(physical >> 32) });
+            s.io.say("  0x{x} bytes at 0x{x}, 0x{x}, after {d} ms: status {x:0>8}\n", .{ len, at, physical, a.ms, a.status });
+            if (a.status != 0) return error.CommandFailed;
+        }
+
+        /// A piece of firmware for something else on the card. Linux goes on if the status is not 0, as
+        /// some versions of the system do not write it; so what counts is whether the engines start.
+        fn load(s: Self, name: []const u8, kind: u32, bytes: []const u8) !void {
+            try s.put(bytes);
+            const at = s.addressOf(0);
+            const a = try s.send(.load, &.{ @truncate(at), @intCast(at >> 32), @intCast(bytes.len), kind });
+            s.r.loaded += 1;
+            if (a.status != 0) s.r.complaints += 1;
+            s.io.say("  {s}, 0x{x} bytes, after {d} ms: status {x:0>8}, at 0x{x}\n", .{ name, bytes.len, a.ms, a.status, a.at });
+        }
+
+        fn startEngines(s: Self) !void {
+            s.begin("starting the engines; the picture may go");
+            s.io.settle();
+            const a = try s.send(.start_engines, &.{});
+            if (a.status != 0) s.r.complaints += 1;
+            s.io.say("  after {d} ms: status {x:0>8}\n", .{ a.ms, a.status });
+            // Linux waits 100 ms, and later.
+            var ms: u32 = 0;
+            while (true) : (ms += 1) {
+                s.r.busy = s.get(.cp_busy);
+                s.r.booted = s.get(.booted);
+                if (s.r.busy == 0 and s.r.booted & 1 << 31 != 0) break;
+                if (ms == 2000) return error.EnginesSilent;
+                s.io.wait();
+            }
+            s.r.engines = ms;
         }
     };
 }
@@ -447,11 +601,14 @@ pub fn start(io: anytype, n: *const Numbers, plan: Plan, memory: state.Memory, p
     if (s.get(.boot) & mask_all != ready) return error.BootLoaderNotReady;
     std.debug.assert(plan.training == null or plan.trampled <= saved.len);
     s.work = try io.area(plan.work, Plan.work_len);
-    defer r.fault = s.get(.fault);
+    defer {
+        r.fault = s.get(.fault);
+        r.gc_fault = s.get(.gc_fault);
+    }
     s.begin("setting up the way to the card's memory");
     try s.hub();
     s.begin("trying the memory for the firmware");
-    try s.tryMemory();
+    try s.tryMemory(s.work, Plan.work_len);
     if (plan.training) |at| {
         s.begin("training the memory");
         try s.train(at, saved);
@@ -462,6 +619,15 @@ pub fn start(io: anytype, n: *const Numbers, plan: Plan, memory: state.Memory, p
     try s.hand(.sos, pieces.sos);
     try s.ring();
     try s.ask(pieces.toc);
+    // Linux too: the power controller's before the memory is protected, the others' after.
+    s.begin("loading the power controller's firmware; the picture may go");
+    s.io.settle();
+    try s.load("smc", type_smc, pieces.smc);
+    try s.protect();
+    s.begin("loading the engines' firmware");
+    s.io.settle();
+    for (engines, pieces.engines) |e, bytes| try s.load(@tagName(e.name), e.type, bytes);
+    try s.startEngines();
     r.stage = "all done";
 }
 
@@ -472,8 +638,11 @@ const testing = std.testing;
 /// The card. It has two views of its memory: `near`, what BAR 0 shows, and `far`, what the card
 /// itself has. What is written to one gets to the other only by a flush or an invalidation.
 const Model = struct {
-    const size = 8 * mib;
+    const size = 12 * mib;
     const base = 0x80_0000_0000;
+    /// What the system wants, and where it is to get it.
+    const wanted = mib;
+    const protected = 9 * mib;
 
     near: []align(4096) u8,
     far: []align(4096) u8,
@@ -498,10 +667,23 @@ const Model = struct {
     bad: ?u32 = null,
     commands: u32 = 0,
     no_ring: bool = false,
-    no_fence: bool = false,
+    /// The one by the ring that gets no answer, or this status.
+    silent: ?u32 = null,
+    sour: ?u32 = null,
     status: u32 = 0,
-    wants: u32 = 0xa0_0000,
+    wants: u32 = wanted,
+    no_engines: bool = false,
+    stays_busy: bool = false,
     broken_memory: bool = false,
+    broken_protected: bool = false,
+    sent: u32 = 0,
+    loaded: usize = 0,
+    is_protected: bool = false,
+    started: bool = false,
+    /// How long the graphics engine is busy then.
+    starting: u32 = 0,
+    /// Nothing has changed since the last invalidation, so that another copies nothing: a wait has many.
+    quiet: bool = false,
 
     fn init(parts: []const discovery.Part, want: Pieces) !*Model {
         const a = testing.allocator;
@@ -511,6 +693,9 @@ const Model = struct {
         @memcpy(m.far, m.near);
         m.values.set(.boot, ready);
         m.values.set(.tlb, 0xffff_c786);
+        m.values.set(.gc_tlb, 0xffff_c786);
+        m.values.set(.gc_offset, 0x12);
+        m.values.set(.cp_busy, 0x8000);
         m.values.set(.hdp, 0x20);
         return m;
     }
@@ -544,10 +729,16 @@ const Model = struct {
         const name = m.nameOf(register) orelse return error.TestUnexpectedResult;
         try m.trace.append(testing.allocator, .{ name, v });
         switch (name) {
-            .flush => return @memcpy(m.far, m.near),
+            .flush => {
+                m.quiet = false;
+                return @memcpy(m.far, m.near);
+            },
             .invalidate => {
                 if (m.broken_memory) m.far[@intCast(size / 2 + 5)] ^= 1;
-                return @memcpy(m.near, m.far);
+                if (m.broken_protected) m.far[protected + wanted - 1] ^= 1;
+                if (!m.quiet) @memcpy(m.near, m.far);
+                m.quiet = true;
+                return;
             },
             .boot => {
                 if (m.values.get(.boot) & mask_all != ready) m.wrong("a command while busy");
@@ -564,7 +755,7 @@ const Model = struct {
                 m.commands += 1;
             },
             .ring_written => {
-                m.busy = if (m.no_fence) std.math.maxInt(u32) else m.delay;
+                m.busy = if (m.silent == m.sent) std.math.maxInt(u32) else m.delay;
             },
             else => {},
         }
@@ -572,6 +763,7 @@ const Model = struct {
     }
 
     fn at(m: *Model, address: u64, len: usize) []u8 {
+        m.quiet = false;
         if (address < base or base + size < address + len) {
             m.wrong("an address that is not in the memory");
             return m.far[0..len];
@@ -581,8 +773,9 @@ const Model = struct {
 
     fn boot(m: *Model, v: u32) void {
         const place = @as(u64, m.values.get(.boot_place)) << 20;
+        m.quiet = false;
         if (v == @backingInt(Command.train)) {
-            if (place != 6 * mib) m.wrong("another place for the training");
+            if (place != 10 * mib) m.wrong("another place for the training");
             m.trained += 1;
             // Gone in both views, so that no flush brings it back.
             @memset(m.far[0..mib], 0xee);
@@ -628,18 +821,57 @@ const Model = struct {
                 return @as(u64, word(b, i + 1)) << 32 | word(b, i);
             }
         };
-        if (m.values.get(.ring_size) != 0x1000 or m.values.get(.ring_written) != 16) m.wrong("another ring");
-        const frame = m.at(@as(u64, m.values.get(.ring_high)) << 32 | m.values.get(.ring_low), 0x1000);
+        const k = m.sent;
+        m.sent += 1;
+        if (m.values.get(.ring_size) != 0x1000 or m.values.get(.ring_written) != 16 * m.sent % 1024) m.wrong("another ring");
+        const all = m.at(@as(u64, m.values.get(.ring_high)) << 32 | m.values.get(.ring_low), 0x1000);
+        const frame = all[64 * k ..][0..64];
         if (!std.mem.allEqual(u8, frame[24..], 0) or get.word(frame, 2) != 0) m.wrong("more in the ring");
+        if (get.word(frame, 5) != m.sent) m.wrong("another number for the fence");
         const c = m.at(get.long(frame, 0), 1024);
-        for (0..256) |i| if (i != 2 and (i < 7 or 9 < i) and get.word(c, i) != 0) m.wrong("more in the command");
-        if (get.word(c, 2) != 0x20 or get.word(c, 9) != m.want.toc.len) m.wrong("another command in the ring");
-        const toc = m.at(get.long(c, 7), mib);
-        if (!std.mem.eql(u8, toc[0..m.want.toc.len], m.want.toc) or !std.mem.allEqual(u8, toc[m.want.toc.len..], 0)) m.wrong("another table of contents");
-        std.mem.writeInt(u32, c[864..868], m.status, .little);
-        std.mem.writeInt(u32, c[880..884], m.wants, .little);
+        const words: usize = switch (get.word(c, 2)) {
+            0x20 => first: {
+                if (k != 0 or get.word(c, 9) != m.want.toc.len) m.wrong("another command in the ring");
+                m.same(get.long(c, 7), m.want.toc);
+                break :first 3;
+            },
+            0x6 => load: {
+                // The power controller's is the only one before the memory is protected.
+                if (m.is_protected != (0 < m.loaded) or m.started) m.wrong("a piece at another time");
+                const type_of, const bytes = if (m.loaded == 0) .{ @as(u32, 18), m.want.smc } else if (m.loaded <= m.want.engines.len) .{ engines[m.loaded - 1].type, m.want.engines[m.loaded - 1] } else .{ 0, "" };
+                if (get.word(c, 9) != bytes.len or get.word(c, 10) != type_of) m.wrong("another piece in the ring");
+                m.same(get.long(c, 7), bytes);
+                m.loaded += 1;
+                break :load 4;
+            },
+            0x5 => protect: {
+                if (m.loaded != 1 or m.is_protected) m.wrong("the memory protected at another time");
+                if (get.long(c, 7) != base + protected or get.word(c, 9) != wanted or get.word(c, 10) != 2) m.wrong("other memory protected");
+                if (get.long(c, 11) != 0x1200_0000 + protected) m.wrong("another address of the machine's");
+                if (!std.mem.allEqual(u8, m.far[protected..][0..wanted], 0)) m.wrong("something in the protected memory");
+                m.is_protected = true;
+                break :protect 6;
+            },
+            0x21 => begin: {
+                if (m.loaded != 1 + m.want.engines.len or m.started) m.wrong("the engines started at another time");
+                m.started = true;
+                if (!m.no_engines) m.values.set(.booted, 0x8000_0001);
+                m.starting = 5;
+                break :begin 0;
+            },
+            else => 0,
+        };
+        for (0..256) |i| if (i != 2 and (i < 7 or 7 + words <= i) and get.word(c, i) != 0) m.wrong("more in the command");
+        std.mem.writeInt(u32, c[864..868], if (m.sour == k) m.status else 0, .little);
+        std.mem.writeInt(u32, c[880..884], if (k == 0) m.wants else 0, .little);
         const fence = m.at(get.long(frame, 3), 4);
         std.mem.writeInt(u32, fence[0..4], get.word(frame, 5), .little);
+    }
+
+    /// That there is `want`, and zeros behind it.
+    fn same(m: *Model, address: u64, want: []const u8) void {
+        const got = m.at(address, mib);
+        if (!std.mem.eql(u8, got[0..want.len], want) or !std.mem.allEqual(u8, got[want.len..], 0)) m.wrong("other bytes for a command");
     }
 
     pub fn area(m: *Model, from: u64, len: usize) ![*]align(4096) volatile u8 {
@@ -649,6 +881,10 @@ const Model = struct {
 
     pub fn wait(m: *Model) void {
         m.waits += 1;
+        if (0 < m.starting and !m.stays_busy) {
+            m.starting -= 1;
+            if (m.starting == 0) m.values.set(.cp_busy, 0);
+        }
         if (m.busy == 0 or m.busy == std.math.maxInt(u32)) return;
         m.busy -= 1;
         if (m.busy == 0) m.done();
@@ -664,7 +900,7 @@ const Model = struct {
     }
 };
 
-const example: Pieces = .{ .kdb = "the keys", .spl = "a table, not a multiple of 8", .sys = &(@as([4097]u8, @splat(3))), .sos = "the system", .toc = "contents" };
+const example: Pieces = .{ .kdb = "the keys", .spl = "a table, not a multiple of 8", .sys = &(@as([4097]u8, @splat(3))), .sos = "the system", .toc = "contents", .smc = "the power controller", .engines = &.{ "copies", "constants", "packets", "drawing", "computing", "computing too", "delays", "more delays", "a list", "another", "the last list", "code", "data", "what starts them" } };
 
 const Run = struct {
     m: *Model,
@@ -685,7 +921,7 @@ const Run = struct {
     }
 
     fn go(x: *Run, training: bool) !void {
-        const plan: Plan = try .of(Model.size, .{ .training = training, .reserved = mib }, mib);
+        const plan: Plan = try .of(Model.size, .{ .training = training, .reserved = mib }, mib, 3 * mib);
         const before = try testing.allocator.dupe(u8, x.m.near);
         defer testing.allocator.free(before);
         const result = start(x.m, &x.m.n, plan, .{ .base = Model.base, .end = Model.base + 2 * Model.size }, x.m.want, x.saved, &x.r);
@@ -695,6 +931,7 @@ const Run = struct {
         for (x.m.far, before, 0..) |b, a, i| {
             if (plan.work <= i and i < plan.work + Plan.work_len) continue;
             if (plan.mark <= i and i < plan.mark + 16) continue;
+            if (plan.protected <= i and i < plan.protected + Model.wanted) continue;
             if (a != b) return error.TestUnexpectedResult;
         }
         return result;
@@ -705,33 +942,53 @@ test "started, in the order that Linux has" {
     var x: Run = try .init();
     defer x.deinit();
     try x.go(true);
-    const place = 0x80000 + 4;
+    const place = 0x80000 + 6;
     const F = .{ Name.flush, 0 };
     const I = .{ Name.invalidate, 1 };
     const want = [_]struct { Name, u32 }{
-        .{ .agp_base, 0 },             .{ .agp_first, 0xff_ffff },   .{ .agp_last, 0 },
-        .{ .system_first, 0x20_0000 }, .{ .system_last, 0x20_001f }, .{ .tlb, 0xffff_dfdf },
-        .{ .hdp, 0x21 },               F,
+        .{ .gc_agp_base, 0 },             .{ .gc_agp_first, 0xff_ffff },   .{ .gc_agp_last, 0 },
+        .{ .gc_system_first, 0x20_0000 }, .{ .gc_system_last, 0x20_002f }, .{ .gc_tlb, 0xffff_dfdf },
+        .{ .agp_base, 0 },                .{ .agp_first, 0xff_ffff },      .{ .agp_last, 0 },
+        .{ .system_first, 0x20_0000 },    .{ .system_last, 0x20_002f },    .{ .tlb, 0xffff_dfdf },
+        .{ .hdp, 0x21 },                  F,
         // the memory tried
-                                   F,
-        I,                             F,
+                                      F,
+        I,                                F,
         // the training
-                                   I,
-        F,                             I,                            .{ .boot_place, 6 },
-        .{ .boot, 0x100000 },          F,                            I,
-        F,                             .{ .boot_place, place },      .{ .boot, 0x80000 },
-        F,                             .{ .boot_place, place },      .{ .boot, 0x1000_0000 },
-        F,                             .{ .boot_place, place },      .{ .boot, 0x10000 },
-        F,                             .{ .boot_place, place },      .{ .boot, 0x20000 },
+                                      I,
+        F,                                I,                               .{ .boot_place, 10 },
+        .{ .boot, 0x100000 },             F,                               I,
+        F,                                .{ .boot_place, place },         .{ .boot, 0x80000 },
+        F,                                .{ .boot_place, place },         .{ .boot, 0x1000_0000 },
+        F,                                .{ .boot_place, place },         .{ .boot, 0x10000 },
+        F,                                .{ .boot_place, place },         .{ .boot, 0x20000 },
         // the ring
-        F,                             .{ .ring_low, 0x50_0000 },    .{ .ring_high, 0x80 },
-        .{ .ring_size, 0x1000 },       .{ .ring, 0x20000 },
+        F,                                .{ .ring_low, 0x70_0000 },       .{ .ring_high, 0x80 },
+        .{ .ring_size, 0x1000 },          .{ .ring, 0x20000 },
         // the command: its text, then all of it
-                 F,
-        F,                             .{ .ring_written, 16 },       I,
-        I,                             I,                            I,
+                    F,
+        F,                                .{ .ring_written, 16 },          I,
+        I,                                I,                               I,
+        // the power controller's
+        F,                                F,                               .{ .ring_written, 32 },
+        I,                                I,                               I,
+        I,
+        // the memory to be protected is tried, and given away
+                                       F,                               I,
+        F,                                F,                               .{ .ring_written, 48 },
+        I,                                I,                               I,
+        I,
     };
-    try testing.expectEqualSlices(struct { Name, u32 }, &want, @ptrCast(x.m.trace.items));
+    const got = x.m.trace.items;
+    const n = want.len;
+    try testing.expectEqualSlices(struct { Name, u32 }, &want, @ptrCast(got[0..n]));
+    // Then the engines': as the power controller's. At the end there is no text.
+    for (0..engines.len) |i| {
+        const w = [_]struct { Name, u32 }{ F, F, .{ .ring_written, @intCast(16 * (4 + i)) }, I, I, I, I };
+        try testing.expectEqualSlices(struct { Name, u32 }, &w, @ptrCast(got[n + 7 * i ..][0..7]));
+    }
+    const last = [_]struct { Name, u32 }{ F, .{ .ring_written, 16 * (4 + engines.len) }, I, I, I, I };
+    try testing.expectEqualSlices(struct { Name, u32 }, &last, @ptrCast(got[n + 7 * engines.len ..]));
 }
 
 test "what comes of it" {
@@ -744,9 +1001,17 @@ test "what comes of it" {
     try testing.expectEqual(4, x.r.taken);
     try testing.expectEqual(0x1234, x.r.alive);
     try testing.expectEqual(ready, x.r.ring);
-    try testing.expectEqual(1, x.r.fence);
-    try testing.expectEqual(0xa0_0000, x.r.wants);
-    try testing.expectEqual(1, x.m.settled);
+    try testing.expectEqual(3 + engines.len + 1, x.r.fence);
+    try testing.expectEqual(x.r.fence, x.r.sent);
+    try testing.expectEqual(Model.wanted, x.r.wants);
+    try testing.expectEqual(1 + engines.len, x.r.loaded);
+    try testing.expectEqual(0, x.r.complaints);
+    try testing.expectEqual(@as(?u32, 5), x.r.engines);
+    try testing.expectEqual(0x8000_0001, x.r.booted);
+    try testing.expectEqual(0, x.r.busy);
+    try testing.expect(x.m.started);
+    // Before the training, the power controller's, the protection, the engines', and their start.
+    try testing.expectEqual(5, x.m.settled);
     try testing.expectEqual(1, x.m.trained);
 
     var y: Run = try .init();
@@ -816,19 +1081,58 @@ test "the ring and its command" {
     const Case = struct { []const u8, Error };
     for ([_]Case{
         .{ "no_ring", error.RingRefused },
-        .{ "no_fence", error.CommandUnanswered },
         .{ "status", error.CommandFailed },
-        .{ "wants", error.CommandFailed },
         .{ "broken_memory", error.MemoryWrong },
+        .{ "broken_protected", error.MemoryWrong },
+        .{ "no_engines", error.EnginesSilent },
+        .{ "stays_busy", error.EnginesSilent },
     }) |c| {
         var x: Run = try .init();
         defer x.deinit();
-        inline for (.{ "no_ring", "no_fence", "broken_memory" }) |f| if (std.mem.eql(u8, f, c[0])) {
+        inline for (.{ "no_ring", "broken_memory", "broken_protected", "no_engines", "stays_busy" }) |f| if (std.mem.eql(u8, f, c[0])) {
             @field(x.m, f) = true;
         };
-        if (std.mem.eql(u8, c[0], "status")) x.m.status = 0xffff_000a;
-        if (std.mem.eql(u8, c[0], "wants")) x.m.wants = 0;
+        if (std.mem.eql(u8, c[0], "status")) {
+            x.m.sour = 0;
+            x.m.status = 0xffff_000a;
+        }
         try testing.expectError(c[1], x.go(false));
+        if (c[1] == error.EnginesSilent) try testing.expectEqual(null, x.r.engines);
+    }
+    // Nothing, more than there is, a size that is none.
+    for ([_]struct { u32, Error }{
+        .{ 0, error.CommandFailed },
+        .{ Model.wanted + 0x1000, error.WantsTooMuch },
+        .{ 0xffff_f000, error.WantsTooMuch },
+        .{ Model.wanted - 1, error.WantsTooMuch },
+    }) |c| {
+        var x: Run = try .init();
+        defer x.deinit();
+        x.m.wants = c[0];
+        try testing.expectError(c[1], x.go(false));
+        try testing.expect(!x.m.is_protected);
+    }
+    // No answer to any of the commands: the last one that was sent is that one.
+    for (0..3 + engines.len + 1) |k| {
+        var x: Run = try .init();
+        defer x.deinit();
+        x.m.silent = @intCast(k);
+        try testing.expectError(error.CommandUnanswered, x.go(false));
+        try testing.expectEqual(k + 1, x.r.sent);
+        try testing.expectEqual(k, x.r.fence);
+    }
+    // A status ends it for the first and for the protection only, as Linux does not mind for the others.
+    for (0..3 + engines.len + 1) |k| {
+        var x: Run = try .init();
+        defer x.deinit();
+        x.m.sour = @intCast(k);
+        x.m.status = 0xffff_000a;
+        if (k == 0 or k == 2) {
+            try testing.expectError(error.CommandFailed, x.go(false));
+        } else {
+            try x.go(false);
+            try testing.expectEqual(1, x.r.complaints);
+        }
     }
     // Where the ring is said to be written is not believed.
     for ([_]u32{ 8, 1024, 0xffff_fff0 }) |v| {
@@ -858,18 +1162,36 @@ test "pieces that can't be handed over" {
 
 test "where things are put" {
     // The card of `weak-agent`.
-    const p: Plan = try .of(4080 << 20, .{ .training = true, .reserved = 3 << 20 }, Plan.usual_trampled);
+    const p: Plan = try .of(4080 << 20, .{ .training = true, .reserved = 3 << 20 }, Plan.usual_trampled, Plan.usual_tail);
+    // Where Linux puts it there.
+    try testing.expectEqual(0xfd00_0000, p.protected);
+    try testing.expectEqual(4076 << 20, p.top);
     try testing.expectEqual(2040 << 20, p.work);
     try testing.expectEqual(4076 << 20, p.training);
     try testing.expectEqual(0xfeff_8000, p.mark);
     try testing.expectEqual(4080 << 20, p.size);
-    try testing.expectEqual(null, (try Plan.of(4080 << 20, .{ .training = false, .reserved = 3 << 20 }, Plan.usual_trampled)).training);
+    try testing.expectEqual(null, (try Plan.of(4080 << 20, .{ .training = false, .reserved = 3 << 20 }, Plan.usual_trampled, Plan.usual_tail)).training);
     // At least 64 KiB are the firmware's.
-    try testing.expectEqual(4079 << 20, (try Plan.of(4080 << 20, .{ .training = true, .reserved = 0 }, 0)).training);
+    try testing.expectEqual(4079 << 20, (try Plan.of(4080 << 20, .{ .training = true, .reserved = 0 }, 0, Plan.usual_tail)).training);
     // Too small for all of it, or too much of it taken.
-    try testing.expectError(error.NoRoom, Plan.of(62 << 20, .{ .training = true, .reserved = 0 }, Plan.usual_trampled));
-    try testing.expectError(error.NoRoom, Plan.of(4080 << 20, .{ .training = true, .reserved = 2039 << 20 }, Plan.usual_trampled));
-    try testing.expectError(error.NoRoom, Plan.of(4080 << 20, .{ .training = true, .reserved = 1 << 40 }, Plan.usual_trampled));
+    try testing.expectError(error.NoRoom, Plan.of(62 << 20, .{ .training = true, .reserved = 0 }, Plan.usual_trampled, 8 << 20));
+    try testing.expectError(error.NoRoom, Plan.of(4080 << 20, .{ .training = true, .reserved = 2039 << 20 }, Plan.usual_trampled, Plan.usual_tail));
+    try testing.expectError(error.NoRoom, Plan.of(4080 << 20, .{ .training = true, .reserved = 1 << 40 }, Plan.usual_trampled, Plan.usual_tail));
+    // The protected part behind what the BIOS keeps, in what is worked with, or before the start.
+    for ([_]usize{ 3 << 20, 2039 << 20, 4081 << 20 }) |tail| {
+        try testing.expectError(error.NoRoom, Plan.of(4080 << 20, .{ .training = false, .reserved = 3 << 20 }, Plan.usual_trampled, tail));
+    }
+    _ = try Plan.of(4080 << 20, .{ .training = false, .reserved = 3 << 20 }, Plan.usual_trampled, 2038 << 20);
+}
+
+test "what the engines get" {
+    // By hand from Linux: the order from enum AMDGPU_UCODE_ID, the numbers from enum psp_gfx_fw_type.
+    const want = "sdma 9, ce 3, pfp 2, me 1, mec 4, mec2 4, tap_delays 27, tap_delays_se0 28, rlc_list_cntl 22, " ++
+        "rlc_list_gpm 20, rlc_list_srm 21, rlc_iram 26, rlc_dram 48, rlc 8, ";
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (engines) |e| try w.print("{t} {d}, ", .{ e.name, e.type });
+    try testing.expectEqualStrings(want, w.buffered());
 }
 
 test "where the registers are" {
@@ -878,10 +1200,13 @@ test "where the registers are" {
     const n = try numbers(try discovery.parse(&made.bytes, &room));
     // By hand, from the bases in the list of the card of `weak-agent`.
     for ([_]struct { Name, u32 }{
-        .{ .boot, 0x16063 },         .{ .boot_place, 0x16064 },      .{ .alive, 0x16091 },     .{ .ring, 0x16080 },
-        .{ .ring_written, 0x16083 }, .{ .ring_low, 0x16085 },        .{ .ring_high, 0x16086 }, .{ .ring_size, 0x16087 },
-        .{ .agp_base, 0x1a870 },     .{ .agp_first, 0x1a86f },       .{ .agp_last, 0x1a86e },  .{ .system_first, 0x1a871 },
-        .{ .system_last, 0x1a872 },  .{ .tlb, 0x1a873 },             .{ .fault, 0x1a68c },     .{ .flush, 0xe17 },
-        .{ .enabled, 0xe1f },        .{ .invalidate, 0xf20 + 0xd1 }, .{ .hdp, 0xf20 + 0xd3 },
+        .{ .boot, 0x16063 },          .{ .boot_place, 0x16064 },  .{ .alive, 0x16091 },      .{ .ring, 0x16080 },
+        .{ .ring_written, 0x16083 },  .{ .ring_low, 0x16085 },    .{ .ring_high, 0x16086 },  .{ .ring_size, 0x16087 },
+        .{ .agp_base, 0x1a870 },      .{ .agp_first, 0x1a86f },   .{ .agp_last, 0x1a86e },   .{ .system_first, 0x1a871 },
+        .{ .system_last, 0x1a872 },   .{ .tlb, 0x1a873 },         .{ .fault, 0x1a68c },      .{ .flush, 0xe17 },
+        .{ .gc_agp_base, 0x2960 },    .{ .gc_agp_first, 0x295f }, .{ .gc_agp_last, 0x295e }, .{ .gc_system_first, 0x2961 },
+        .{ .gc_system_last, 0x2962 }, .{ .gc_tlb, 0x2963 },       .{ .gc_fault, 0x2828 },    .{ .gc_offset, 0x2947 },
+        .{ .cp_busy, 0x21a0 },        .{ .booted, 0xee8d },       .{ .enabled, 0xe1f },      .{ .invalidate, 0xf20 + 0xd1 },
+        .{ .hdp, 0xf20 + 0xd3 },
     }) |w| try testing.expectEqual(w[1], n.get(w[0]));
 }

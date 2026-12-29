@@ -1802,9 +1802,22 @@ Steps:
      that is in the address space. Tested with a thread that only computes
      and with one that makes system calls all the time, so that it is often
      waiting for the lock when the call comes. Not reported upstream.
+   - **Upstream bug 5, not in zeL4: the barrier of a remote call can lose a
+     core** (found 2026-12-28). In `ipi_wait` the last core sets `count` to
+     0 and then changes `globalsense`. Both are plain writes, and the
+     compiler has swapped them in `.ref/build-smp/kernel.elf`. A core let
+     go in between that takes part in the next call has its count wiped, and
+     all four wait for good, with interrupts off. Seen with `devices` at
+     `-smp 8` (EPYC, KVM): once in a matrix run and once in 1157 repeated
+     boots of the reference, where all four cores stood in `ipi_wait` and
+     had drawn 5, 0, 1 and 4 from the count (3 is the one that ends it); in
+     none of 578 boots of zeL4, which stores the count and then the sense
+     with release order, also in its machine code. It may be behind the
+     reference's other hangs on four cores (sel4test); that is not shown.
+     Not reported upstream.
    - Upstream fixed the same bug as bug 2 for Arm (`578e1c557`,
      `4a69ef85b`, 2026-10-28, both in our revision; sel4test's `TLS0008`),
-     not for x86. All four were found at `c98d70adf`; later upstream code
+     not for x86. All five were found at `c98d70adf`; later upstream code
      was not looked at.
    - zeL4 only: `copy_boot_code_aps` refuses to boot if the boot module
      overlaps the startup code at 0x1000 (step 6's open point), shown with a
@@ -3959,13 +3972,15 @@ Steps, each with its own commit:
    nothing. *Check: the model again, in which the order of writes is compared with that of
    Linux's code. On the machine: the processor says that it runs and answers.* This is written
    after steps 1 and 3 ran on the machine.
-5. **A copy.** The rest of the firmware, the copy engine and its ring; it copies
+5. **The engines.** The rest of the firmware: the power controller's, and that of the engines, which
+   then have to say that they have it. *Check: as in step 4.*
+6. **A copy.** The copy engine and its ring; it copies
    memory of the card, as in M16 step 4: all is compared, before and after, and what is
-   around it. *Check: as in step 4, and the copy on the machine.* If starting the
-   engines turns out too much for one step, it is split and the copy comes in a sixth.
+   around it. *Check: as in step 4, and the copy on the machine.* (Steps 5 and 6 were one in the first
+   plan, to be split if it turned out too much.)
 
 *Status: steps 1 to 3 done (written 2026-12-26, on the machine 2026-12-27); step 4 done, without the memory's training
-(2026-12-27).*
+(2026-12-27); step 5 done (2026-12-28).*
 
 - **On the machine** (2026-12-27, the stick with step 3's files, `weak-agent`, a Ryzen 5 3600, SKIM-window kernels): all
   eleven entries passed. `amdgpu` gave `34 parts, digest 0x7a93afd3`, the list Linux has; the table was read
@@ -4101,7 +4116,44 @@ Steps, each with its own commit:
   - Another kind of card, such as Navi 22, needs another file: it is refused by its security processor's version (it
     has to be 11.0.13) before anything is written.
   - Not tested: the training on a real card, but for what is said above; that refusal, as the stand-in has the right version; a card whose BIOS wants no training, but for host tests; that the training
-    is left out, as QEMU has no real card; and this very build on the card, as what ran there was the trial image.
+    is left out, as QEMU has no real card (step 5's image did that on the card).
+- Step 5: `psp.zig` goes on: by the ring, one command each, the firmware of the power controller and of the engines is
+  given to the security processor, which checks it and keeps it in memory of its own; the last command has the engines take
+  theirs. The stick's `amdgpu` has eight more of AMD's files in it, unchanged.
+  - **On the machine** (2026-12-28, from the stick, by a video): 15 pieces loaded, each within 10 ms and with status 0; `booted` was
+    0 before and is c0000001 right after the last command, `CP_STAT` is 0; no fault on either hub; `ZEL4-AMDGPU-ENGINES-OK`,
+    `failures=0`. The picture stayed all the time. A cold start, and to be switched off afterwards, as in step 4.
+  - Where the pieces went: all in the memory given, but for `smc`, loaded before that, and `rlc_list_cntl`, for which
+    the answer is 0. Linux doesn't look at that. `GCMC_VM_FB_OFFSET` is 0, so both addresses of that memory differ by the base only.
+  - **The order is Linux's** for this card: the hub of the engines is set first, then the other one; the power controller's
+    firmware is loaded; then the security processor is given its memory; then the 14 pieces, `rlc` last; and the start.
+    Then `CP_STAT` has to be 0 and `RLC_RLCS_BOOTLOAD_STATUS` has to have bit 31. Linux looks at that later, after
+    it has talked to the power controller, and waits 100 ms; here it is two seconds, at once.
+  - **Left out:** the firmware for video and the display's processor, the programs for the security processor's system
+    (`ta`), and the tables of `mec` and `mec2`, which Linux leaves out too for this card.
+  - **The security processor's memory:** 0xa00000 bytes, 32 MiB before the end of the card's memory: where Linux puts it on
+    this card. It is tried with a pattern first, as the memory is not trained, and is not touched afterwards.
+  - **A status that is not 0** ends it for the first command and for that memory. For a piece of firmware Linux only warns,
+    as some versions of the system don't write it; so it is counted and printed here, and what counts is whether the engines start.
+  - **If the engines don't start** on another card, look first at: the hubs' second-level caches and page tables (Linux sets them, here they
+    stay as the BIOS had them), the graphics engine's settings, which Linux writes first, and what Linux tells the power controller.
+  - No clock is changed by this driver (see the training above). Whether the power controller changes one by itself is not known; the picture did not suffer.
+    The screen is given five seconds before each step that may take the picture away, so that it shows which it was.
+  - Planted, 22 bugs, all caught by the host tests; two (a wrong number for a piece, and a wrong order) only after a list written by
+    hand was added, as the model took both from the driver's.
+  - Its first matrix was stopped: QEMU had been updated to 11.2 that morning, and `test-gpu` failed with it on both kernels (M15, step 1).
+    The matrix was started again with that test changed, and failed in its second long run (Debug, KVM): two comparisons of one boot of
+    zeL4, for the RTC's rate in `user/tests` (M4), and the reference's `devices` with `-smp 8` on `Skylake-Server`, once. Why that
+    one failed is not known: its log was lost, and 185 more boots passed. Then it was started a third time.
+  - The third one, with its reruns: the Debug quick run failed first, when seven of its disk steps hung in QEMU's BIOS on a busy
+    machine; those steps passed again (123 of 123), and then the whole run (1293 of 1293). In the first long run (ReleaseSafe, KVM) the reference
+    hung in `devices` with `-smp 8` on EPYC, after "the device has the physical address: 0x1" (M8, upstream bug 5); `test-ref-smp`, run again,
+    passed. The ReleaseSafe quick run had four timeouts, one of them zeL4's (`tests`, `-smp 4`), on a machine with a load of 65 from other
+    work; run again on the other machine, all of it passed. The other four long runs passed at once.
+  - Tried once in QEMU (2026-12-28), with an image for that alone: AMD's nine files are read as the stick's `amdgpu` does, all 20 pieces
+    are there, none more than the MiB by which they are handed over, and 0xa00000 bytes of the stand-in's memory can be mapped and written.
+  - Not tested: what an engine does with its firmware (step 6 has the first one work), and a piece that is refused, but for host tests. In QEMU the
+    stand-in never gets this far.
 
 Decisions to confirm; until then as proposed:
 
@@ -4119,7 +4171,7 @@ Decisions to confirm; until then as proposed:
   machine has no serial port.*
 
 What to find out in the steps: how large BAR 0 is at boot (4096 MiB, seen 2026-12-27); whether the picture survives the
-firmware; whether the copy engine needs the page tables (GART) if all is in the card's memory;
+firmware (yes, 2026-12-28, but not the memory's training); whether the copy engine needs the page tables (GART) if all is in the card's memory;
 and whether a card that Linux used before a warm restart differs from one just switched on.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT

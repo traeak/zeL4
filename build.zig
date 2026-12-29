@@ -229,7 +229,7 @@ pub fn build(b: *std.Build) void {
     // label), libsel4 and root tasks; see configure().
     const up = configure(b, bfgen, idlgen, kconfig, user_target, optimize, "");
     // As it is, from AMD; its licence goes with it, onto the stick.
-    up.amdgpu_paged.root_module.addAnonymousImport("sos", .{ .root_source_file = b.path(".ref/amd-firmware/beige_goby_sos.bin") });
+    for ([_][]const u8{ "sos", "smc", "sdma", "ce", "pfp", "me", "mec", "mec2", "rlc" }) |name| up.amdgpu_paged.root_module.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt(".ref/amd-firmware/beige_goby_{s}.bin", .{name})) });
     up.amdgpu_paged.step.dependOn(&amd_firmware_fetch.step);
     const smp = configure(b, bfgen, idlgen, zconfig.smp, user_target, optimize, "-smp");
     const iommu = configure(b, bfgen, idlgen, zconfig.iommu, user_target, optimize, "-iommu");

@@ -307,24 +307,34 @@ var vfct: ?[]const u8 = null;
 /// Not on the stack, which it would fill.
 var notes_room: [vbios.notes_len]u8 align(4) = undefined;
 
-/// Step 4. All that can be found out without writing to the card comes first.
+/// Steps 4 and 5. All that can be found out without writing to the card comes first.
 fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !void {
     // The firmware is for one kind of card. Linux too chooses it by this part's version.
     const mp0 = discovery.find(parts, state.mp0) orelse return error.NoSecurityProcessor;
     if (!std.mem.eql(u8, &mp0.version, &.{ 11, 0, 13 })) return error.NoFirmwareForIt;
     const numbers = try psp.numbers(parts);
     var room: [firmware.max_pieces]firmware.Piece = undefined;
+    var engines: [psp.engines.len][]const u8 = undefined;
     const handover: psp.Pieces = if (options.pretend == .no) found: {
         const f = try firmware.parse(.sos, @embedFile("sos"), &room);
         print("AMD's firmware, version 0x{x}\n", .{f.version});
+        var others: [firmware.max_pieces]firmware.Piece = undefined;
+        inline for (psp.engines, &engines) |e, *bytes| {
+            const g = try firmware.parse(e.file, @embedFile(@tagName(e.file)), &others);
+            bytes.* = g.find(e.name) orelse return error.Missing;
+        }
+        const power = try firmware.parse(.smc, @embedFile("smc"), &others);
+        print("for its power controller, version 0x{x}\n", .{power.version});
         break :found .{
             .kdb = f.find(.kdb) orelse return error.Missing,
             .spl = f.find(.spl) orelse return error.Missing,
             .sys = f.find(.sys) orelse return error.Missing,
             .sos = f.find(.sos) orelse return error.Missing,
             .toc = f.find(.toc) orelse return error.Missing,
+            .smc = power.find(.smc) orelse return error.Missing,
+            .engines = &engines,
         };
-    } else .{ .kdb = "none", .spl = "of", .sys = "it", .sos = "is", .toc = "AMD's" };
+    } else .{ .kdb = "none", .spl = "of", .sys = "it", .sos = "is", .toc = "AMD's", .smc = "", .engines = &.{} };
     var needs: vbios.Needs = if (options.pretend == .no)
         try vbios.needs(try vbios.find(vfct orelse return error.NoVfct, io.card))
     else
@@ -343,7 +353,7 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
         print("that is left out: it takes the picture away\n", .{});
         needs.training = false;
     }
-    const plan: psp.Plan = try .of(size, needs, psp.Plan.usual_trampled);
+    const plan: psp.Plan = try .of(size, needs, psp.Plan.usual_trampled, psp.Plan.usual_tail);
     const saved: []align(32) u8 = if (plan.training == null) &.{} else try ram(io.dev.vspace, plan.trampled);
 
     try io.open(card.register.len);
@@ -353,11 +363,18 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     print("last: {s}; trained: ", .{r.stage});
     if (r.trained) |ms| print("{d} ms\n", .{ms}) else print("no\n", .{});
     print("pieces taken: {d} of 4; the boot loader said {x:0>8} {x:0>8} {x:0>8} {x:0>8}\n", .{ r.taken, r.said[0], r.said[1], r.said[2], r.said[3] });
-    print("alive {x:0>8}, ring {x:0>8}, fence {x}, status {x:0>8}, fault {x:0>8}\n", .{ r.alive, r.ring, r.fence, r.status, r.fault });
+    print("alive {x:0>8}, ring {x:0>8}, fence {x}, status {x:0>8}, fault {x:0>8} {x:0>8}\n", .{ r.alive, r.ring, r.fence, r.status, r.fault, r.gc_fault });
+    print("commands: {d}; firmware loaded: {d}, with a complaint: {d}\n", .{ r.sent, r.loaded, r.complaints });
+    print("the engines: ", .{});
+    if (r.engines) |ms| print("have theirs, after {d} ms", .{ms}) else print("don't have theirs", .{});
+    print("; busy {x:0>8}, booted {x:0>8}\n", .{ r.busy, r.booted });
     print("before anything else uses the card, switch the machine off: a restart may not reset it\n", .{});
+    if (r.wants != 0) {
+        print("the security processor runs, and wants 0x{x} bytes\n", .{r.wants});
+        print("ZEL4-AMDGPU-STARTED-OK\n", .{});
+    }
     try result;
-    print("the security processor runs, and wants 0x{x} bytes\n", .{r.wants});
-    print("ZEL4-AMDGPU-STARTED-OK\n", .{});
+    print("ZEL4-AMDGPU-ENGINES-OK\n", .{});
 }
 
 /// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.

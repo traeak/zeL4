@@ -43,6 +43,13 @@ fn msiHandler(dest: Word, bus: Word, dev: Word, func: Word, handle: Word, vector
 /// periodic mode after calibrating the TSC; an edge from it can be latched
 /// while its IOAPIC pin is masked and delivered as soon as it is unmasked,
 /// before user space can attach a notification.
+/// 16 interrupts a second. With the usual 1024 each one can be there before somebody waits for it, and the
+/// idle thread, whose IP the scheduler dump shows, has not run by then.
+fn rtcRate(cmos: Word) void {
+    c.check("select rtc a", out8(cmos, 0x70, 0x0a));
+    c.check("write rtc a", out8(cmos, 0x71, 0x2c));
+}
+
 fn rtcPeriodic(cmos: Word, on: bool) void {
     c.check("select rtc b", out8(cmos, 0x70, 0x0b));
     const b = in8(cmos, 0x71).mr[0];
@@ -110,6 +117,7 @@ pub fn run() void {
     // Real interrupts: the RTC interrupts while the root task waits, and
     // nothing else is runnable (the workers wait for commands), so the idle
     // thread runs until the interrupt arrives.
+    rtcRate(cmos);
     rtcPeriodic(cmos, true);
     print("irq wait: {x}\n", .{sel4.wait(ntfn)});
     rtcPeriodic(cmos, false);

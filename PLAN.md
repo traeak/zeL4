@@ -570,6 +570,11 @@ Findings and differences from upstream:
   the moment the pin is unmasked, before user space can attach a
   notification, and the IRQ is then masked as undelivered: a PIT-based
   test hung intermittently on both kernels. The test uses the RTC.
+- The RTC's interrupts, 1024 a second, could each be there before a thread
+  waited for them. The idle thread had not run by the scheduler dump after
+  that, whose line for it then had another width: seen 2026-12-28 in 5 of 70
+  boots of zeL4 (Debug, KVM), in none of 90 of the reference, and with 8192 a second in 25
+  of 25 of either. The test now sets 16 a second: none in 100 boots.
 - Workers report and then loop back to wait for the next command; the root
   task must let them get there (`settle` in `user/tests/workers.zig`)
   before changing them, or what they do in between depends on code

@@ -164,8 +164,8 @@ pub const Caching = enum(u4) { none = 0, cached = 1, uncached = 2, write_combini
 
 pub const Status = enum {
     ok,
-    /// It can't, and does not say why. QEMU says this of a resource without
-    /// memory.
+    /// It can't, and does not say why. QEMU before 11.2 says this of a resource
+    /// without memory, and since then `bad_resource`.
     failed,
     out_of_memory,
     no_such_screen,

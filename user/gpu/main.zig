@@ -187,6 +187,15 @@ fn status(g: *Gpu, c: gpu.Command) !gpu.Status {
     return error.NoAnswer;
 }
 
+/// Copying from memory that a resource doesn't have. QEMU before 11.2 doesn't say why it
+/// can't, and since then that the resource is a bad one.
+fn expectRefused(what: []const u8, g: *Gpu, c: gpu.Command) !void {
+    const s = try status(g, c);
+    const refused = s == .failed or s == .bad_resource;
+    print("{s}: {s}\n", .{ what, if (refused) "refused" else @tagName(s) });
+    if (!refused) fail("expected refused", .{});
+}
+
 fn expectSays(what: []const u8, g: *Gpu, c: gpu.Command, want: gpu.Status) !void {
     const s = try status(g, c);
     print("{s}: {s}\n", .{ what, @tagName(s) });
@@ -239,7 +248,7 @@ fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const F
     const len = cast(u32, b.cpu.len);
     const whole: gpu.Rectangle = .{ .width = all.width, .height = all.height };
     try expectSays("a resource of that size", &g, .{ .create = .{ .resource = 1, .width = all.width, .height = all.height } }, .ok);
-    try expectSays("copying, without memory", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } }, .failed);
+    try expectRefused("copying, without memory", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } });
     try expectSays("memory for it", &g, .{ .attach = .{ .resource = 1, .address = b.device, .len = len } }, .ok);
     try expectSays("on the screen", &g, .{ .show = .{ .screen = 0, .resource = 1, .part = whole } }, .ok);
     try expectSays("copied", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } }, .ok);
@@ -265,7 +274,7 @@ fn display(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, found: *const F
     try expectSays("memory a second time", &g, .{ .attach = .{ .resource = 1, .address = b.device, .len = len } }, .failed);
     // It shows what it has.
     try expectSays("the memory taken from it", &g, .{ .detach = .{ .resource = 1 } }, .ok);
-    try expectSays("copying after that", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } }, .failed);
+    try expectRefused("copying after that", &g, .{ .copy = .{ .resource = 1, .part = whole, .offset = 0 } });
     try expectSays("to be seen, all of it", &g, .{ .flush = .{ .resource = 1, .part = whole } }, .ok);
 
     try device.reset();

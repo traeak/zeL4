@@ -3421,6 +3421,9 @@ Not covered: a real GPU, more than one screen, and what a display server would a
     offset, or a column missing, the device said ok to every command.
   - The memory is detached before the end, so that nothing of ours is read when
     the picture is looked at.
+  - QEMU 11.2 (on all hosts since 2026-12-28; 11.1.3 before) refuses a copy from a resource without memory with
+    another error than before. The test expected the old one, and failed on both kernels. It takes either now, and
+    prints `refused`. Everything before M18 step 5 ran on 11.1.3.
   - Planted, 17 bugs, 16 caught, one of them (a command written behind the memory of
     a small queue) only after a test was added. The other one is a missing flush:
     QEMU's screendump shows what was copied without it.

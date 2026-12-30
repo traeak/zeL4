@@ -4258,7 +4258,7 @@ Steps, each with its own commit:
    *Check: host tests of that source. On the machine: all words equal; how many units took part; the time of both, printed but not
    compared; the picture's words, compared in memory of its own before it is shown; and the picture, by a video.*
 
-*Status: step 1 done (2026-12-28).*
+*Status: steps 1 and 2 done (2026-12-30).*
 
 - Step 1: `user/amdgpu/paging.zig` gives the card a space of its own (number 1), with tables of four levels in the card's
   memory, and the copy engine works in it, right after M18 step 6's copies and before it is stopped. `sdma.zig` got what that needs: commands
@@ -4288,6 +4288,25 @@ Steps, each with its own commit:
   - The matrix (2026-12-29, on `weak-agent`): everything passed but one part of the long run in Debug under KVM: in `test-sel4test-iommu` the reference
     kernel's own sel4test hung in `DOMAINS0005`, with no failed test before it, until its limit of 300 s. That step was run once more, alone, on the same
     sources, and passed (27 of 27). The emulator runs were cut off by a restart of the machine during the first one, and all three were started again from the beginning.
+- Step 2: `user/amdgpu/compute.zig` gives the compute engine Linux's settings and two queues, after step 1, whose space stays on for it
+  (`paging.zig`: `keep`, `Space`, `close`). `main.zig` maps the first page of BAR 2 when a doorbell is rung first.
+  - **On the machine (2026-12-30, one boot of step 4's image, which has the checks of steps 2 to 4):** `ZEL4-AMDGPU-QUEUE-OK` and `failures=0`, as the user saw it. Nothing was filmed, so
+    the figures it printed (times, registers, counts) are not known.
+  - **Two queues instead of one.** The driver's works by the memory's own addresses: it writes a register, a word, and that it is
+    done. The programs' has all of its addresses, those of its ring too, go by the page tables of space 1, as step 3 needs it; it writes a word and that it is
+    done, twice. One is tried even if the other does nothing, so that one boot tells more.
+  - **They are loaded as Linux's part for programs (`amdkfd`) does it** when the firmware does not give out queues: `hqd_load_v10_3`. All that a queue's
+    block holds is a constant there; the other way (`gfx_v10_0_kiq_init_register`) starts from what the registers hold, which no host test can know.
+  - **`gfx_v10_0.c` takes its registers' numbers from `gc_10_1_0`,** also for this card, with its own names (`_Sienna_Cichlid`) for those that moved. Of
+    those used here three differ from `gc_10_3_0` (`CP_MEC_CNTL`, `RLC_CP_SCHEDULERS`, `GCR_GENERAL_CNTL`), and two are only in the older one.
+  - **If the doorbell does nothing,** the engine is told to look at the queue's position in memory once, and then the position is written
+    to the register. The output says by which of these it found out, and what the queue's registers held.
+  - Left out of what Linux does there: the interrupts, the remapping of registers for drawing, and the state that is kept for the card's
+    sleep, as nobody sends it to sleep.
+  - The settings and all 196 registers written are compared with a list made from Linux's headers and its own table, apart from this source.
+  - Planted: 99 bugs in `compute.zig` and `paging.zig`, each caught by the host tests; wrong masks of the settings only after the model's registers
+    started at the opposite of what they get.
+  - Not tested: on the card, the ways out for when something goes wrong; a ring that goes round its end; more than one queue at work at a time.
 
 Risks:
 

@@ -3,6 +3,7 @@
 // M18: what tools use of user/amdgpu. Has host tests, those of its files.
 
 pub const card = @import("card.zig");
+pub const compute = @import("compute.zig");
 pub const discovery = @import("discovery.zig");
 pub const firmware = @import("firmware.zig");
 pub const state = @import("state.zig");
@@ -14,6 +15,7 @@ pub const vbios = @import("vbios.zig");
 
 test {
     _ = card;
+    _ = compute;
     _ = discovery;
     _ = firmware;
     _ = state;

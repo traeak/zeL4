@@ -63,6 +63,8 @@ const ones = 0xffff_ffff;
 pub const Place = struct {
     memory: u64,
     registers: u64,
+    /// BAR 2, where the card is told of new commands; 0 if it is not as expected.
+    doorbells: u64,
 
     pub fn of(header: *const [64]u8) error{ DoesNotDecode, NotTheBarsExpected, NoAddress }!Place {
         if (std.mem.readInt(u16, header[4..6], .little) & 2 == 0) return error.DoesNotDecode;
@@ -71,7 +73,13 @@ pub const Place = struct {
         const high = std.mem.readInt(u32, header[0x14..0x18], .little);
         const regs = std.mem.readInt(u32, header[0x24..0x28], .little);
         if (low & 7 != 4 or regs & 7 != 0) return error.NotTheBarsExpected;
-        const p: Place = .{ .memory = @as(u64, high) << 32 | (low & ~@as(u32, 0xf)), .registers = regs & ~@as(u32, 0xf) };
+        const bells_low = std.mem.readInt(u32, header[0x18..0x1c], .little);
+        const bells_high = std.mem.readInt(u32, header[0x1c..0x20], .little);
+        const p: Place = .{
+            .memory = @as(u64, high) << 32 | (low & ~@as(u32, 0xf)),
+            .registers = regs & ~@as(u32, 0xf),
+            .doorbells = if (bells_low & 7 == 4) @as(u64, bells_high) << 32 | (bells_low & ~@as(u32, 0xf)) else 0,
+        };
         if (p.memory == 0 or p.registers == 0) return error.NoAddress;
         if (p.registers % register.len != 0) return error.NotTheBarsExpected;
         return p;
@@ -341,7 +349,7 @@ const weak_agent = [64]u8{
 };
 
 test "where a card is" {
-    try testing.expectEqual(Place{ .memory = 0x7e_0000_0000, .registers = 0xfc90_0000 }, try Place.of(&weak_agent));
+    try testing.expectEqual(Place{ .memory = 0x7e_0000_0000, .registers = 0xfc90_0000, .doorbells = 0x7f_0000_0000 }, try Place.of(&weak_agent));
     for ([_]struct { usize, u8, anyerror }{
         .{ 0x04, 0x05, error.DoesNotDecode },
         // A 32-bit BAR 0, I/O ports for the registers, and no addresses.
@@ -355,6 +363,9 @@ test "where a card is" {
         try testing.expectError(c[2], Place.of(&h));
     }
     var h = weak_agent;
+    // Only what needs the doorbells is refused then.
+    h[0x18] = 0x08;
+    try testing.expectEqual(0, (try Place.of(&h)).doorbells);
     h[0x26] = 0;
     h[0x27] = 0;
     try testing.expectError(error.NoAddress, Place.of(&h));

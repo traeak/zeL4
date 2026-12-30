@@ -6,7 +6,8 @@
 //
 //   Step 3, what state it is in (state.zig).
 //   Step 4, if it is built with `start`: its security processor is started with AMD's firmware
-//   (psp.zig, vbios.zig, firmware.zig). The first that writes to the card.
+//   (psp.zig, vbios.zig, firmware.zig). The first that writes to the card. Then its copy engine
+//   (sdma.zig), and of M19 its page tables (paging.zig) and its compute engine (compute.zig).
 //
 // Steps 1 and 3 write nothing to the card, not even to size its BARs, but for one thing: if the
 // table, at the end of the card's memory, is not seen through BAR 0, it writes to two registers
@@ -27,6 +28,7 @@ const mem = @import("mem");
 const acpi = @import("acpi");
 const pci = @import("pci");
 const card = @import("card.zig");
+const compute = @import("compute.zig");
 const discovery = @import("discovery.zig");
 const firmware = @import("firmware.zig");
 const pretend = @import("pretend.zig");
@@ -141,6 +143,9 @@ const Io = struct {
     /// Of BAR 0; 0 if that is not known.
     memory_len: u64,
     not_mapped: ?mem.Device.Error = null,
+    /// Where the doorbells are, and once one is rung, the first page of them.
+    doorbells_at: u64 = 0,
+    doorbells: ?[*]volatile u64 = null,
 
     fn init(dev: *mem.Device, config: *Ecam, f: pci.Function) !Io {
         var header: [64]u8 = undefined;
@@ -151,6 +156,7 @@ const Io = struct {
         }
         const place: card.Place = try .of(&header);
         var io = try mapped(dev, place.registers, place.memory, try Bus.resizableSize(config, f, 0) orelse 0);
+        io.doorbells_at = place.doorbells;
         io.card = .{ .bus = f.address.bus, .dev = f.address.dev, .func = f.address.func, .vendor = f.vendor, .device = f.device };
         return io;
     }
@@ -193,6 +199,18 @@ const Io = struct {
     fn open(io: *Io, len: u32) !void {
         io.writable = @ptrCast(@alignCast(try io.dev.map(io.registers_at, len, t.seL4_AllRights, t.seL4_X86_Uncacheable)));
         io.writable_count = len / 4;
+    }
+
+    /// Tell the card how far a queue is written. Each doorbell has two words, of which `bell` is the first.
+    pub fn ring(io: *Io, bell: u32, v: u64) !void {
+        const all = io.doorbells orelse all: {
+            if (io.doorbells_at == 0) return error.NoDoorbells;
+            const p: [*]volatile u64 = @ptrCast(@alignCast(try io.dev.map(io.doorbells_at, 4096, t.seL4_AllRights, t.seL4_X86_Uncacheable)));
+            io.doorbells = p;
+            break :all p;
+        };
+        std.debug.assert(bell % 2 == 0 and bell < 1024);
+        all[bell / 2] = v;
     }
 
     /// The card's memory, for reading and writing.
@@ -317,6 +335,7 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     const numbers = try psp.numbers(parts);
     const copy_numbers = try sdma.numbers(parts);
     const paging_numbers = try paging.numbers(parts);
+    const compute_numbers = try compute.numbers(parts);
     var room: [firmware.max_pieces]firmware.Piece = undefined;
     var engines: [psp.engines.len][]const u8 = undefined;
     const handover: psp.Pieces = if (options.pretend == .no) found: {
@@ -379,16 +398,16 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     }
     try result;
     print("ZEL4-AMDGPU-ENGINES-OK\n", .{});
-    try copyIt(io, &copy_numbers, &paging_numbers, m, plan);
+    try copyIt(io, &copy_numbers, &paging_numbers, &compute_numbers, m, plan);
 }
 
 /// M18 step 6, and with the engine that it starts M19 step 1. The engines have their firmware; the memory behind what that was handed over in is free.
-fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.Numbers, m: state.Memory, plan: psp.Plan) !void {
+fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.Numbers, compute_numbers: *const compute.Numbers, m: state.Memory, plan: psp.Plan) !void {
     const at = plan.work + psp.Plan.work_len;
-    if (plan.protected < at + sdma.area_len + paging.area_len) return error.NoRoom;
+    if (plan.protected < at + sdma.area_len + paging.area_len + compute.area_len) return error.NoRoom;
     var r: sdma.Report = .{};
     var by_tables: paging.Report = .{};
-    const then: paging.Paging(*Io) = .{ .io = io, .n = paging_numbers, .at = at + sdma.area_len, .r = &by_tables };
+    const then: paging.Paging(*Io) = .{ .io = io, .n = paging_numbers, .at = at + sdma.area_len, .r = &by_tables, .keep = true };
     const result = sdma.start(io, numbers, m, plan.size, at, &r, then);
     print("last: {s}; the word: ", .{r.stage});
     for ([_]?u32{ r.word, r.copied[0], r.copied[1] }, [_][]const u8{ "; the copies: ", ", ", "\n" }) |ms, after| {
@@ -421,6 +440,34 @@ fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.N
     print("; changed in the spare page: {d}\n", .{p.spare});
     try result;
     print("ZEL4-AMDGPU-PAGES-OK\n", .{});
+    // The space is still on.
+    const computed = computeIt(io, compute_numbers, .{ .p = then }, m, at + sdma.area_len + paging.area_len);
+    try then.close();
+    try computed;
+}
+
+/// M19 step 2: the compute engine, with the space of step 1. The copy engine is stopped.
+fn computeIt(io: *Io, numbers: *const compute.Numbers, tables: paging.Paging(*Io).Space, m: state.Memory, at: u64) !void {
+    var r: compute.Report = .{};
+    const c: compute.Compute(*Io, paging.Paging(*Io).Space) = .{ .io = io, .n = numbers, .tables = tables, .base = m.base, .at = at, .r = &r, .area = try io.area(at, compute.area_len) };
+    const result = c.run();
+    print("the compute engine, last: {s}; status {x:0>8} {x:0>8} {x:0>8}, fault {x:0>8}\n", .{ r.stage, r.engine_status, r.stalled, r.fetcher_status, r.fault });
+    for (r.queues, [_][]const u8{ "the driver's queue", "the programs' queue" }) |q, name| {
+        if (!q.loaded) {
+            print("{s}: not made\n", .{name});
+            continue;
+        }
+        if (q.way) |w| print("{s}: told by the {s}; done:", .{ name, @tagName(w) }) else print("{s}: no way of telling it worked; done:", .{name});
+        for (q.done) |ms| if (ms) |x| print(" {d} ms", .{x}) else print(" no", .{});
+        print("; read {d} of {d} words, says {d}; ", .{ q.read, q.written, q.said });
+        if (q.ended) |ms| print("ended after {d} ms\n", .{ms}) else print("did not end\n", .{});
+        print("  its bell {x:0>8}, control {x:0>8}, active {x}\n", .{ q.bell, q.control, q.active });
+    }
+    print("compared: {d} words, wrong {d}", .{ r.compared, r.wrong });
+    if (r.wrong != 0) print(", the first at 0x{x}", .{r.first});
+    print("\n", .{});
+    try result;
+    print("ZEL4-AMDGPU-QUEUE-OK\n", .{});
 }
 
 /// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.

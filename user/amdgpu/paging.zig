@@ -123,6 +123,8 @@ pub const Entry = struct {
     pub const executable = 1 << 4;
     pub const readable = 1 << 5;
     pub const writable = 1 << 6;
+    /// It does not stay in the card's caches.
+    pub const uncached = 3 << 48;
     const address = 0xffff_ffff_f000;
 };
 
@@ -197,6 +199,8 @@ pub const Fault = struct {
 pub const Report = struct {
     stage: []const u8 = "nothing",
     tables: usize = 0,
+    /// The tables, if the space is still on.
+    open: ?Tables = null,
     /// How long commands took that do nothing.
     nothing: ?u32 = null,
     copied: [ops.len]?u32 = @splat(null),
@@ -295,6 +299,8 @@ pub fn Paging(comptime Io: type) type {
         /// Where the area is, from the start of the card's memory.
         at: u64,
         r: *Report,
+        /// If all is well the space stays on for others, until `close`.
+        keep: bool = false,
 
         const Self = @This();
         const Engine = sdma.Session(Io);
@@ -355,6 +361,11 @@ pub fn Paging(comptime Io: type) type {
         /// Old entries of the space are not used any more.
         fn forget(p: Self, engine: Engine) !void {
             try engine.flush();
+            try p.forgetNow();
+        }
+
+        /// The tables have got to the card's memory.
+        fn forgetNow(p: Self) !void {
             try p.set(.forget, 1 << space | 0xf8_0000);
             var ms: u32 = 0;
             while (p.get(.forgot) & 1 << space == 0) : (ms += 1) {
@@ -462,11 +473,29 @@ pub fn Paging(comptime Io: type) type {
             p.r.spare = 0;
             for (0..page_len / 4) |i| p.r.spare += @intFromBool(words(area)[spare_at / 4 + i] != 0);
             if (std.meta.isError(result)) p.show();
-            // Off again.
-            try p.change(.context, 1, 0);
+            if (std.meta.isError(result) or !p.keep) try p.close() else p.r.open = t;
             try result;
             p.r.stage = "all done";
         }
+
+        /// Off again.
+        pub fn close(p: Self) !void {
+            p.r.open = null;
+            try p.change(.context, 1, 0);
+        }
+
+        /// For others who have pages in the space while it is on.
+        pub const Space = struct {
+            p: Self,
+
+            pub fn map(x: Space, va: u64, to: u64, flags: u64) !void {
+                try x.p.r.open.?.map(va, to, flags);
+            }
+
+            pub fn forget(x: Space) !void {
+                try x.p.forgetNow();
+            }
+        };
 
         fn use(p: Self, engine: Engine, area: [*]align(4096) volatile u8, t: *Tables) !void {
             // Only the way to the commands is tried.
@@ -760,6 +789,37 @@ test "entries, against a list written by hand" {
     try testing.expectError(error.TablesFull, t.map(0x1234_4033_5000, 0, 0));
     room[36] = 0x5000_0001;
     try testing.expectError(error.TablesWrong, t.map(0x1234_4013_5000, 0, 0));
+}
+
+test "a space that stays on, for others" {
+    var m: *Model = try .init();
+    defer m.deinit();
+    var r: Report = .{};
+    const p: Paging(*Model) = .{ .io = m, .n = &m.n, .at = Model.place, .r = &r, .keep = true };
+    try sdma.start(m, &m.e.m.n, .{ .base = sdma.Model.base, .end = sdma.Model.base + sdma.Model.size }, sdma.Model.size, sdma.Model.place, &m.e.r, p);
+    try testing.expectEqual(1, m.values.get(.context) & 1);
+    const x: Paging(*Model).Space = .{ .p = p };
+    // In a part that has no table yet; and the card is told, when the tables have got there.
+    try x.map(0x1234_5000_8000, 0x12_3000, Entry.readable | Entry.uncached);
+    try testing.expectEqual(13, r.open.?.used);
+    try testing.expectEqual(0x3_0000_0012_3021, (try r.open.?.entry(0x1234_5000_8000)).*);
+    try m.e.m.write(m.e.m.n.get(.flush), 0);
+    const asked = m.trace.items.len;
+    try x.forget();
+    try testing.expectEqual(asked + 1, m.trace.items.len);
+    try testing.expectEqual(.forget, m.trace.items[asked][0]);
+    try p.close();
+    try testing.expectEqual(0, m.values.get(.context) & 1);
+    try testing.expectEqual(null, r.open);
+    // Not after something went wrong.
+    var n: *Model = try .init();
+    defer n.deinit();
+    n.loses = true;
+    var q: Report = .{};
+    const bad: Paging(*Model) = .{ .io = n, .n = &n.n, .at = Model.place, .r = &q, .keep = true };
+    try testing.expectError(error.CopyWrong, sdma.start(n, &n.e.m.n, .{ .base = sdma.Model.base, .end = sdma.Model.base + sdma.Model.size }, sdma.Model.size, sdma.Model.place, &n.e.r, bad));
+    try testing.expectEqual(0, n.values.get(.context) & 1);
+    try testing.expectEqual(null, q.open);
 }
 
 test "a card that does something else" {

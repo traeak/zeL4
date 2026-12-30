@@ -4199,6 +4199,88 @@ What to find out in the steps: how large BAR 0 is at boot (4096 MiB, seen 2026-1
 firmware (yes, 2026-12-28, but not the memory's training); whether the copy engine needs the page tables (GART) if all is in the card's memory (no, 2026-12-28);
 and whether a card that Linux used before a warm restart differs from one just switched on.
 
+**M19. The AMD card: programs on it** (planned 2026-12-28). The second part of the native
+driver: `user/amdgpu` gives the card page tables, starts its compute engine, and has it run
+programs of ours, whose results are compared word for word. Still no Vulkan and no Linux
+below, the same card (M18), and no kernel change.
+
+Not in it: drawing, setting a screen's mode, clocks and fans, interrupts from the card, the machine's
+memory as seen by the card, a compiler from SPIR-V, and programs that the driver doesn't
+trust. What comes after: the compiler or the graphics engine, then the display.
+
+M18's rules stay: QEMU has no such card, so host tests with a model of it show that what is
+written is right, and only the stick shows that the card does it. A step that writes is relied on after it ran on the machine;
+every wait has an end; a line is printed before each thing the card is told, and the registers before anything is stopped.
+
+What the sources say (Linux's `amdgpu`, `v7.3`, read 2026-12-28; not tried on the card, but where it says so):
+
+- **The files needed have MIT's terms:** `gfxhub_v2_1.c`, `gfx_v10_0.c`, `nvd.h`, `amdgpu_vm.h` and
+  `amdgpu_amdkfd_gfx_v10_3.c`. Any other is looked at first.
+- **Sixteen address spaces,** by number. M18's copies used number 0 with its page tables off, by the memory's own
+  addresses. Linux gives 1 to 15 tables of four levels with 512 entries in each,
+  for 48 bits of address. An entry has the page's address and bits to read, write and execute.
+- **The copy engine can use such a space alone:** commands outside its ring are started with the number of
+  the space that they work in. So page tables can be tried with an engine that is known to work, before there is another.
+- **A bad address** goes to a page set aside for that, and a register says which space and which address it was, if the space is
+  set up so. Linux sets that page, and without it such an access would go wherever the register happens to point.
+- **The compute engine** has its firmware since M18 step 5. Its queue is described by a block in memory and by registers of the
+  same names. Linux writes the registers itself for the first queue only, and has that one start the others. One queue is enough here.
+- **The queue is told by a doorbell** that there is something new: a write to another range of the card (BAR 2), which is a new device
+  mapping, and the card has to be told to listen there. Linux's own queues of this engine have no other way on this
+  kind of card; for those of programs it also has the engine look once at a place in memory, when it starts one. That is the way out if the doorbell doesn't work.
+- **Settings before the first program:** a list of some registers' values for this chip (`golden_settings_gc_10_3_5`), and
+  how programs see memory (`SH_MEM_CONFIG`), for each space.
+
+**Where the programs' machine code comes from** (tried 2026-12-28, on the development machine): from Zig as it is. Its LLVM knows
+this chip as `gfx1034`, assembles for it, and compiles Zig for it (`-target amdgcn-amdhsa`, `callconv(.amdgcn_kernel)`).
+Thirteen instructions in a row of a program that Linux has as numbers (`gfx_v10_0_cleaner_shader.h`) came out as the same words. So nothing is to be
+installed, and no compiled file has to be in the repository. A program written in Zig can be
+run on the CPU too, and that is what the card's result is compared with.
+
+Steps, each with its own commit:
+
+1. **Page tables.** A space of its own (number 1), whose tables lie in the card's memory, and the copy
+   engine works in it. The pages of each buffer are scattered, so that a copy that ignores the tables is
+   wrong. Then a page without an entry, and one that may only be read, are written to: each has to be
+   reported, with its address, and nothing may change but the page set aside. After an entry is changed, the engine has to see the new one.
+   *Check: host tests, in which the model walks the tables with code of its own, and the entries are compared with a list written by hand. On the
+   machine: the copies, both reports, and all around them unchanged.*
+2. **The compute engine's queue.** The settings, one queue, and its doorbell. The queue writes a register, then a word in memory
+   through the space of step 1, then says that it is done. No program yet. *Check: the model, with the order of writes that Linux has. On the
+   machine: the register, the word and the end, each printed.*
+3. **A first program.** Written in assembly, a few instructions: each of 64 threads writes a number of its own.
+   Then the same in Zig, with a buffer's address and a number handed to it. *Check: when building, the
+   program's words are compared with a list written by hand, and what the card is told of its registers and memory with what the compiler says it needs.
+   On the machine: every word, and what is around them.*
+4. **Real work.** A larger program in Zig on all of the card's units: thousands of groups, memory shared in a group, and a barrier. The same
+   source runs on the CPU. Whole numbers only, so that both have to be equal to the bit. Then the card draws a picture into the part of
+   its memory that the screen shows. The kernel's console writes there too, so the picture comes last and stays for some seconds.
+   *Check: host tests of that source. On the machine: all words equal; how many units took part; the time of both, printed but not
+   compared; the picture's words, compared in memory of its own before it is shown; and the picture, by a video.*
+
+Risks:
+
+- **A program that never ends** can't be stopped by the driver yet: the card is switched off with the machine. So each one has a fixed number of rounds, and its wait ends
+  with a report.
+- **Clocks and fans** are as the card has them after its firmware was loaded; nobody asks for more, and Linux's talk with the
+  power controller is left out. Programs run for less than a second each.
+- **Step 1 may show nothing on a bad address,** if the engine stops there instead of going on. Then that check comes last, and the engine
+  is reset after it, as M18 step 6 does at its start.
+
+Decided by the user (2026-12-28):
+
+- **Zig, not Slang,** for the programs, but for the first few instructions of step 3 in assembly. Slang's output is SPIR-V, for
+  which a compiler to the card's instructions is needed, a milestone of its own.
+- **A picture by the card,** at the end of step 4, after the comparison.
+
+To confirm; until then as proposed:
+
+- **The card lent to QEMU** (VFIO, see M18) would save a boot from the stick for each try. Nothing in this plan needs
+  it. *Proposed: only if step 2 takes more than a few boots.*
+
+What to find out in the steps: whether an engine goes on after a bad address; whether the compute engine works
+without the power controller being told anything, as the copy engine does; and how many of the card's units are on.
+
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether
 they are right.
@@ -4493,7 +4575,7 @@ A staged path that gets pixels early and defers the hardest work:
 2. `virtio-gpu` with Venus in QEMU, which forwards Vulkan to the host. This
    lets a zeL4 backend for `zig-nographicsapi` be developed and tested long
    before a native driver exists.
-3. One native driver, for one GPU family you own: AMD's RDNA2 (M18).
+3. One native driver, for one GPU family you own: AMD's RDNA2 (M18, M19).
 
 NoGraphicsAPI's model (GPU pointers, application-owned heaps, no binding
 tables) is a good fit for a from-scratch driver because it needs far less API

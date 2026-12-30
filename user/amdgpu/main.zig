@@ -31,6 +31,7 @@ const discovery = @import("discovery.zig");
 const firmware = @import("firmware.zig");
 const pretend = @import("pretend.zig");
 const psp = @import("psp.zig");
+const paging = @import("paging.zig");
 const sdma = @import("sdma.zig");
 const state = @import("state.zig");
 const vbios = @import("vbios.zig");
@@ -315,6 +316,7 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     if (!std.mem.eql(u8, &mp0.version, &.{ 11, 0, 13 })) return error.NoFirmwareForIt;
     const numbers = try psp.numbers(parts);
     const copy_numbers = try sdma.numbers(parts);
+    const paging_numbers = try paging.numbers(parts);
     var room: [firmware.max_pieces]firmware.Piece = undefined;
     var engines: [psp.engines.len][]const u8 = undefined;
     const handover: psp.Pieces = if (options.pretend == .no) found: {
@@ -377,15 +379,17 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     }
     try result;
     print("ZEL4-AMDGPU-ENGINES-OK\n", .{});
-    try copyIt(io, &copy_numbers, m, plan);
+    try copyIt(io, &copy_numbers, &paging_numbers, m, plan);
 }
 
-/// Step 6. The engines have their firmware; the memory behind what that was handed over in is free.
-fn copyIt(io: *Io, numbers: *const sdma.Numbers, m: state.Memory, plan: psp.Plan) !void {
+/// M18 step 6, and with the engine that it starts M19 step 1. The engines have their firmware; the memory behind what that was handed over in is free.
+fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.Numbers, m: state.Memory, plan: psp.Plan) !void {
     const at = plan.work + psp.Plan.work_len;
-    if (plan.protected < at + sdma.area_len) return error.NoRoom;
+    if (plan.protected < at + sdma.area_len + paging.area_len) return error.NoRoom;
     var r: sdma.Report = .{};
-    const result = sdma.start(io, numbers, m, plan.size, at, &r);
+    var by_tables: paging.Report = .{};
+    const then: paging.Paging(*Io) = .{ .io = io, .n = paging_numbers, .at = at + sdma.area_len, .r = &by_tables };
+    const result = sdma.start(io, numbers, m, plan.size, at, &r, then);
     print("last: {s}; the word: ", .{r.stage});
     for ([_]?u32{ r.word, r.copied[0], r.copied[1] }, [_][]const u8{ "; the copies: ", ", ", "\n" }) |ms, after| {
         if (ms) |x| print("{d} ms{s}", .{ x, after }) else print("no{s}", .{after});
@@ -394,8 +398,29 @@ fn copyIt(io: *Io, numbers: *const sdma.Numbers, m: state.Memory, plan: psp.Plan
     print("compared: {d} words, wrong {d}", .{ r.compared, r.wrong });
     if (r.wrong != 0) print(", the first at 0x{x}", .{r.first});
     print("\n", .{});
-    try result;
+    if (!r.done) return result;
     print("ZEL4-AMDGPU-COPY-OK\n", .{});
+
+    const p = &by_tables;
+    print("by page tables ({d} of them), last: {s}; nothing: ", .{ p.tables, p.stage });
+    if (p.nothing) |ms| print("{d} ms", .{ms}) else print("no", .{});
+    print("; the copies:", .{});
+    for (p.copied) |ms| if (ms) |x| print(" {d} ms", .{x}) else print(" no", .{});
+    print("\n", .{});
+    for (p.faults, [_][]const u8{ "no page", "only for reading" }) |f, what| {
+        if (!f.tried) {
+            print("{s}: not tried\n", .{what});
+            continue;
+        }
+        print("{s}: {x:0>8} at 0x{x}", .{ what, f.status, f.at });
+        if (f.ms) |ms| print(", the engine went on after {d} ms", .{ms}) else print(", the engine did not go on", .{});
+        print("{s}\n", .{if (f.late) ", with the interrupts on" else ""});
+    }
+    print("compared: {d} words, wrong {d}", .{ p.compared, p.wrong });
+    if (p.wrong != 0) print(", the first at 0x{x}", .{p.first});
+    print("; changed in the spare page: {d}\n", .{p.spare});
+    try result;
+    print("ZEL4-AMDGPU-PAGES-OK\n", .{});
 }
 
 /// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.

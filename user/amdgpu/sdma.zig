@@ -154,6 +154,8 @@ pub const Error = error{
 
 pub const Report = struct {
     stage: []const u8 = "nothing",
+    /// The copies are right.
+    done: bool = false,
     /// After how many milliseconds the word was there, and the copies' numbers.
     word: ?u32 = null,
     copied: [2]?u32 = @splat(null),
@@ -197,6 +199,8 @@ const Packet = struct {
     const nop = 0;
     const copy = 1;
     const write = 2;
+    /// Commands somewhere else; the space they are in, and work in, goes to bit 16.
+    const indirect = 4;
     // Uncached.
     const fence = 5 | 3 << 16;
 };
@@ -218,7 +222,8 @@ fn expected(at: usize, done: usize) u32 {
     return pattern(at);
 }
 
-fn Session(comptime Io: type) type {
+/// The engine, while it runs. What is public is for the steps that use it (paging.zig).
+pub fn Session(comptime Io: type) type {
     return struct {
         io: Io,
         n: *const Numbers,
@@ -249,17 +254,19 @@ fn Session(comptime Io: type) type {
             try s.set(high, @intCast(v >> 32));
         }
 
-        fn begin(s: Self, stage: []const u8) void {
+        pub fn begin(s: Self, stage: []const u8) void {
             s.r.stage = stage;
             s.io.say("{s}\n", .{stage});
         }
 
-        fn flush(s: Self) !void {
+        /// What was written into the card's memory has got there.
+        pub fn flush(s: Self) !void {
             try s.set(.flush, 0);
             _ = s.io.read(card.register.memory_size);
         }
 
-        fn invalidate(s: Self) !void {
+        /// What is read from it now is new.
+        pub fn invalidate(s: Self) !void {
             try s.set(.invalidate, 1);
             _ = s.get(.invalidate);
         }
@@ -381,6 +388,37 @@ fn Session(comptime Io: type) type {
             }
         }
 
+        /// The `count` words at `va` in this space, a multiple of 8, are commands. How long until they
+        /// are done, which `fence` says, a number not used before; null: not in time.
+        pub fn inSpace(s: Self, space: u4, va: u64, count: u32, fence: u32) !?u32 {
+            const f = s.at + fence_at;
+            try s.send(&.{
+                // The next packet has to end at a multiple of 8 words.
+                Packet.nop,                              Packet.nop,
+                Packet.indirect | @as(u32, space) << 16, @truncate(va),
+                @intCast(va >> 32),                      count,
+                0,                                       0,
+                Packet.fence,                            @truncate(f),
+                @intCast(f >> 32),                       fence,
+            });
+            const ms = try s.until(fence_at, fence);
+            s.r.fence = s.words()[fence_at / 4];
+            return ms;
+        }
+
+        /// Again from the start, after something that it did not get over.
+        pub fn restart(s: Self) !void {
+            // Else the ring is still on while it is set up: a reset does not change that.
+            try s.stop();
+            s.words()[read_at / 4] = 0;
+            s.words()[read_at / 4 + 1] = 0;
+            s.words()[written_at / 4] = 0;
+            try s.flush();
+            s.r.written = 0;
+            try s.resetEngine();
+            try s.ring();
+        }
+
         fn prepare(s: Self) !void {
             for (0..data_at / 4) |i| s.words()[i] = 0;
             for (data_at / 4..area_len / 4) |i| s.words()[i] = pattern(4 * i);
@@ -432,8 +470,8 @@ fn Session(comptime Io: type) type {
 }
 
 /// `at`: where in the card's memory `area_len` bytes are that nobody else uses, a multiple of 1 MiB.
-/// The engines have their firmware.
-pub fn start(io: anytype, n: *const Numbers, memory: state.Memory, size: u64, at: u64, r: *Report) !void {
+/// The engines have their firmware. `then` has a `run` for the engine before it is stopped, or is {}.
+pub fn start(io: anytype, n: *const Numbers, memory: state.Memory, size: u64, at: u64, r: *Report, then: anytype) !void {
     std.debug.assert(at % mib == 0);
     const s: Session(@TypeOf(io)) = .{
         .io = io,
@@ -452,7 +490,11 @@ pub fn start(io: anytype, n: *const Numbers, memory: state.Memory, size: u64, at
     try s.hub();
     try s.resetEngine();
     try s.ring();
-    const result = s.use();
+    const result = both: {
+        s.use() catch |e| break :both e;
+        r.done = true;
+        if (@TypeOf(then) != void) then.run(s) catch |e| break :both e;
+    };
     // Before it is stopped, which changes them.
     try s.note();
     if (std.meta.isError(result)) s.show();
@@ -467,10 +509,10 @@ const testing = std.testing;
 
 /// The card, with two views of its memory as in psp.zig: `near` is what BAR 0 shows, `far` what the
 /// engine has. The engine works if all is set that it needs, and does what the ring says.
-const Model = struct {
-    const size = 8 * mib;
-    const base = 0x80_0000_0000;
-    const place = 3 * mib;
+pub const Model = struct {
+    pub const size = 16 * mib;
+    pub const base = 0x80_0000_0000;
+    pub const place = 3 * mib;
 
     near: []align(4096) u8,
     far: []align(4096) u8,
@@ -495,7 +537,15 @@ const Model = struct {
     broken: ?usize = null,
     broken_memory: bool = false,
 
-    fn wrong(m: *Model, what: []const u8) void {
+    /// Of paging.zig's model: where in the memory a space has this address, if it can be used so.
+    /// Null: the access goes nowhere.
+    walk: ?*const fn (m: *Model, space: u32, va: u64, writing: bool) ?usize = null,
+    /// The engine does not get over what the last commands did.
+    hangs: bool = false,
+    /// How much from `place` on may be used.
+    reach: usize = area_len,
+
+    pub fn wrong(m: *Model, what: []const u8) void {
         if (m.failure == null) m.failure = what;
     }
 
@@ -504,7 +554,7 @@ const Model = struct {
     }
 
     fn far_at(m: *Model, address: u64, len: usize) []u8 {
-        if (address < base + place or base + place + area_len < address + len) {
+        if (address < base + place or base + place + m.reach < address + len) {
             m.wrong("an address outside");
             return m.far[0..len];
         }
@@ -538,9 +588,17 @@ const Model = struct {
             .reset => if (before & 1 << 23 != 0 and v & 1 << 23 == 0) {
                 if (m.waits == 0) m.wrong("no time for the reset");
                 m.was_reset = true;
+                m.hangs = false;
                 m.values.set(.f32_cntl, 1);
             },
             .written_high => m.delay = 3,
+            .read_low => m.read_to = v,
+            // From now on it goes to where the memory says.
+            .ring_low => if (m.values.get(.ring) & 1 != 0) m.wrong("a ring that is on is changed"),
+            .ring => if (v & 1 != 0 and before & 1 == 0) {
+                const shadow = m.far_at(m.long(.poll_low, .poll_high), 8);
+                if (std.mem.readInt(u64, shadow[0..8], .little) != 0) m.wrong("an old idea of how far it is written");
+            },
             .f32_cntl => m.values.set(.status, if (v & 1 == 0) 0x77 else 0x1),
             else => {},
         }
@@ -554,9 +612,38 @@ const Model = struct {
     }
 
     /// The packets up to where the ring is written.
+    /// Commands in a space: copies only.
+    fn indirect(m: *Model, space: u32, va: u64, count: u32) void {
+        const walk = m.walk orelse return m.wrong("no spaces");
+        if (va % 32 != 0 or count % 8 != 0) return m.wrong("commands that can't be there");
+        var i: u32 = 0;
+        while (i < count) {
+            var w: [7]u32 = @splat(0);
+            for (&w, 0..) |*x, j| if (i + j < count) {
+                const at = walk(m, space, va + 4 * (i + j), false) orelse return m.wrong("commands without a page");
+                x.* = std.mem.readInt(u32, m.far[at..][0..4], .little);
+            };
+            switch (w[0]) {
+                0 => i += 1,
+                1 => {
+                    if (1 << 22 < w[1] + 1 or w[2] != 0) return m.wrong("a copy that can't be");
+                    const from = @as(u64, w[4]) << 32 | w[3];
+                    const to = @as(u64, w[6]) << 32 | w[5];
+                    for (0..w[1] + 1) |k| {
+                        const a = walk(m, space, from + k, false) orelse continue;
+                        const b = walk(m, space, to + k, true) orelse continue;
+                        m.far[b] = m.far[a];
+                    }
+                    i += 7;
+                },
+                else => return m.wrong("a command not known"),
+            }
+        }
+    }
+
     fn go(m: *Model) void {
         const v = &m.values;
-        if (v.get(.ring) & 1 == 0 or v.get(.f32_cntl) & 1 != 0) return;
+        if (m.hangs or v.get(.ring) & 1 == 0 or v.get(.f32_cntl) & 1 != 0) return;
         if (!m.was_reset) return m.wrong("not reset");
         if (v.get(.ring) & 0x3e != 10 << 1 or v.get(.ring) & 1 << 12 == 0) return m.wrong("the ring's size");
         if (v.get(.minor) != 0 or v.get(.doorbell) & 1 << 28 != 0 or v.get(.poll) & 4 == 0) return m.wrong("how far it is written");
@@ -593,7 +680,13 @@ const Model = struct {
                     std.mem.writeInt(u32, m.far_at(@as(u64, w[2]) << 32 | w[1], 4)[0..4], w[3], .little);
                     break :count 4;
                 },
-                else => return m.wrong("a packet not known"),
+                else => count: {
+                    if (w[0] & 0xfff0_ffff != 4) return m.wrong("a packet not known");
+                    if ((m.read_to / 4 + 6) % 8 != 0 or w[4] != 0 or w[5] != 0) m.wrong("where the commands are");
+                    m.indirect(w[0] >> 16, @as(u64, w[2]) << 32 | w[1], w[3]);
+                    if (m.hangs) return;
+                    break :count 6;
+                },
             };
             m.read_to += 4 * count;
             if (written < m.read_to) m.wrong("a packet not all written");
@@ -604,7 +697,7 @@ const Model = struct {
     }
 
     pub fn area(m: *Model, at: u64, len: usize) ![*]align(4096) volatile u8 {
-        try testing.expectEqual(place, at);
+        try testing.expect(at == place or at == place + area_len and m.reach == 2 * area_len);
         try testing.expectEqual(area_len, len);
         return @alignCast(m.near[@intCast(at)..].ptr);
     }
@@ -618,11 +711,11 @@ const Model = struct {
     }
 };
 
-const Run = struct {
+pub const Run = struct {
     m: Model,
     r: Report = .{},
 
-    fn init() !Run {
+    pub fn init() !Run {
         var made: discovery.Made = .init(&discovery.navi24);
         var room: [64]discovery.Part = undefined;
         var run: Run = .{ .m = .{
@@ -642,14 +735,14 @@ const Run = struct {
         return run;
     }
 
-    fn deinit(x: *Run) void {
+    pub fn deinit(x: *Run) void {
         testing.allocator.free(x.m.near);
         testing.allocator.free(x.m.far);
         x.m.trace.deinit(testing.allocator);
     }
 
     fn go(x: *Run) !void {
-        const result = start(&x.m, &x.m.n, .{ .base = Model.base, .end = Model.base + Model.size }, Model.size, Model.place, &x.r);
+        const result = start(&x.m, &x.m.n, .{ .base = Model.base, .end = Model.base + Model.size }, Model.size, Model.place, &x.r, {});
         if (x.m.failure) |f| {
             std.debug.print("the model: {s}\n", .{f});
             return error.TestUnexpectedResult;
@@ -670,7 +763,7 @@ test "the engine is set up in the order that Linux has" {
         // the hub, and its cache
         .{ .agp_base, 0 },            .{ .agp_first, 0xff_ffff },
         .{ .agp_last, 0 },            .{ .system_first, 0x20_0000 },
-        .{ .system_last, 0x20_001f }, .{ .tlb, 0xffff_dfdf },
+        .{ .system_last, 0x20_003f }, .{ .tlb, 0xffff_dfdf },
         .{ .l2, 0xfc0b_fefd },        .{ .l2_2, 0x103 },
         .{ .l2_3, 0x8013_0009 },      .{ .l2_4, 0x1 },
         .{ .l2_5, 0x3fe0 },

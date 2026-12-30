@@ -6,6 +6,7 @@ pub const card = @import("card.zig");
 pub const discovery = @import("discovery.zig");
 pub const firmware = @import("firmware.zig");
 pub const state = @import("state.zig");
+pub const paging = @import("paging.zig");
 pub const pretend = @import("pretend.zig");
 pub const psp = @import("psp.zig");
 pub const sdma = @import("sdma.zig");
@@ -16,6 +17,7 @@ test {
     _ = discovery;
     _ = firmware;
     _ = state;
+    _ = paging;
     _ = psp;
     _ = sdma;
     _ = vbios;

@@ -4258,6 +4258,37 @@ Steps, each with its own commit:
    *Check: host tests of that source. On the machine: all words equal; how many units took part; the time of both, printed but not
    compared; the picture's words, compared in memory of its own before it is shown; and the picture, by a video.*
 
+*Status: step 1 done (2026-12-28).*
+
+- Step 1: `user/amdgpu/paging.zig` gives the card a space of its own (number 1), with tables of four levels in the card's
+  memory, and the copy engine works in it, right after M18 step 6's copies and before it is stopped. `sdma.zig` got what that needs: commands
+  in a space, and a start from new.
+  - **On the machine (2026-12-28, one boot):** `ZEL4-AMDGPU-PAGES-OK` and `failures=0`. The commands that do nothing, the four copies and the two
+    refused writes each took 1 ms at most, 0 of 786432 words were wrong after each copy, and nothing changed in the spare page. The card
+    reported 00141a50 at 0x123440120000 (no page) and 00141a40 at 0x123440110000 (only for reading), the addresses written to, both in space 1 and as
+    writes, with the fault interrupts off; the engine went on by itself after both. The picture stayed.
+  - **What is done:** first commands that do nothing, so that a card that does not get to them by the tables is told from one that does not
+    copy. Then 1 MiB copied from 256 pages to 256 others, all scattered over 3 MiB, and 0x12344 bytes that neither start nor end at
+    a page; both ranges go over the end of a table, one of the third level, the other of the second. Then a page to an address that
+    is moved to another page and copied to again. Then a write where no page is, and one to a page that is only for
+    reading. After each, all 3 MiB are compared.
+  - **What goes wrong stays in the card's memory.** Linux has an access without a page go to one in the machine's memory
+    (`ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY`), and M18 step 6 sets that bit too, without a page for it. Here the bit
+    is cleared first, and a spare page of the card's takes it.
+  - **A fault is read from the registers,** as nobody takes the card's interrupts. If nothing is reported, it is tried once more with the space's
+    fault interrupts on, as Linux has them; they are off again for the next fault. If the engine does not get over a fault, it is reset. The output says which it was.
+  - Pages may be read, written and executed, as Linux has its own, but for the one that is only for reading.
+  - A mistake found by a planted bug: when the engine was started again, its ring was set up while it was on, as a reset does not
+    switch it off. Now it is stopped first.
+  - Planted, 39 bugs in `paging.zig` and `sdma.zig`, each caught by the host tests of the final source; three of them only after the model was made
+    stricter (a wrong copy, an old idea of how far the ring is written, and tables that the card does not have yet).
+  - Tried once in QEMU (2026-12-28), with an image for that alone: the area is mapped, the tables are written, and all is compared. That
+    was before the commands that do nothing were added; nothing in QEMU answers them.
+  - Not tested: on the card, the ways out for when something goes wrong (the fault interrupts, the reset of the engine), as nothing did; more than one space; larger pages; pages in the machine's memory.
+  - The matrix (2026-12-29, on `weak-agent`): everything passed but one part of the long run in Debug under KVM: in `test-sel4test-iommu` the reference
+    kernel's own sel4test hung in `DOMAINS0005`, with no failed test before it, until its limit of 300 s. That step was run once more, alone, on the same
+    sources, and passed (27 of 27). The emulator runs were cut off by a restart of the machine during the first one, and all three were started again from the beginning.
+
 Risks:
 
 - **A program that never ends** can't be stopped by the driver yet: the card is switched off with the machine. So each one has a fixed number of rounds, and its wait ends

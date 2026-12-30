@@ -8,6 +8,7 @@ pub const firmware = @import("firmware.zig");
 pub const state = @import("state.zig");
 pub const pretend = @import("pretend.zig");
 pub const psp = @import("psp.zig");
+pub const sdma = @import("sdma.zig");
 pub const vbios = @import("vbios.zig");
 
 test {
@@ -16,6 +17,7 @@ test {
     _ = firmware;
     _ = state;
     _ = psp;
+    _ = sdma;
     _ = vbios;
 }
 

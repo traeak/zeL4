@@ -31,6 +31,7 @@ const discovery = @import("discovery.zig");
 const firmware = @import("firmware.zig");
 const pretend = @import("pretend.zig");
 const psp = @import("psp.zig");
+const sdma = @import("sdma.zig");
 const state = @import("state.zig");
 const vbios = @import("vbios.zig");
 const options = @import("options");
@@ -313,6 +314,7 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     const mp0 = discovery.find(parts, state.mp0) orelse return error.NoSecurityProcessor;
     if (!std.mem.eql(u8, &mp0.version, &.{ 11, 0, 13 })) return error.NoFirmwareForIt;
     const numbers = try psp.numbers(parts);
+    const copy_numbers = try sdma.numbers(parts);
     var room: [firmware.max_pieces]firmware.Piece = undefined;
     var engines: [psp.engines.len][]const u8 = undefined;
     const handover: psp.Pieces = if (options.pretend == .no) found: {
@@ -375,6 +377,25 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     }
     try result;
     print("ZEL4-AMDGPU-ENGINES-OK\n", .{});
+    try copyIt(io, &copy_numbers, m, plan);
+}
+
+/// Step 6. The engines have their firmware; the memory behind what that was handed over in is free.
+fn copyIt(io: *Io, numbers: *const sdma.Numbers, m: state.Memory, plan: psp.Plan) !void {
+    const at = plan.work + psp.Plan.work_len;
+    if (plan.protected < at + sdma.area_len) return error.NoRoom;
+    var r: sdma.Report = .{};
+    const result = sdma.start(io, numbers, m, plan.size, at, &r);
+    print("last: {s}; the word: ", .{r.stage});
+    for ([_]?u32{ r.word, r.copied[0], r.copied[1] }, [_][]const u8{ "; the copies: ", ", ", "\n" }) |ms, after| {
+        if (ms) |x| print("{d} ms{s}", .{ x, after }) else print("no{s}", .{after});
+    }
+    print("the ring: read {d} of {d} bytes, by its register {d}; fence {x}, status {x:0>8} {x:0>8}, utcl1 {x:0>8} {x:0>8}, fault {x:0>8}\n", .{ r.read, r.written, r.read_by_register, r.fence, r.status[0], r.status[1], r.utcl1[0], r.utcl1[1], r.fault });
+    print("compared: {d} words, wrong {d}", .{ r.compared, r.wrong });
+    if (r.wrong != 0) print(", the first at 0x{x}", .{r.first});
+    print("\n", .{});
+    try result;
+    print("ZEL4-AMDGPU-COPY-OK\n", .{});
 }
 
 /// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.

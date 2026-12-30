@@ -3980,7 +3980,7 @@ Steps, each with its own commit:
    plan, to be split if it turned out too much.)
 
 *Status: steps 1 to 3 done (written 2026-12-26, on the machine 2026-12-27); step 4 done, without the memory's training
-(2026-12-27); step 5 done (2026-12-28).*
+(2026-12-27); steps 5 and 6 done (2026-12-28).*
 
 - **On the machine** (2026-12-27, the stick with step 3's files, `weak-agent`, a Ryzen 5 3600, SKIM-window kernels): all
   eleven entries passed. `amdgpu` gave `34 parts, digest 0x7a93afd3`, the list Linux has; the table was read
@@ -4154,6 +4154,31 @@ Steps, each with its own commit:
     are there, none more than the MiB by which they are handed over, and 0xa00000 bytes of the stand-in's memory can be mapped and written.
   - Not tested: what an engine does with its firmware (step 6 has the first one work), and a piece that is refused, but for host tests. In QEMU the
     stand-in never gets this far.
+- Step 6: `user/amdgpu/sdma.zig` starts the card's copy engine (SDMA 5.2.5) after step 5. It gets a ring in the card's memory,
+  writes a word by it, and makes two copies: 1 MiB, and 0x12344 bytes that neither start nor end at a page, from inside
+  the first one's source.
+  - **On the machine** (2026-12-28, from the stick, by a video): the word was there after 1 ms, and so was each copy; 0 of 786432 words
+    wrong after each; the ring read to its end, 192 bytes, by memory and by register; no fault; `ZEL4-AMDGPU-COPY-OK`,
+    `failures=0`. The picture stayed all the time. A cold start, and to be switched off afterwards, as in step 4.
+  - So the engine works with the page tables off (`GCVM_CONTEXT0_CNTL` was 007ffe80, bit 0 clear) and without a word to the power
+    controller. Before this step the engine was halted (`f32_cntl` 1).
+  - If the word or a copy fails, the registers are printed before the engine is stopped.
+  - **What is compared:** 3 MiB, before the first copy and after each: the copies, what they were made from, and all
+    around them, with a pattern that has another value in each word.
+  - **The order is Linux's:** the hub's settings are written again, in case the engines' start changed them, and its cache is set up; the
+    engine is reset, let go, and given its ring.
+  - **Unlike Linux:** no page tables, as all is in the card's memory, which the hub reaches without; no doorbell, the
+    registers say how far the ring is written, and also the place in memory where the engine may look; no time slices
+    (`PHASE0_QUANTUM`), as there is one ring; and the graphics engine is not set up first.
+  - **If the engine does not answer** on another card, look first at: the page tables (`GCVM_CONTEXT0_CNTL`, which Linux turns on), the fault register,
+    and whether the engine has a clock without what Linux tells the power controller.
+  - Planted, 24 bugs, all caught by the host tests. One mistake found by reading: the engine's status was read only after it was stopped.
+  - Tried once in QEMU (2026-12-28), with an image for that alone: the area is mapped, written and compared, the stand-in's silent
+    engine reported (`EngineSilent`) and stopped.
+  - Not tested: an engine that fails on a real card; a ring that wraps, as 192 bytes of it are used; copies between the card's and the machine's memory.
+  - Its matrix was interrupted: `weak-agent` was restarted by accident in the first emulator run. After that Linux's driver was not on
+    the card, and `test-venus` failed on both kernels ("no drm render node available") until the machine had been switched off
+    fully. The three emulator runs were then done again from the start, and passed; the others had passed at once.
 
 Decisions to confirm; until then as proposed:
 
@@ -4171,7 +4196,7 @@ Decisions to confirm; until then as proposed:
   machine has no serial port.*
 
 What to find out in the steps: how large BAR 0 is at boot (4096 MiB, seen 2026-12-27); whether the picture survives the
-firmware (yes, 2026-12-28, but not the memory's training); whether the copy engine needs the page tables (GART) if all is in the card's memory;
+firmware (yes, 2026-12-28, but not the memory's training); whether the copy engine needs the page tables (GART) if all is in the card's memory (no, 2026-12-28);
 and whether a card that Linux used before a warm restart differs from one just switched on.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT

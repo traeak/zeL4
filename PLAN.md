@@ -4258,7 +4258,7 @@ Steps, each with its own commit:
    *Check: host tests of that source. On the machine: all words equal; how many units took part; the time of both, printed but not
    compared; the picture's words, compared in memory of its own before it is shown; and the picture, by a video.*
 
-*Status: steps 1 to 3 done (2026-12-30).*
+*Status: done (2026-12-28 to 2026-12-30), steps 1 to 4.*
 
 - Step 1: `user/amdgpu/paging.zig` gives the card a space of its own (number 1), with tables of four levels in the card's
   memory, and the copy engine works in it, right after M18 step 6's copies and before it is stopped. `sdma.zig` got what that needs: commands
@@ -4335,6 +4335,30 @@ Steps, each with its own commit:
   - The matrix (2026-12-30, on `weak-agent`) had two hangs of the reference kernel, none of zeL4. ReleaseSafe, KVM: `devices` in `test-ref-smp` (Skylake-Server, `-smp 8`) stopped after
     "an interrupt before the next child has it", probably upstream bug 5 again (M8), which is not shown; the step passed when run again (145 of 145). Debug, KVM: its own sel4test
     with the console (`test-fbcon-ref-grub`) stopped in `DOMAINS0005`, as in step 1's matrix, with no failed test before it; the step passed when run again. All else passed at once.
+- Step 4: `user/amdgpu/work.zig` has the card do work on all of its units, and draw a picture on the screen, after step 3's programs and from the same
+  queue. The programs are `mix.zig` and `picture.zig` in `user/amdgpu/programs`; the CPU runs the same source.
+  - **On the machine (2026-12-30, one boot of step 4's image, which has the checks of steps 2 to 4):** `ZEL4-AMDGPU-WORK-OK` and `failures=0`, as the user saw it, and the picture was on the screen for its ten seconds. Nothing was filmed, so
+    the figures it printed are not known. Still open: how many units took part, the times of the card and the CPU, and the video that was planned.
+  - **The work:** 4096 groups of 64 threads. Each thread makes a number in 1000 rounds; then the group mixes them in six stages, each by 512 bytes
+    that the group shares and a barrier, after which each number depends on all 64. So a missing barrier or memory that is not shared is
+    wrong in the result. All 262144 words are compared with the CPU's, and the output has the time of both.
+  - **How many units took part:** each group writes the register that says where it runs (`HW_ID1`, its fields from Linux's `gc_10_3_0`), and
+    the different ones are counted: pairs of units, and the four parts of each. Printed, not compared; that each group wrote something is.
+  - **The group's memory** is for the driver to ask for, in blocks of 512 bytes (LLVM's "User Guide for AMDGPU Backend"); the compiler leaves that place empty.
+  - **The picture** is the Mandelbrot set in a white frame, in whole numbers, as large as the screen, but at most 1920x1200. It is drawn twice: into
+    memory of its own, where all is compared, and, only if that is right, onto the screen, where it is compared too. Then nothing is printed for
+    ten seconds, as the console would write over it, and then the step's own memory is compared once more. Without a usable screen of the card's, the second is left out, and the output says so.
+  - `paging.zig` has room for 32 tables, not 16, so its commands and spare page moved.
+  - A mistake that the model found: the size of the group's memory was put into the wrong bits, for want of brackets.
+  - Zig can't write a program's listing and its object in one go: LLVM then fails with "Cannot select: intrinsic %llvm.amdgcn.if". One at a time is fine.
+  - Planted: 71 bugs in `work.zig`, `program.zig` and the two programs, all but one caught by the host tests or by an assertion, four only after the tests were made
+    stricter; and step 3's 84 again, as the start of a program moved in `program.zig`. The one that is missed has all stages write to the same half of the
+    group's memory: that part of `mix.zig` runs on the card only.
+  - The host tests can't show that the card's code does what the CPU's does: both come from one source, but the model runs the CPU's.
+    They compare the CPU's with numbers made by another program in another language, and count the barriers in the card's code.
+  - Tried once in QEMU (2026-12-29), with an image for that alone: once with the card's screen (800x600 from the memory's start, 3328 bytes a line), once
+    with one of 3840x2160. The pages are mapped by the real tables, the CPU does its part (435 ms), and all is written and compared. As the stand-in never answers, `ProgramStays` is reported for each. It has only 96 MiB, so the check that all fits was left out there.
+  - Not tested: on the card, the ways out for when something goes wrong; a screen larger than the picture; a screen with other than 32 bits a point (refused).
 
 Risks:
 

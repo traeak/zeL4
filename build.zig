@@ -2827,11 +2827,10 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
 /// What user/amdgpu takes for a card in QEMU.
 const AmdPretend = enum { no, direct, index, train, hand };
 
-/// One that `zig build` alone does not build.
 /// The programs that user/amdgpu has the card run (M19), compiled for that by Zig's own LLVM, always the same way.
 fn amdPrograms(b: *std.Build, module: *std.Build.Module) void {
     const card = b.resolveTargetQuery(.{ .cpu_arch = .amdgcn, .os_tag = .amdhsa, .cpu_model = .{ .explicit = &std.Target.amdgcn.cpu.gfx1034 } });
-    for ([_][]const u8{ "first", "numbers" }) |name| {
+    for ([_][]const u8{ "first", "numbers", "mix", "picture" }) |name| {
         const assembly = std.mem.eql(u8, name, "first");
         const program = b.createModule(.{
             .root_source_file = if (assembly) null else b.path(b.fmt("user/amdgpu/programs/{s}.zig", .{name})),
@@ -2845,6 +2844,7 @@ fn amdPrograms(b: *std.Build, module: *std.Build.Module) void {
     }
 }
 
+/// One that `zig build` alone does not build.
 fn userImageOnly(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,

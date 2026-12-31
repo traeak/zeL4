@@ -13,6 +13,7 @@ pub const program = @import("program.zig");
 pub const psp = @import("psp.zig");
 pub const sdma = @import("sdma.zig");
 pub const vbios = @import("vbios.zig");
+pub const work = @import("work.zig");
 
 test {
     _ = card;
@@ -25,6 +26,7 @@ test {
     _ = psp;
     _ = sdma;
     _ = vbios;
+    _ = work;
 }
 
 test "the file that stands in for a card" {

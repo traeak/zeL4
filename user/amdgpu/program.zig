@@ -52,6 +52,8 @@ pub const Program = struct {
     arguments_len: u32,
     /// 32 threads at a time, not 64.
     narrow: bool,
+    /// Memory that a group shares, in bytes.
+    group_len: u32,
 
     pub const Bad = error{
         NotAnObject,
@@ -131,7 +133,7 @@ pub const Program = struct {
             if ((s.kind == std.elf.SHT_RELA or s.kind == std.elf.SHT_REL) and s.info == text.section and s.bytes.len != 0) return error.NotWhole;
         }
         const wants = try int(u16, about, 56);
-        const p: Program = .{
+        var p: Program = .{
             .code = std.mem.bytesAsSlice(u32, text.bytes),
             .resources = .{ try int(u32, about, 48), try int(u32, about, 52), try int(u32, about, 44) },
             .given = try int(u32, about, 52) >> 1 & 0x1f,
@@ -139,9 +141,13 @@ pub const Program = struct {
             .has_arguments = wants & 1 << 3 != 0,
             .arguments_len = try int(u32, about, 8),
             .narrow = wants & 1 << 10 != 0,
+            .group_len = try int(u32, about, 0),
         };
-        // No memory of its group or of its own, and nothing else in its registers.
-        if (try int(u32, about, 0) != 0 or try int(u32, about, 4) != 0 or p.resources[1] & 1 != 0) return error.WantsMore;
+        // No memory of its own, and nothing else in its registers.
+        if (try int(u32, about, 4) != 0 or p.resources[1] & 1 != 0) return error.WantsMore;
+        // That of its group is for the driver to say, in blocks; the compiler leaves the place empty.
+        if (max_group_len < p.group_len or p.resources[1] & 0x1ff << 15 != 0) return error.WantsMore;
+        p.resources[1] |= (p.group_len + group_block - 1) / group_block << 15;
         if (wants & ~@as(u16, 1 | 1 << 3 | 1 << 10) != 0 or try int(u16, about, 58) != 0) return error.WantsMore;
         const usual = 4 * @as(u32, @intFromBool(p.has_buffer)) + 2 * @as(u32, @intFromBool(p.has_arguments));
         if (p.given < usual or max_given < p.given) return error.WantsMore;
@@ -154,7 +160,10 @@ pub const Program = struct {
 /// So many registers can be filled from the queue.
 const max_given = 16;
 
-const Packets = struct {
+const max_group_len = 0x1_0000;
+const group_block = 512;
+
+pub const Packets = struct {
     words: [64]u32 = undefined,
     len: usize = 0,
 
@@ -182,7 +191,7 @@ const Packets = struct {
     const given = 0x1be0;
 
     /// Have `groups` groups of `in_group` threads each run the program whose instructions are at `code`.
-    fn of(program: Program, code: u64, values: []const u32, groups: u32, in_group: u32) Packets {
+    pub fn of(program: Program, code: u64, values: []const u32, groups: u32, in_group: u32) Packets {
         std.debug.assert(values.len == program.given and code % 256 == 0);
         var p: Packets = .{};
         // What the caches hold of memory is written to it and forgotten, instructions too, as in Linux before a job.
@@ -294,10 +303,69 @@ const second_from = 0xe00;
 const seed = 0x1234_5678;
 
 /// s_code_end, which compilers put behind a program: the card reads ahead.
-const behind = 0xbf9f_0000;
+pub const behind = 0xbf9f_0000;
 
 fn pattern(at: usize) u32 {
     return @truncate((at / 4 + 1) *% 0x9fb2_1c65_1e98_df25 >> 20);
+}
+
+/// Has a program run, and says what became of it.
+pub fn Launcher(comptime Io: type) type {
+    return struct {
+        io: Io,
+        n: *const Numbers,
+        /// Threads, 32 at a time, that are still there when it does not end.
+        left: *u32,
+
+        const Self = @This();
+
+        fn get(s: Self, name: Name) u32 {
+            return s.io.read(s.n.get(name));
+        }
+
+        fn set(s: Self, name: Name, v: u32) !void {
+            try s.io.write(s.n.get(name), v);
+        }
+
+        /// One word that a unit knows of the threads of number `wave`.
+        fn ofThreads(s: Self, wave: u32, word: u32) !u32 {
+            try s.set(.thread_index, wave | word << 16);
+            return s.get(.thread_data);
+        }
+
+        /// Threads that are there though all should have ended: where they are, and why.
+        fn lookAtThreads(s: Self) !void {
+            s.io.say("  threads of queues at work: {x:0>8}\n", .{s.get(.active)});
+            const all = 1 << 31 | 1 << 30 | 1 << 29;
+            errdefer s.set(.which, all) catch {};
+            for (0..2) |half| for (0..32) |unit| {
+                try s.set(.which, @intCast(half << 8 | unit));
+                for (0..20) |i| {
+                    const wave: u32 = @intCast(i);
+                    const status = try s.ofThreads(wave, 0x102);
+                    if (status & 1 << 16 == 0) continue;
+                    s.left.* += 1;
+                    if (4 < s.left.*) continue;
+                    s.io.say("  half {d}, unit {d}, {d}: status {x:0>8}, trap {x:0>8}, at 0x{x}, instruction {x:0>8}, threads {x:0>8}\n", .{
+                        half, unit, wave, status, try s.ofThreads(wave, 0x103), @as(u64, try s.ofThreads(wave, 0x109)) << 32 | try s.ofThreads(wave, 0x108), try s.ofThreads(wave, 0x10a), try s.ofThreads(wave, 0x27e),
+                    });
+                }
+            };
+            try s.set(.which, all);
+            // Which numbers units have is not in Linux's source, so all that there may be are asked.
+            s.io.say("  found, of 64 units asked: {d} times 32 threads\n", .{s.left.*});
+        }
+
+        /// Nothing is printed if it ended.
+        pub fn launch(s: Self, queue: anytype, p: Packets, r: *Run) !void {
+            r.ms = try queue.do(p.words[0..p.len]);
+            r.fault = s.get(.fault);
+            r.fault_at = (@as(u64, s.get(.fault_high)) << 32 | s.get(.fault_low)) << 12;
+            if (r.ms != null) return;
+            s.io.say("  it did not end; fault {x:0>8} at 0x{x}\n", .{ r.fault, r.fault_at });
+            try s.lookAtThreads();
+        }
+    };
 }
 
 pub fn Programs(comptime Io: type, comptime Space: type) type {
@@ -312,14 +380,6 @@ pub fn Programs(comptime Io: type, comptime Space: type) type {
         programs: [2]Program,
 
         const Self = @This();
-
-        fn get(s: Self, name: Name) u32 {
-            return s.io.read(s.n.get(name));
-        }
-
-        fn set(s: Self, name: Name, v: u32) !void {
-            try s.io.write(s.n.get(name), v);
-        }
 
         fn begin(s: Self, stage: []const u8) void {
             s.r.stage = stage;
@@ -374,45 +434,11 @@ pub fn Programs(comptime Io: type, comptime Space: type) type {
             try s.tables.forget();
         }
 
-        /// One word that a unit knows of the threads of number `wave`.
-        fn ofThreads(s: Self, wave: u32, word: u32) !u32 {
-            try s.set(.thread_index, wave | word << 16);
-            return s.get(.thread_data);
-        }
-
-        /// Threads that are there though all should have ended: where they are, and why.
-        fn lookAtThreads(s: Self) !void {
-            s.io.say("  threads of queues at work: {x:0>8}\n", .{s.get(.active)});
-            const all = 1 << 31 | 1 << 30 | 1 << 29;
-            errdefer s.set(.which, all) catch {};
-            for (0..2) |half| for (0..32) |unit| {
-                try s.set(.which, @intCast(half << 8 | unit));
-                for (0..20) |i| {
-                    const wave: u32 = @intCast(i);
-                    const status = try s.ofThreads(wave, 0x102);
-                    if (status & 1 << 16 == 0) continue;
-                    s.r.left += 1;
-                    if (4 < s.r.left) continue;
-                    s.io.say("  half {d}, unit {d}, {d}: status {x:0>8}, trap {x:0>8}, at 0x{x}, instruction {x:0>8}, threads {x:0>8}\n", .{
-                        half, unit, wave, status, try s.ofThreads(wave, 0x103), @as(u64, try s.ofThreads(wave, 0x109)) << 32 | try s.ofThreads(wave, 0x108), try s.ofThreads(wave, 0x10a), try s.ofThreads(wave, 0x27e),
-                    });
-                }
-            };
-            try s.set(.which, all);
-            // Which numbers units have is not in Linux's source, so all that there may be are asked.
-            s.io.say("  found, of 64 units asked: {d} times 32 threads\n", .{s.r.left});
-        }
-
         fn one(s: Self, queue: anytype, i: usize, values: []const u32, groups: u32) !void {
             const r = &s.r.runs[i];
             const p: Packets = .of(s.programs[i], code_va[i], values, groups, threads);
-            r.ms = try queue.do(p.words[0..p.len]);
-            r.fault = s.get(.fault);
-            r.fault_at = (@as(u64, s.get(.fault_high)) << 32 | s.get(.fault_low)) << 12;
-            if (r.ms == null) {
-                s.io.say("  it did not end; fault {x:0>8} at 0x{x}\n", .{ r.fault, r.fault_at });
-                try s.lookAtThreads();
-            }
+            const launcher: Launcher(Io) = .{ .io = s.io, .n = s.n, .left = &s.r.left };
+            try launcher.launch(queue, p, r);
             try s.compare(queue, i + 1);
             if (r.ms) |ms| s.io.say("  after {d} ms", .{ms}) else s.io.say("  so far", .{});
             s.io.say("; {d} of {d} words wrong\n", .{ s.r.wrong, s.r.compared });
@@ -737,8 +763,9 @@ test "an object file that is refused" {
         .{ 0x30, 0x36, error.NotForThisCard },
         // For the instructions instead of the description.
         .{ relocation + 0x2c, 1, error.NotWhole },
-        // Memory of its group, and of its own; and who sees to that.
-        .{ about + 0, 4, error.WantsMore },
+        // Too much memory of its group, and a place that is not empty; its own, and who sees to that.
+        .{ about + 2, 2, error.WantsMore },
+        .{ about + 54, 1, error.WantsMore },
         .{ about + 4, 4, error.WantsMore },
         .{ about + 52, 5, error.WantsMore },
         // Stops, and rights.

@@ -217,9 +217,9 @@ pub const Report = struct {
 pub const area_len = 4 * mib;
 
 const tables_at = 0;
-const tables_room = 16;
-const commands_at = 0x1_0000;
-const spare_at = 0x1_1000;
+const tables_room = 32;
+const commands_at = 0x2_0000;
+const spare_at = 0x2_1000;
 const data_at = mib;
 /// All of these are compared.
 const frames = (area_len - data_at) / page_len;
@@ -660,7 +660,7 @@ const Model = struct {
                 // Tables: valid, and nothing else.
                 if (a & 0xfff != 1) return m.fault(va, writing);
                 const at = a - 1 + va / div % 512 * 8;
-                if (at < place or place + 0x1_0000 <= at) {
+                if (at < place or place + 0x2_0000 <= at) {
                     e.wrong("a table outside");
                     return null;
                 }
@@ -695,14 +695,14 @@ test "the space is set up in the order that Linux has" {
     defer m.deinit();
     var r: Report = .{};
     try m.go(&r);
-    // The spare page is at 0x711000.
+    // The spare page is at 0x721000.
     const want = [_]struct { Name, u32 }{
         // sdma.zig's
         .{ .l2, 0xfc0b_fefd },
         .{ .l2, 0xfc0b_f6fd },
-        .{ .nowhere_low, 0x711 },
+        .{ .nowhere_low, 0x721 },
         .{ .nowhere_high, 0 },
-        .{ .spare_low, 0x711 },
+        .{ .spare_low, 0x721 },
         .{ .spare_high, 0 },
         .{ .fault_cntl2, 0x4_1000 },
         .{ .same_from_low, 0xffff_ffff },

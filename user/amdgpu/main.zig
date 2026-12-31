@@ -7,7 +7,8 @@
 //   Step 3, what state it is in (state.zig).
 //   Step 4, if it is built with `start`: its security processor is started with AMD's firmware
 //   (psp.zig, vbios.zig, firmware.zig). The first that writes to the card. Then its copy engine
-//   (sdma.zig), and of M19 its page tables (paging.zig), its compute engine (compute.zig), and programs of ours on that (program.zig).
+//   (sdma.zig), and of M19 its page tables (paging.zig), its compute engine (compute.zig), programs of ours on that (program.zig), and
+//   work for all of its units and a picture (work.zig).
 //
 // Steps 1 and 3 write nothing to the card, not even to size its BARs, but for one thing: if the
 // table, at the end of the card's memory, is not seen through BAR 0, it writes to two registers
@@ -38,6 +39,7 @@ const paging = @import("paging.zig");
 const sdma = @import("sdma.zig");
 const state = @import("state.zig");
 const vbios = @import("vbios.zig");
+const work = @import("work.zig");
 const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -229,6 +231,15 @@ const Io = struct {
         if (options.paged) pause(5 * second);
     }
 
+    /// Time to look at the picture.
+    pub fn hold(_: *Io) void {
+        pause(10 * second);
+    }
+
+    pub fn micros(_: *Io) u64 {
+        return rdtsc() / (second / 1_000_000);
+    }
+
     pub fn memory(io: *Io, at: u64, len: usize) ?[*]const volatile u32 {
         if (io.memory_len < len or io.memory_len - len < at) return null;
         const p = io.dev.map(io.memory_at + at, len, t.seL4_CanRead, t.seL4_X86_Uncacheable) catch |e| {
@@ -339,6 +350,7 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     const compute_numbers = try compute.numbers(parts);
     const program_numbers = try program.numbers(parts);
     const programs = [_]program.Program{ try .parse(@embedFile("first_program"), "first"), try .parse(@embedFile("numbers_program"), "numbers") };
+    const work_programs = [_]program.Program{ try .parse(@embedFile("mix_program"), "mix"), try .parse(@embedFile("picture_program"), "picture") };
     var room: [firmware.max_pieces]firmware.Piece = undefined;
     var engines: [psp.engines.len][]const u8 = undefined;
     const handover: psp.Pieces = if (options.pretend == .no) found: {
@@ -401,13 +413,13 @@ fn startIt(io: *Io, parts: []const discovery.Part, m: state.Memory, size: u64) !
     }
     try result;
     print("ZEL4-AMDGPU-ENGINES-OK\n", .{});
-    try copyIt(io, &copy_numbers, &paging_numbers, &compute_numbers, &program_numbers, programs, m, plan);
+    try copyIt(io, &copy_numbers, &paging_numbers, &compute_numbers, &program_numbers, programs, work_programs, m, plan);
 }
 
 /// M18 step 6, and with the engine that it starts M19 step 1. The engines have their firmware; the memory behind what that was handed over in is free.
-fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.Numbers, compute_numbers: *const compute.Numbers, program_numbers: *const program.Numbers, programs: [2]program.Program, m: state.Memory, plan: psp.Plan) !void {
+fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.Numbers, compute_numbers: *const compute.Numbers, program_numbers: *const program.Numbers, programs: [2]program.Program, work_programs: [2]program.Program, m: state.Memory, plan: psp.Plan) !void {
     const at = plan.work + psp.Plan.work_len;
-    if (plan.protected < at + sdma.area_len + paging.area_len + compute.area_len + program.area_len) return error.NoRoom;
+    if (plan.protected < at + sdma.area_len + paging.area_len + compute.area_len + program.area_len + work.most_len) return error.NoRoom;
     var r: sdma.Report = .{};
     var by_tables: paging.Report = .{};
     const then: paging.Paging(*Io) = .{ .io = io, .n = paging_numbers, .at = at + sdma.area_len, .r = &by_tables, .keep = true };
@@ -444,18 +456,64 @@ fn copyIt(io: *Io, numbers: *const sdma.Numbers, paging_numbers: *const paging.N
     try result;
     print("ZEL4-AMDGPU-PAGES-OK\n", .{});
     // The space is still on.
-    const computed = computeIt(io, compute_numbers, program_numbers, programs, .{ .p = then }, m, at + sdma.area_len + paging.area_len);
+    const computed = computeIt(io, compute_numbers, program_numbers, programs, work_programs, .{ .p = then }, m, at + sdma.area_len + paging.area_len);
     try then.close();
     try computed;
 }
 
-/// M19 step 2: the compute engine, with the space of step 1, and on its queue step 3. The copy engine is stopped.
-fn computeIt(io: *Io, numbers: *const compute.Numbers, program_numbers: *const program.Numbers, programs: [2]program.Program, tables: paging.Paging(*Io).Space, m: state.Memory, at: u64) !void {
+/// The words that the CPU makes to compare the card's with.
+var made: [work.made_len]u32 = @splat(0);
+
+const Space = paging.Paging(*Io).Space;
+const Programs = program.Programs(*Io, Space);
+const Work = work.Work(*Io, Space);
+
+/// Steps 3 and 4, one after the other.
+const Both = struct {
+    programs: Programs,
+    work: Work,
+
+    pub fn run(b: Both, queue: anytype) !void {
+        try b.programs.run(queue);
+        try b.work.run(queue);
+    }
+};
+
+/// The screen that the boot loader handed over, if it is in this card's memory. `look` has found that the card shows it.
+fn screenOf(io: *Io) ?work.Screen {
+    const h = handed orelse return null;
+    const at = h.in(io.memory_at, io.memory_len) orelse return null;
+    const s: work.Screen = .{ .at = at, .width = h.width, .height = h.height, .pitch = h.pitch };
+    _ = s.size() catch |e| {
+        print("no picture for this screen: error.{s}\n", .{@errorName(e)});
+        return null;
+    };
+    return s;
+}
+
+/// M19 step 2: the compute engine, with the space of step 1, and on its queue steps 3 and 4. The copy engine is stopped.
+fn computeIt(io: *Io, numbers: *const compute.Numbers, program_numbers: *const program.Numbers, programs: [2]program.Program, work_programs: [2]program.Program, tables: Space, m: state.Memory, at: u64) !void {
     var r: compute.Report = .{};
     var ran: program.Report = .{};
-    const Programs = program.Programs(*Io, paging.Paging(*Io).Space);
-    const then: Programs = .{ .io = io, .n = program_numbers, .tables = tables, .at = at + compute.area_len, .r = &ran, .area = try io.area(at + compute.area_len, program.area_len), .programs = programs };
-    const c: compute.Compute(*Io, paging.Paging(*Io).Space, Programs) = .{ .io = io, .n = numbers, .tables = tables, .base = m.base, .at = at, .r = &r, .area = try io.area(at, compute.area_len), .then = then };
+    const programs_at = at + compute.area_len;
+    const work_at = programs_at + program.area_len;
+    const first: Programs = .{ .io = io, .n = program_numbers, .tables = tables, .at = programs_at, .r = &ran, .area = try io.area(programs_at, program.area_len), .programs = programs };
+    var screen = screenOf(io);
+    var shown: ?[*]align(4096) volatile u8 = null;
+    if (screen) |s| {
+        // In whole blocks of 2 MiB, so that few frames are needed. What was tried before the screen is not to fail with it.
+        const block = 2 << 20;
+        const from = s.at & ~@as(u64, block - 1);
+        const seen = std.mem.alignForward(u64, s.at + @as(u64, s.pitch) * s.height, block) - from;
+        if (io.area(from, seen)) |p| shown = @alignCast(p + @as(usize, @intCast((s.at - from) & ~@as(u64, 4095)))) else |e| {
+            print("the screen can't be seen here, so it gets no picture: error.{s}\n", .{@errorName(e)});
+            screen = null;
+        }
+    }
+    const len = try work.areaLen(screen);
+    var worked: work.Report = .{};
+    const then: Both = .{ .programs = first, .work = .{ .io = io, .n = program_numbers, .tables = tables, .at = work_at, .r = &worked, .area = (try io.area(work_at, len))[0..len], .programs = work_programs, .screen = screen, .shown = shown, .made = &made } };
+    const c: compute.Compute(*Io, Space, Both) = .{ .io = io, .n = numbers, .tables = tables, .base = m.base, .at = at, .r = &r, .area = try io.area(at, compute.area_len), .then = then };
     const result = c.run();
     print("the compute engine, last: {s}; status {x:0>8} {x:0>8} {x:0>8}, fault {x:0>8}\n", .{ r.stage, r.engine_status, r.stalled, r.fetcher_status, r.fault });
     for (r.queues, [_][]const u8{ "the driver's queue", "the programs' queue" }) |q, name| {
@@ -481,8 +539,19 @@ fn computeIt(io: *Io, numbers: *const compute.Numbers, program_numbers: *const p
     if (ran.wrong != 0) print(", the first at 0x{x}: {x:0>8} instead of {x:0>8}", .{ ran.first, ran.is, ran.wanted });
     if (ran.left != 0) print("; left: {d} times 32 threads", .{ran.left});
     print("\n", .{});
-    try result;
+    if (!std.mem.eql(u8, ran.stage, "all done")) return result;
     print("ZEL4-AMDGPU-PROGRAM-OK\n", .{});
+
+    print("work, last: {s}; the card:", .{worked.stage});
+    for (worked.runs) |x| if (x.ms) |ms| print(" {d} ms", .{ms}) else print(" no", .{});
+    print("; the CPU: {d} ms\n", .{worked.cpu_ms});
+    print("on {d} pairs of units, {d} parts of them; a picture of {d}x{d}, {s}\n", .{ worked.pairs, worked.parts, worked.size[0], worked.size[1], if (worked.shown) "shown" else "not shown" });
+    print("compared: {d} words, wrong {d}", .{ worked.compared, worked.wrong });
+    if (worked.wrong != 0) print(", the first at 0x{x}: {x:0>8} instead of {x:0>8}", .{ worked.first, worked.is, worked.wanted });
+    if (worked.left != 0) print("; left: {d} times 32 threads", .{worked.left});
+    print("\n", .{});
+    try result;
+    print("ZEL4-AMDGPU-WORK-OK\n", .{});
 }
 
 /// Memory of the machine's, zeroed; `len` is a multiple of 2 MiB. For good.

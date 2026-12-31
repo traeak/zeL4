@@ -2,7 +2,8 @@
 //
 // A USB controller of the xHCI kind (M20): taken over from the firmware,
 // stopped, reset and started again, commands, and what is in its ports. The
-// caller fetches the answers. Single-threaded.
+// caller fetches the answers. What is done with a device, device.zig has.
+// Single-threaded.
 //
 // Its registers are reached through `regs`, which has
 //   len() usize, read(offset) u32, write(offset, u32), read8, write8,
@@ -39,6 +40,10 @@
 
 const std = @import("std");
 const ring = @import("ring.zig");
+pub const usb = @import("usb.zig");
+pub const Device = @import("device.zig").Device;
+
+pub const Speed = usb.Speed;
 
 pub const Trb = ring.Trb;
 pub const page = 4096;
@@ -89,7 +94,11 @@ const event_busy = 1 << 3;
 /// 125 us between interrupts, in units of 250 ns.
 const moderation = 500;
 
+const port_enabled = 1 << 1;
+const port_reset = 1 << 4;
 const port_power = 1 << 9;
+const port_came_or_went = 1 << 17;
+const port_was_reset = 1 << 21;
 /// The bits of a port that do something when written as they were read.
 const port_actions = 0x80ff_01ff;
 
@@ -115,6 +124,22 @@ pub const Error = ring.Error || error{
     Failed,
     /// So many events that no answer came between them.
     TooManyEvents,
+    /// A command came to nothing (`code` says why).
+    Refused,
+    /// The port has no device any more, or another one.
+    Gone,
+    /// The port's reset does not end, or leaves it off.
+    PortNotReset,
+    /// Not one of the speeds a keyboard has.
+    OtherSpeed,
+    /// The device will not do what it was asked.
+    Stalled,
+    /// Something went wrong on the way to the device or back (`code`).
+    TransferFailed,
+    /// What the device says of itself can't be.
+    BadDescriptor,
+    /// The controller has set its endpoint up, and it does not run.
+    EndpointOff,
 };
 
 const most_scratch = 256;
@@ -124,7 +149,7 @@ const most_slots = 16;
 /// Of the memory: a page with the list of the devices' contexts and, in its
 /// second half, that of the pages that the controller wants for itself; one with
 /// the commands and, in its second half, where the events are; the events; and
-/// then those pages.
+/// then those pages, and those for devices (device.zig).
 const pages = struct {
     const contexts = 0;
     const commands = 1;
@@ -134,6 +159,9 @@ const pages = struct {
 const half = page / 2;
 pub const commands_len = 32;
 pub const events_len = page / ring.trb_bytes;
+/// Devices at a time: one that is kept, and one that is looked at.
+pub const areas = 2;
+pub const area_pages = 3;
 
 pub const About = struct {
     /// 0x100 is 1.0.
@@ -185,7 +213,7 @@ pub const About = struct {
 
     /// How much memory `Controller.init` takes.
     pub fn bytes(a: About) usize {
-        return (pages.scratch + @as(usize, a.scratch)) * page;
+        return (pages.scratch + @as(usize, a.scratch) + areas * area_pages) * page;
     }
 };
 
@@ -276,27 +304,6 @@ fn waitHalted(regs: anytype, about: About, halted: bool) Error!bool {
     return false;
 }
 
-/// How fast a device is. One of 480 Mb/s may say 12 until its port is reset.
-pub const Speed = enum(u4) {
-    none = 0,
-    full = 1,
-    low = 2,
-    high = 3,
-    super = 4,
-    _,
-
-    pub fn text(s: Speed) []const u8 {
-        return switch (s) {
-            .none => "no speed",
-            .full => "12 Mb/s",
-            .low => "1.5 Mb/s",
-            .high => "480 Mb/s",
-            .super => "5 Gb/s",
-            _ => "faster",
-        };
-    }
-};
-
 pub const Port = struct {
     raw: u32,
 
@@ -304,7 +311,7 @@ pub const Port = struct {
         return p.raw & 1 != 0;
     }
     pub fn enabled(p: Port) bool {
-        return p.raw & 2 != 0;
+        return p.raw & port_enabled != 0;
     }
     pub fn powered(p: Port) bool {
         return p.raw & port_power != 0;
@@ -328,6 +335,13 @@ pub fn Controller(comptime Regs: type) type {
         /// Events seen on the way: that a port changed, and others.
         port_changes: usize = 0,
         other_events: usize = 0,
+        memory: []align(page) volatile u8,
+        address: u64,
+        /// What the last command or transfer that failed came to.
+        code: u8 = 0,
+        /// It did not answer a command, and may still use a device's memory: no
+        /// more devices.
+        broken: bool = false,
 
         /// Start it. It was reset, may be a bus master, and finds the memory at
         /// that address.
@@ -353,11 +367,13 @@ pub fn Controller(comptime Regs: type) type {
             var c: Self = .{
                 .regs = regs,
                 .about = about,
+                .memory = memory,
+                .address = address,
                 .commands = .init(commands, address + pages.commands * page),
                 .events = .init(events, address + pages.events * page),
             };
 
-            regs.write(o + oper.slots, @min(about.slots, most_slots));
+            regs.write(o + oper.slots, c.slots());
             // Those bits that are set are cleared by that.
             regs.write(o + oper.status, regs.read(o + oper.status));
             regs.write(o + oper.notifications, 0);
@@ -405,16 +421,65 @@ pub fn Controller(comptime Regs: type) type {
 
         /// What the oldest command came to, within so many milliseconds.
         pub fn answer(c: *Self, ms: usize) Error!Done {
+            const e = try c.wait(.command_done, 0, ms);
+            try c.commands.done(ring.pointer(e));
+            return .{ .code = @intCast(e[2] >> 24), .slot = @intCast(e[3] >> 24) };
+        }
+
+        /// One command, with nothing else under way. The slot it was for.
+        pub fn command(c: *Self, trb: Trb) Error!u8 {
+            try c.add(trb);
+            c.go();
+            const d = c.answer(1000) catch |e| {
+                c.broken = true;
+                return e;
+            };
+            if (d.code != 1) {
+                c.code = d.code;
+                return error.Refused;
+            }
+            return d.slot;
+        }
+
+        /// What became of a transfer of that device's endpoint.
+        pub fn transferred(c: *Self, slot: u8, endpoint: u5, ms: usize) Error!Trb {
+            return c.wait(.transfer_event, @as(u32, slot) << 24 | @as(u32, endpoint) << 16, ms);
+        }
+
+        /// There is something for that device's endpoint to do.
+        pub fn knock(c: *const Self, slot: u8, endpoint: u5) void {
+            c.regs.write(c.about.doorbells + 4 * @as(usize, slot), endpoint);
+        }
+
+        /// The memory for a device, and where the controller finds it.
+        pub fn area(c: *const Self, n: usize) struct { []align(page) volatile u8, u64 } {
+            std.debug.assert(n < areas);
+            const at = (pages.scratch + @as(usize, c.about.scratch) + n * area_pages) * page;
+            return .{ @alignCast(c.memory[at..][0 .. area_pages * page]), c.address + at };
+        }
+
+        /// Where the controller finds that device's contexts, or 0.
+        pub fn setContexts(c: *const Self, slot: u8, address: u64) void {
+            const list: [*]volatile u64 = @ptrCast(@alignCast(c.memory[pages.contexts * page ..].ptr));
+            list[slot] = address;
+        }
+
+        pub fn slots(c: *const Self) u8 {
+            return @min(c.about.slots, most_slots);
+        }
+
+        /// The next event of that type, and if it is a transfer's, of `whose`.
+        fn wait(c: *Self, want: ring.Type, whose: u32, ms: usize) Error!Trb {
             const step = 20;
             var waited: usize = 0;
             var seen: usize = 0;
             while (true) {
                 if (c.take()) |e| {
-                    switch (ring.typeOf(e)) {
-                        .command_done => {
-                            try c.commands.done(ring.pointer(e));
-                            return .{ .code = @intCast(e[2] >> 24), .slot = @intCast(e[3] >> 24) };
-                        },
+                    const kind = ring.typeOf(e);
+                    if (kind == want and (want != .transfer_event or e[3] & 0xff1f_0000 == whose)) return e;
+                    switch (kind) {
+                        // Nobody waits for one.
+                        .command_done => return error.OtherEntry,
                         .port_change => c.port_changes += 1,
                         // It has lost events, or worse.
                         .controller_event => return error.Failed,
@@ -442,6 +507,31 @@ pub fn Controller(comptime Regs: type) type {
 
         fn portAt(c: *const Self, n: u8) usize {
             return c.about.operational + oper.port + 16 * @as(usize, n);
+        }
+
+        /// Reset the port, which switches it on for the device in it. What it
+        /// says after that is the device's speed. The device may be spoken to.
+        pub fn resetPort(c: *Self, n: u8) Error!Port {
+            const before = try c.port(n);
+            if (!before.hasDevice()) return error.Gone;
+            const keep = before.raw & ~@as(u32, port_actions);
+            // What is left over from earlier.
+            c.regs.write(c.portAt(n), keep | port_was_reset | port_came_or_went);
+            c.regs.write(c.portAt(n), keep | port_reset);
+            for (0..100) |_| {
+                c.regs.ms(10);
+                const p = try c.port(n);
+                if (!p.hasDevice()) return error.Gone;
+                // Some do not say that it is over, but it is.
+                if (p.raw & port_was_reset == 0 and p.raw & port_reset != 0) continue;
+                c.regs.write(c.portAt(n), p.raw & ~@as(u32, port_actions) | port_was_reset);
+                // FreeBSD gives it 10 ms to recover.
+                c.regs.ms(50);
+                const after = try c.port(n);
+                if (!after.hasDevice() or after.raw & port_came_or_went != 0) return error.Gone;
+                return if (after.enabled()) after else error.PortNotReset;
+            }
+            return error.PortNotReset;
         }
 
         /// Switch the ports on that are not, and wait until no device has come
@@ -476,5 +566,6 @@ pub const nothing: Trb = .{ 0, 0, 0, ring.control(.nothing) };
 
 test {
     _ = ring;
+    _ = usb;
     _ = @import("model.zig");
 }

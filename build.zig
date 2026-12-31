@@ -946,7 +946,7 @@ pub fn build(b: *std.Build) void {
             zel4: std.Build.LazyPath,
             args: []const []const u8 = &.{},
             devices: []const []const u8 = &.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0,port=1,usb_version=1", "-device", "usb-mouse,bus=x0.0,port=3" },
-            says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2" },
+            says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2, keyboards: 1", "keyboard 0627:0001 in port 5, 12 Mb/s, endpoint 0 of 8 bytes" },
         };
         // Two controllers, of two kinds, and one device of each speed QEMU has.
         const two: []const []const u8 = &.{
@@ -957,6 +957,17 @@ pub fn build(b: *std.Build) void {
             "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
             "-device", "usb-storage,bus=x0.0,port=1,drive=u0",
         };
+        // Two keyboards among others, one of which has packets of 64 bytes at 12 Mb/s.
+        const many: []const []const u8 = &.{
+            "-device", "qemu-xhci,id=x0,p2=6,p3=0",
+            "-device", "usb-ccid,bus=x0.0,port=1",
+            "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
+            "-device", "usb-kbd,bus=x0.0,port=3",
+            "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
+            "-device", "usb-storage,bus=x0.0,port=4,drive=u0",
+            "-device", "usb-hub,bus=x0.0,port=5",
+            "-device", "usb-tablet,bus=x0.0,port=6",
+        };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -965,8 +976,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
             .{ .name = "vtd", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" } },
             .{ .name = "amd", .task = iommu.keyboard, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" } },
-            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 3" } },
-            .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0"} },
+            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 1", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
+            .{ .name = "many", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = many, .says = &.{ "12 Mb/s, class 00, endpoint 0 of 64 bytes", "class 09", "another keyboard", "ports with a device: 6, keyboards: 2", "keyboard 0627:0001 in port 2, 12 Mb/s" } },
+            .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0, keyboards: 0"} },
         }) |c| for (cpus) |cpu| {
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
@@ -2245,7 +2257,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
-            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "USB controllers: 1, started: 1, ports with a device: 1", "ZEL4-KEYBOARD-OK" } },
+            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "USB controllers: 1, started: 1, ports with a device: 1, keyboards: 1", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },

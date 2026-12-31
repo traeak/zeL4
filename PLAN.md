@@ -4403,7 +4403,7 @@ What is known:
 - Not known, as it takes root there: the size of the real controllers' contexts (32 or 64 bytes), how many pages they want for themselves, and
   what the firmware does with them. Step 1's stick entry prints it.
 - **Sources:** FreeBSD's `sys/dev/usb/controller/xhci.c`, `xhci.h`, `xhcireg.h` and `sys/dev/hid/hkbd.c` (BSD-2-Clause), with their notices
-  in the files that follow them. Linux's drivers are GPL-2.0 and are not looked at. Intel's specification is under an agreement for whoever adopts it, and is not used.
+  in the files that follow them; for step 2 also `usb.h`, `usbhid.h`, `usb_hub.c`, `usb_device.c`, `usb_request.c` and `usb_parse.c` of `sys/dev/usb` (all BSD-2-Clause, release 14.2). Linux's drivers are GPL-2.0 and are not looked at. Intel's specification is under an agreement for whoever adopts it, and is not used.
 
 Steps, each with its own commit:
 
@@ -4453,6 +4453,35 @@ Steps, each with its own commit:
   - Emulator, Debug: `devices` was too slow in `test-ref-iommu` and `test-amd-iommu`: its parent has 90 ms to stop `edu`'s driver and make the device a bus master again, as the transfer takes 100 ms. Five boots
     missed that on a busy machine (two of them the reference's), and two in a first rerun (one of them the reference's), with a load of 27 on 16 threads at its end. A second rerun, with a load of 2.7 (median), passed. Nothing else failed in them.
 - Not tested: a controller with ports that are switched off (the model only), one that has only 32 address bits, and more than one PCI bus with controllers on it, but on the machine.
+
+*Status: step 2 done (2026-12-31).*
+
+**Step 2, the keyboard, found** (`user/xhci`: `usb.zig`, `device.zig`):
+
+- Each device in a port is asked for its descriptors, after its port was reset; the first boot keyboard gets its configuration, its endpoint, reports of the fixed form, and is told to send them only when something changes.
+  All others are forgotten again. A device is tried twice, half a second apart, as FreeBSD does.
+- **The speed is read after the reset.** Before it, the machine's Bluetooth radio says none, and QEMU's devices of 480 Mb/s say so already.
+- **Devices of 5 Gb/s and more are left alone,** not even asked, as the plan has none of USB 3's speeds. On the machine that is the stick.
+- Pauses: 50 ms after a reset (FreeBSD: 10), 10 ms after the address (as FreeBSD).
+- The interval is a power of two of 125 us, the longest that is not longer than what the keyboard asks for: 8 ms for 10.
+- A controller that does not answer a command, or does not give a slot back, may still write to the device's memory. It gets no more devices.
+- The output ends with a few lines for each controller and the keyboard, so that one photograph has all of it.
+- **In QEMU:** a keyboard at 12 Mb/s and at 480 Mb/s, two of them, beside a mouse, a tablet, a hub, a card reader (packets of 64 bytes at 12 Mb/s, which the controller has to be told) and a disk at both speeds.
+- **Host tests:** the machine's own keyboard, with the descriptors its Linux has, at 1.5 Mb/s, with contexts of both sizes. The model refuses an address or a request that comes before the pauses the standard asks for, contexts at the
+  wrong place, a wrong speed, port or packet size. Devices that stall, do not answer, take no address at first or ever, are pulled out during the reset, and have descriptors that are cut off, too long or go round in a circle.
+- Planted, one at a time: 38 bugs, for the host tests. 37 are caught, five of them only after the tests got what they lacked; the last costs a second and nothing else (a command to a controller that is known not to answer).
+  One gap was the driver's: a controller that did not answer the first command for a device was asked again.
+- **On the machine** (2026-12-31, `weak-agent`, one boot, photographed): failures=0. The keyboard is found in port 2 of 0a:00.3 and set up: 0d62:3f41, 1.5 Mb/s, 8 bytes for endpoint 0, 59 bytes of descriptors, interfaces 03.01.01 and
+  03.00.00, endpoint 81 of 8 bytes, every 8 ms. The stick's port was left alone. The chipset's controller (1022:43ee) has contexts of 32 bytes and wants 31 pages for itself; so the machine has both sizes.
+  Its radio was asked too, as nothing failed, but what it said was no longer on the screen.
+- **The matrix** (2026-12-31) passes under KVM and the emulator, in Debug and ReleaseSafe, with one rerun:
+  - Emulator, ReleaseSafe: **zeL4 failed `MULTICORE0002`** of sel4test once, in `test-usb` (the SKIM window on four cores, QEMU with 12 CPUs): a thread moved to another core had not counted in 10 ms. The reference passed it,
+    and so did zeL4's other four-core boots. `test-usb`, run once more by itself, passed.
+  - **That failure is not explained**, like the one of `MULTICORE0005` in M9's step 1, which gives a moved thread 10 ms too. The machine was busy (an encoder on nine of 16 threads, a load of 28 at the end), so the time may have been too short;
+    but the same boot, repeated four times on each kernel with a load of 54 to 69, passed that test every time, so this is not shown. It is too few to rule out a rare bug of zeL4's. This step changes nothing in the kernel, `libsel4` or
+    sel4test. One of the reference's four boots hung in `MULTICORE0003`, after that test.
+  - A first pair of KVM runs was thrown away: Debug and ReleaseSafe had been built at once with one cache, and wrote over each other's logs. They need a `--cache-dir` each.
+- Not tested: a device that needs the second try, but in the model; a keyboard behind a hub (not planned); two keyboards on two controllers.
 
 Decisions, as proposed:
 

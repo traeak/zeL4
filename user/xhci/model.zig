@@ -8,6 +8,7 @@
 const std = @import("std");
 const ring = @import("ring.zig");
 const xhci = @import("xhci.zig");
+const usb = @import("usb.zig");
 
 const Trb = ring.Trb;
 const page = xhci.page;
@@ -30,7 +31,71 @@ const Fault = enum {
     chatters,
 };
 
+/// A device for one of its ports. It holds the driver to the pauses that the
+/// standard asks for, and to sizes that it can work with.
+const Gadget = struct {
+    speed: usb.Speed = .low,
+    /// What the port says before its reset.
+    speed_before: usb.Speed = .low,
+    device: []const u8 = &usb.hp.device,
+    configuration: []const u8 = &usb.hp.configuration,
+    /// How long the port's reset takes, or null: it does not end.
+    reset_ms: ?u32 = 50,
+    /// The port does not say that its reset is over.
+    quiet_reset: bool = false,
+    /// It is on after its reset.
+    enabled: bool = true,
+    /// Requests that it does not know.
+    stalls: []const u8 = &.{},
+    /// So many times it does not answer the first request.
+    silent: usize = 0,
+    /// So many times it takes no address.
+    deaf: usize = 0,
+    /// It takes no address until so long after its first reset.
+    wakes_ms: u32 = 0,
+    first_reset: ?u64 = null,
+    /// It is pulled out during the reset, so many times.
+    loose: usize = 0,
+    /// The controller sets its endpoint up without starting it.
+    endpoint_off: bool = false,
+    /// It answers with so many bytes less than it has.
+    less: usize = 0,
+
+    resets: usize = 0,
+    reset_done: ?u64 = null,
+    ready_at: u64 = 0,
+    addressed_at: ?u64 = null,
+    configured: u8 = 0,
+    boot: bool = false,
+    idle: bool = false,
+    requests: usize = 0,
+
+    fn packet(g: *const Gadget) u16 {
+        return g.device[7];
+    }
+};
+
+/// What it knows of a slot.
+const Slot = struct {
+    on: bool = false,
+    port: u8 = 0,
+    packet: u16 = 0,
+    from: u64 = 0,
+    cycle: u32 = 1,
+    halted: bool = false,
+    /// Behind endpoint 0.
+    endpoint: u5 = 0,
+    period: u32 = 0,
+    reports: u64 = 0,
+};
+
 const Model = struct {
+    gadgets: [32]?*Gadget = @splat(null),
+    slot: [17]Slot = @splat(.{}),
+    /// It has no slot to give.
+    no_slots: bool = false,
+    /// It takes none back.
+    keeps_slots: bool = false,
     fault: Fault = .none,
     memory: []align(page) u8 = &.{},
     /// Where it finds that.
@@ -150,7 +215,10 @@ const Model = struct {
         if (0x3000 <= at and at < 0x3000 + 4 * m.lists.len) return m.lists[(at - 0x3000) / 4];
         if (at == m.runtime + 0x28) return m.table_size;
         const o = m.operational;
-        if (o + 0x400 <= at and at < o + 0x400 + 16 * @as(usize, m.ports)) return m.port[(at - o - 0x400) / 16];
+        if (o + 0x400 <= at and at < o + 0x400 + 16 * @as(usize, m.ports)) {
+            m.portNow((at - o - 0x400) / 16);
+            return m.port[(at - o - 0x400) / 16];
+        }
         if (at == o + 0) {
             // The reset's bit goes first, and some time later it is ready.
             if (m.ready_at <= m.now_us +| 2000) m.command &= ~@as(u32, 2);
@@ -185,6 +253,10 @@ const Model = struct {
             if (!m.running()) return m.blame("a doorbell while it is stopped");
             return m.work();
         }
+        if (m.doorbells < at and at <= m.doorbells + 4 * @as(usize, m.slots)) {
+            if (v != 1) return m.blame("a doorbell for another endpoint than 0");
+            return m.control((at - m.doorbells) / 4);
+        }
         if (at < o) return m.blame("a register written that is not to be");
         if (at == o + 0) {
             if (v & 2 != 0) {
@@ -199,10 +271,31 @@ const Model = struct {
         }
         if (!m.was_reset) return m.blame("written before the reset was done");
         if (o + 0x400 <= at and at < o + 0x400 + 16 * @as(usize, m.ports)) {
-            const p = &m.port[(at - o - 0x400) / 16];
-            if (v & 0x80ff_01ff != 0) m.blame("a port told more than to be on");
+            const i = (at - o - 0x400) / 16;
+            const p = &m.port[i];
+            m.portNow(i);
+            // To switch it off is one of them.
+            if (v & 0x80dd_01ef != 0) m.blame("a port told more than to be on, to be reset, and that it was heard");
+            if (v & 1 << 9 == 0) m.blame("a port switched off");
             m.port_write += 1;
             p.* |= v & 1 << 9;
+            p.* &= ~(v & 0x22_0000);
+            if (v & 1 << 4 != 0) {
+                const g = m.gadgets[i] orelse return m.blame("a port reset that has no device");
+                if (p.* & 0x22_0000 != 0) m.blame("a reset with something left over");
+                if (g.speed == .super) m.blame("a reset of a port that needs none");
+                g.resets += 1;
+                if (g.first_reset == null) g.first_reset = m.now_us;
+                g.addressed_at = null;
+                g.configured = 0;
+                g.boot = false;
+                g.reset_done = if (g.reset_ms) |n| m.now_us + 1000 * n else null;
+                p.* = p.* & ~@as(u32, 0x3c02) | 1 << 4;
+                if (g.loose != 0) {
+                    g.loose -= 1;
+                    p.* |= 1 << 17;
+                }
+            }
             return;
         }
         if (at == o + 4) {
@@ -260,6 +353,213 @@ const Model = struct {
         }
     }
 
+    /// Port i (from 0), after the time that has passed.
+    fn portNow(m: *Model, i: usize) void {
+        const g = m.gadgets[i] orelse return;
+        const p = &m.port[i];
+        if (p.* & 1 << 4 == 0 or g.reset_done == null or m.now_us < g.reset_done.?) return;
+        p.* = p.* & ~@as(u32, 1 << 4) | if (g.enabled) @as(u32, 2) | @as(u32, @backingInt(g.speed)) << 10 else 0;
+        if (!g.quiet_reset) p.* |= 1 << 21;
+        g.ready_at = g.reset_done.? + 10_000;
+    }
+
+    fn put(m: *Model, i: usize, g: *Gadget) void {
+        m.gadgets[i] = g;
+        // On, and it has come. One of 5 Gb/s needs no reset.
+        m.port[i] = if (g.speed == .super) 0x0002_1203 else 0x0002_02e1 | @as(u32, @backingInt(g.speed_before)) << 10;
+    }
+
+    fn width(m: *Model) u64 {
+        return if (m.wide_contexts) 64 else 32;
+    }
+
+    /// Word w of context n of those at that address.
+    fn part(m: *Model, base: u64, n: u64, w: u64) *u32 {
+        return m.word(base + n * m.width() + 4 * w);
+    }
+
+    fn obey(m: *Model, trb: Trb) struct { u32, u32 } {
+        const kind = trb[3] >> 10 & 0x3f;
+        if (kind == 0x17) return .{ 1, 0 };
+        const n = trb[3] >> 24;
+        if (kind == 0x09) {
+            if (m.no_slots) return .{ 9, 0 };
+            for (1..m.config + 1) |i| if (!m.slot[i].on) {
+                m.slot[i] = .{ .on = true };
+                return .{ 1, @intCast(i) };
+            };
+            return .{ 9, 0 };
+        }
+        switch (kind) {
+            0x0a...0x0e, 0x10 => {},
+            else => return .{ 5, 0 },
+        }
+        if (n == 0 or m.config < n or !m.slot[n].on) {
+            m.blame("a command for a slot that is off");
+            return .{ 11, n };
+        }
+        const s = &m.slot[n];
+        const mine = m.long(m.contexts + 8 * n);
+        if (kind == 0x0a) {
+            if (m.keeps_slots) return .{ 19, n };
+            s.* = .{};
+            return .{ 1, n };
+        }
+        if (mine == 0 or mine % 64 != 0) m.blame("no contexts for the slot");
+        const at: u64 = @as(u64, trb[1]) << 32 | trb[0];
+        if (kind == 0x0e or kind == 0x10) {
+            if (trb[3] >> 16 & 0x1f != 1 or !s.halted) m.blame("an endpoint reset that runs");
+            if (kind == 0x10) {
+                s.from = at & ~@as(u64, 0xf);
+                s.cycle = @intCast(at & 1);
+                s.halted = false;
+            } else m.part(mine, 1, 0).* = 3;
+            return .{ 1, n };
+        }
+        // The others have contexts for input.
+        if (at % 64 != 0) m.blame("where the contexts for input are");
+        const drop = m.part(at, 0, 0).*;
+        const add = m.part(at, 0, 1).*;
+        const last = m.part(at, 1, 0).* >> 27;
+        if (last == 0 or add >> @intCast(last) != 1) m.blame("the last context is not the last");
+        if (add & 1 == 0) m.blame("the device's own context left out");
+        for (0..last + 1) |i| if (i != 0 and add >> @intCast(i) & 1 != 0 or i == 0) {
+            if (m.part(at, i + 1, 3).* >> 27 != 0 and i == 0) m.blame("a state for input");
+        };
+        const port = m.part(at, 1, 1).* >> 16 & 0xff;
+        if (port == 0 or m.ports < port) {
+            m.blame("a port that is none");
+            return .{ 17, n };
+        }
+        const g = m.gadgets[port - 1] orelse {
+            m.blame("a port without a device");
+            return .{ 17, n };
+        };
+        if (m.part(at, 1, 0).* & 0x7ff_ffff != @as(u32, @backingInt(g.speed)) << 20) m.blame("the device's speed or way");
+        const e = [_]u32{ m.part(at, last + 1, 0).*, m.part(at, last + 1, 1).*, m.part(at, last + 1, 2).*, m.part(at, last + 1, 3).*, m.part(at, last + 1, 4).* };
+        const packet = e[1] >> 16;
+        const next = @as(u64, e[3]) << 32 | e[2];
+        if (next & 0xf != 1 and kind != 0x0d or e[1] & 0xff06 != 6) m.blame("an endpoint's ring or errors");
+        switch (kind) {
+            0x0b => {
+                if (add != 3 or drop != 0 or e[0] != 0 or e[1] >> 3 & 7 != 4 or e[4] != 8) m.blame("endpoint 0 is not what it should be");
+                if (packet != @as(u32, if (g.speed == .high) 64 else 8)) m.blame("a packet nobody has agreed on");
+                if (g.resets == 0) m.blame("an address before a reset");
+                if (m.now_us < g.ready_at) m.blame("an address before it has recovered");
+                if (g.deaf != 0 or m.now_us < g.first_reset.? + 1000 * @as(u64, g.wakes_ms)) {
+                    g.deaf -|= 1;
+                    return .{ 4, n };
+                }
+                g.addressed_at = m.now_us;
+                s.port = @intCast(port);
+                s.packet = @intCast(packet);
+                s.from = next & ~@as(u64, 0xf);
+                s.cycle = 1;
+                m.part(mine, 0, 3).* = 2 << 27 | n;
+                m.part(mine, 1, 0).* = 1;
+            },
+            0x0d => {
+                if (add != 3 or drop != 0 or e[1] >> 3 & 7 != 4) m.blame("more than endpoint 0 told anew");
+                s.packet = @intCast(packet);
+            },
+            0x0c => {
+                if (g.configured == 0) m.blame("endpoints before the configuration");
+                if (last < 3 or last % 2 == 0 or drop != add & ~@as(u32, 1) or e[1] >> 3 & 7 != 7) m.blame("not one endpoint in");
+                if (e[4] != packet << 16 | packet) m.blame("how much comes in a period");
+                s.endpoint = @intCast(last);
+                s.period = e[0] >> 16;
+                s.reports = next & ~@as(u64, 0xf);
+                if (!g.endpoint_off) m.part(mine, last, 0).* = 1;
+            },
+            else => unreachable,
+        }
+        return .{ 1, n };
+    }
+
+    /// Endpoint 0 of that slot has something to do.
+    fn control(m: *Model, n: usize) void {
+        const s = &m.slot[n];
+        if (!m.running() or !s.on or s.halted) return m.blame("a request to a slot that is off or stopped");
+        const g = m.gadgets[s.port - 1].?;
+        var trbs: [3]Trb = undefined;
+        var where: [3]u64 = undefined;
+        var count: usize = 0;
+        while (count < 3) {
+            const t: Trb = .{ m.word(s.from).*, m.word(s.from + 4).*, m.word(s.from + 8).*, m.word(s.from + 12).* };
+            if (t[3] & 1 != s.cycle) return m.blame("a request without its end");
+            if (t[3] >> 10 & 0x3f == 6) {
+                s.from = @as(u64, t[1]) << 32 | t[0];
+                if (t[3] & 2 != 0) s.cycle ^= 1;
+                continue;
+            }
+            trbs[count] = t;
+            where[count] = s.from;
+            s.from += 16;
+            count += 1;
+            if (t[3] >> 10 & 0x3f == 4) break;
+        }
+        const first = trbs[0];
+        const asked = first[1] >> 16;
+        const in = first[0] & 0x80 != 0;
+        if (first[3] >> 10 & 0x3f != 2 or first[2] != 8 or first[3] & 1 << 6 == 0) m.blame("a request that does not begin");
+        if (first[3] >> 16 & 3 != @as(u32, if (asked == 0) 0 else if (in) 3 else 2)) m.blame("a request that says nothing of its data");
+        if (count != @as(usize, if (asked == 0) 2 else 3)) return m.blame("a request with too few parts");
+        const end_ = trbs[count - 1];
+        if (end_[3] & 1 << 5 == 0 or (end_[3] >> 16 & 1 != 0) != (asked == 0)) m.blame("a request's end");
+        const since = g.addressed_at orelse return m.blame("a request without an address");
+        if (m.now_us < since + 2000) m.blame("a request before it has its address");
+        const last: u32 = @as(u32, @intCast(n)) << 24 | 1 << 16 | 0x20 << 10;
+        g.requests += 1;
+        // Of another device, and of another endpoint of this one.
+        if (m.between) for ([_]u32{ last ^ 3 << 24, last | 3 << 16 }) |x| m.post(.{ @truncate(where[0]), @intCast(where[0] >> 32), 4 << 24, x });
+        if (g.silent != 0) {
+            g.silent -= 1;
+            return;
+        }
+        const what: u8 = @truncate(first[0] >> 8);
+        const value: u8 = @truncate(first[0] >> 16);
+        const answer: ?[]const u8 = if (std.mem.indexOfScalar(u8, g.stalls, what) != null) null else switch (@as(u16, @truncate(first[0]))) {
+            0x0680 => switch (first[0] >> 24) {
+                1 => g.device,
+                2 => g.configuration,
+                else => null,
+            },
+            0x0900 => blk: {
+                if (value != g.configuration[5]) break :blk null;
+                g.configured = value;
+                break :blk "";
+            },
+            0x0b21, 0x0a21 => blk: {
+                if (g.configured == 0) m.blame("a keyboard told something before its configuration");
+                if (first[1] & 0xffff != 0) break :blk null;
+                if (what == 0x0b) g.boot = value == 0 else g.idle = first[0] >> 16 == 0;
+                break :blk "";
+            },
+            else => null,
+        };
+        const bytes = answer orelse {
+            s.halted = true;
+            m.part(m.long(m.contexts + 8 * n), 1, 0).* = 2;
+            const at = where[if (asked == 0) count - 1 else 1];
+            return m.post(.{ @truncate(at), @intCast(at >> 32), 6 << 24 | asked, last });
+        };
+        if (asked != 0) {
+            const data = trbs[1];
+            if (data[3] >> 10 & 0x3f != 3 or data[2] != asked or data[3] & 1 << 16 == 0) m.blame("where the data goes");
+            const came = @min(asked, bytes.len - @min(bytes.len, g.less));
+            // Larger ones than were agreed on are lost.
+            if (s.packet != g.packet() and @min(s.packet, g.packet()) < came) {
+                m.blame("packets of another size than the device's");
+            }
+            const to = @as(u64, data[1]) << 32 | data[0];
+            if (to < m.base or m.base + m.memory.len < to + came) return m.blame("data outside the memory");
+            @memcpy(m.memory[@intCast(to - m.base)..][0..came], bytes[0..came]);
+            if (came < asked and data[3] & 4 != 0) m.post(.{ @truncate(where[1]), @intCast(where[1] >> 32), 13 << 24 | (asked - @as(u32, @intCast(came))), last });
+        }
+        const at = where[count - 1];
+        m.post(.{ @truncate(at), @intCast(at >> 32), 1 << 24, last });
+    }
+
     fn post(m: *Model, trb: Trb) void {
         const after = if (m.to + 16 == m.to_end) m.to_start else m.to + 16;
         if (after == m.next) {
@@ -295,9 +595,9 @@ const Model = struct {
                 m.post(.{ 3 << 24, 0, 1 << 24, ring.control(.port_change) });
                 m.post(.{ 0, 0, 0, 0x27 << 10 });
             }
-            const code: u32 = if (kind >> 10 & 0x3f == 0x17) 1 else 5;
+            const code, const slot = m.obey(.{ m.word(m.from).*, m.word(m.from + 4).*, m.word(m.from + 8).*, kind });
             const of = if (m.fault == .other_entry) m.from + 16 else m.from;
-            m.post(.{ @truncate(of), @intCast(of >> 32), code << 24, ring.control(.command_done) });
+            m.post(.{ @truncate(of), @intCast(of >> 32), code << 24, slot << 24 | ring.control(.command_done) });
             m.answered += 1;
             m.from += 16;
         }
@@ -512,5 +812,189 @@ test "ports" {
     try testing.expectEqual(false, (try c.port(1)).hasDevice());
     m.port[1] = 0xffff_ffff;
     try testing.expectError(error.NotThere, c.settle());
+    try end(&m);
+}
+
+const Device = xhci.Device(Controller);
+
+/// One that is no keyboard: the test machine's Bluetooth radio has such packets.
+const other = struct {
+    const device = [_]u8{ 0x12, 0x01, 0x01, 0x02, 0xe0, 0x01, 0x01, 0x40, 0x87, 0x80, 0x2a, 0x0a, 0x01, 0, 0, 0, 0, 1 };
+    const configuration = [_]u8{ 9, 2, 25, 0, 1, 1, 0, 0xe0, 50, 9, 4, 0, 0, 1, 0xe0, 1, 1, 0, 7, 5, 0x81, 3, 16, 0, 1 };
+};
+
+fn keyboardIs(m: *Model, d: *Device, g: *const Gadget) !void {
+    const k = usb.findKeyboard(d.descriptors(), d.speed).?;
+    const reports = try d.setUp(k);
+    try testing.expectEqual(1, g.configured);
+    try testing.expect(g.boot);
+    const s = m.slot[d.slot];
+    try testing.expectEqual(3, s.endpoint);
+    try testing.expectEqual(k.period(d.speed), s.period);
+    try testing.expectEqual(reports.address, s.reports);
+}
+
+test "a keyboard" {
+    // As in QEMU, as in the test machine, and one whose port says nothing before.
+    for ([_]Model{ .{}, .{ .wide_contexts = true, .scratch = 2 }, .{ .wide_contexts = true, .between = true } }) |kind| {
+        for ([_]Gadget{ .{}, .{ .speed_before = .none }, .{ .speed = .full, .speed_before = .none }, .{ .quiet_reset = true }, .{ .reset_ms = 900 } }) |what| {
+            var m = kind;
+            var g = what;
+            var c = try start(&m);
+            m.put(1, &g);
+            try c.settle();
+            var d: Device = try .open(&c, 2, 0);
+            try testing.expectEqual(g.speed, d.speed);
+            try testing.expectEqual(0x0d62, d.about.vendor);
+            try testing.expectEqualSlices(u8, &usb.hp.configuration, d.descriptors());
+            try keyboardIs(&m, &d, &g);
+            try testing.expect(g.idle);
+            try testing.expectEqual(1, g.resets);
+            // Its ring goes round, and an odd number of times past the link.
+            for (0..500) |_| _ = try d.request(usb.getDescriptor(.device, 18));
+            // What it does not know, more often than its ring has room for.
+            for (0..200) |_| try testing.expectError(error.Stalled, d.request(usb.getDescriptor(.endpoint, 7)));
+            _ = try d.request(usb.setConfiguration(1));
+            d.close();
+            try testing.expectEqual(false, m.slot[1].on);
+            try end(&m);
+        }
+    }
+}
+
+test "packets of another size, and two devices" {
+    var m: Model = .{ .wide_contexts = true };
+    var g: Gadget = .{ .speed = .full, .device = &other.device, .configuration = &other.configuration };
+    var h: Gadget = .{};
+    var c = try start(&m);
+    m.put(7, &g);
+    m.put(1, &h);
+    try c.settle();
+    var k: Device = try .open(&c, 2, 0);
+    for (0..20) |_| {
+        var d: Device = try .open(&c, 8, 1);
+        try testing.expectEqual(64, m.slot[d.slot].packet);
+        try testing.expectEqual(0x8087, d.about.vendor);
+        try testing.expectEqual(null, usb.findKeyboard(d.descriptors(), d.speed));
+        d.close();
+    }
+    // The first is still as it was.
+    try testing.expectEqual(@as(u32, 2 << 27) | k.slot, m.part(m.long(m.contexts + 8 * @as(u64, k.slot)), 0, 3).*);
+    _ = try k.request(usb.getDescriptor(.device, 18));
+    try testing.expectEqual(0x3f41, k.about.product);
+    try keyboardIs(&m, &k, &h);
+    try end(&m);
+}
+
+test "one of 480 Mb/s" {
+    var m: Model = .{};
+    var device = usb.hp.device;
+    device[7] = 64;
+    var g: Gadget = .{ .speed = .high, .speed_before = .full, .device = &device };
+    var c = try start(&m);
+    m.put(0, &g);
+    var d: Device = try .open(&c, 1, 0);
+    try keyboardIs(&m, &d, &g);
+    try testing.expectEqual(9, m.slot[1].period);
+    try end(&m);
+}
+
+test "a device that does not do as it should" {
+    const long = usb.hp.configuration ++ @as([2000]u8, @splat(3));
+    var big = long;
+    big[2] = 0xff;
+    big[3] = 0xff;
+    var no_such = usb.hp.device;
+    no_such[7] = 9;
+    var short = usb.hp.configuration;
+    short[2] = 8;
+    for ([_]struct { Gadget, ?anyerror, usize }{
+        .{ .{ .reset_ms = null }, error.PortNotReset, 2 },
+        .{ .{ .enabled = false }, error.PortNotReset, 2 },
+        .{ .{ .loose = 1 }, null, 2 },
+        .{ .{ .loose = 2 }, error.Gone, 2 },
+        .{ .{ .deaf = 1 }, null, 2 },
+        .{ .{ .deaf = 2 }, error.Refused, 2 },
+        .{ .{ .wakes_ms = 400 }, null, 2 },
+        .{ .{ .silent = 1 }, null, 2 },
+        .{ .{ .silent = 2 }, error.NoAnswer, 2 },
+        .{ .{ .stalls = &.{6} }, error.Stalled, 2 },
+        // The keyboard may not know this one, but has to know that.
+        .{ .{ .stalls = &.{0x0a} }, null, 1 },
+        .{ .{ .stalls = &.{0x0b} }, error.Stalled, 1 },
+        .{ .{ .stalls = &.{9} }, error.Stalled, 1 },
+        .{ .{ .endpoint_off = true }, error.EndpointOff, 1 },
+        .{ .{ .device = &no_such }, error.BadDescriptor, 2 },
+        .{ .{ .device = usb.hp.device[0..12] }, error.BadDescriptor, 2 },
+        .{ .{ .configuration = &short }, error.BadDescriptor, 2 },
+        .{ .{ .configuration = usb.hp.configuration[0..8] }, error.BadDescriptor, 2 },
+        .{ .{ .less = 20 }, error.BadDescriptor, 2 },
+        .{ .{ .configuration = &big }, null, 1 },
+        .{ .{ .speed = @fromBackingInt(5) }, error.OtherSpeed, 1 },
+    }) |case| {
+        var m: Model = .{ .wide_contexts = true };
+        var g, const want, const resets = case;
+        var c = try start(&m);
+        m.put(4, &g);
+        const came: anyerror!void = blk: {
+            var d = Device.open(&c, 5, 1) catch |e| break :blk e;
+            defer d.close();
+            if (g.configuration.ptr == &big) try testing.expectEqual(1024, d.descriptors().len);
+            const k = usb.findKeyboard(d.descriptors(), d.speed) orelse break :blk error.NoKeyboard;
+            _ = d.setUp(k) catch |e| break :blk e;
+        };
+        if (want) |e| try testing.expectError(e, came) else try came;
+        try testing.expectEqual(resets, g.resets);
+        // Nothing of it is left, and the next one is not worse off.
+        for (m.slot) |s| try testing.expectEqual(false, s.on);
+        try testing.expectEqual(0, m.long(m.contexts + 8));
+        var next: Gadget = .{};
+        m.put(2, &next);
+        var d: Device = try .open(&c, 3, 1);
+        try keyboardIs(&m, &d, &next);
+        try end(&m);
+    }
+}
+
+test "no device, no slot, and a controller that is gone" {
+    var m: Model = .{};
+    var c = try start(&m);
+    try testing.expectError(error.Gone, Device.open(&c, 1, 0));
+    var g: Gadget = .{};
+    m.put(0, &g);
+    m.no_slots = true;
+    try testing.expectError(error.Refused, Device.open(&c, 1, 0));
+    try testing.expectEqual(9, c.code);
+    m.no_slots = false;
+    var d: Device = try .open(&c, 1, 0);
+    // If it does not hear that the device is to go, the memory stays the controller's.
+    m.fault = .never_answers;
+    d.close();
+    try testing.expect(c.broken);
+    m.fault = .none;
+    try testing.expectError(error.Failed, Device.open(&c, 1, 1));
+    try end(&m);
+    // It hears, and does not let go of it.
+    m = .{ .keeps_slots = true };
+    c = try start(&m);
+    g = .{};
+    m.put(0, &g);
+    d = try .open(&c, 1, 0);
+    c.code = 0;
+    d.close();
+    try testing.expectError(error.Failed, Device.open(&c, 1, 0));
+    // What was wrong before is what is told.
+    try testing.expectEqual(0, c.code);
+    try end(&m);
+    // The same with the first command for a device.
+    m = .{};
+    c = try start(&m);
+    g = .{};
+    m.put(0, &g);
+    m.fault = .never_answers;
+    try testing.expectError(error.NoAnswer, Device.open(&c, 1, 0));
+    m.fault = .none;
+    try testing.expectError(error.Failed, Device.open(&c, 1, 0));
+    try testing.expectEqual(1, g.resets);
     try end(&m);
 }

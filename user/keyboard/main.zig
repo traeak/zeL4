@@ -3,11 +3,15 @@
 // M20: a USB keyboard, on real machines too.
 //   Step 1, the controllers (user/xhci): each of the xHCI kind that the machine
 //   has is taken over from the firmware, stopped, reset and started, answers
-//   commands that do nothing, and says what is in its ports. Then it is stopped.
+//   commands that do nothing, and says what is in its ports. In the end it is
+//   stopped.
+//   Step 2, the keyboard: each device in those ports is asked what it is, and
+//   the first keyboard is set up. Others are left alone after that, and those
+//   of USB 3's speeds from the start.
 //
 // On the USB stick it takes over the controller that the stick is on: all that
-// was on it is in memory by then. Nothing is sent to a device. Built with
-// `paged`, it waits after each page of output, for a photograph.
+// was on it is in memory by then. Built with `paged`, it waits after each page
+// of output, for a photograph; what matters most is said again at the end.
 // Marker ZEL4-KEYBOARD-OK, also without a controller.
 
 const std = @import("std");
@@ -129,6 +133,8 @@ const Registers = struct {
     }
 };
 const Controller = xhci.Controller(Registers);
+const Device = xhci.Device(Controller);
+const usb = xhci.usb;
 
 const pool_bits = 21;
 const pool_pages = 1 << (pool_bits - 12);
@@ -138,10 +144,42 @@ var io_map: [pool_pages / 64]u64 = undefined;
 var io_frames: [pool_pages]Word = undefined;
 var io_tables: [8]Word = undefined;
 
-const Summary = struct { controllers: usize = 0, started: usize = 0, devices: usize = 0 };
+/// What the last lines say, so that one photograph has it.
+const Summary = struct {
+    controllers: usize = 0,
+    started: usize = 0,
+    devices: usize = 0,
+    keyboards: usize = 0,
+    list: [4]About = undefined,
+
+    const About = struct {
+        function: pci.Function,
+        about: ?xhci.About = null,
+        firmware: ?xhci.Firmware = null,
+        keyboard: ?Keyboard = null,
+    };
+};
+
+const Keyboard = struct {
+    port: u8,
+    speed: usb.Speed,
+    is: usb.About,
+    /// Of endpoint 0.
+    packet: u16,
+    k: usb.Keyboard,
+};
+
+fn textOf(f: xhci.Firmware) []const u8 {
+    return switch (f) {
+        .none => "has no say in it",
+        .without => "does not have it",
+        .gave_it_up => "had it, and gave it up",
+        .kept_it => "was asked, and still has it",
+    };
+}
 
 /// All that is done with one controller. It has no memory of ours afterwards.
-fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, iommu: ?*dma.Iommu, sum: *Summary) !void {
+fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, iommu: ?*dma.Iommu, sum: *Summary, says: *Summary.About) !void {
     var room: [6]pci.Bar = undefined;
     const bars = try Bus.bars(config, f, &room);
     const bar = for (bars) |b| {
@@ -153,6 +191,7 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     const regs: Registers = .{ .data = (try dev.map(bar.address, len, t.seL4_AllRights, t.seL4_X86_Uncacheable))[0..len] };
 
     const about: xhci.About = try .read(regs);
+    says.about = about;
     print("  xHCI {x}.{x}, {d} ports, {d} slots, {d} interrupters, {d} KiB of registers\n", .{ about.version >> 8, about.version >> 4 & 0xf, about.ports, about.slots, about.interrupters, bar.size / 1024 });
     print("  contexts of {d} bytes, addresses of {d} bits, pages it wants for itself: {d}\n", .{ @as(u32, if (about.wide_contexts) 64 else 32), about.address_bits, about.scratch });
     var it = xhci.lists(regs, about);
@@ -163,12 +202,8 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     }
 
     const firmware = try xhci.takeOver(regs, about);
-    print("  the firmware: {s}\n", .{switch (firmware) {
-        .none => "has no say in it",
-        .without => "does not have it",
-        .gave_it_up => "had it, and gave it up",
-        .kept_it => "was asked, and still has it",
-    }});
+    says.firmware = firmware;
+    print("  the firmware: {s}\n", .{textOf(firmware)});
     try xhci.reset(regs, about);
     // The firmware may have left this on. It has nothing to reach yet.
     _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
@@ -178,7 +213,7 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     var pool: dma.Pool = try .init(vspace, pool_bits, 0x5000_2000_0000, &pool_map, &pool_frames);
     const memory = try pool.alloc(about.bytes(), .{ .space = if (space) |*s| s else null, .limits = .{ .address_bits = about.address_bits } }, .both);
     _ = if (space) |*s| try s.allow(config, f) else try Bus.allowAllMemory(config, f);
-    const result = use(regs, about, memory, sum);
+    const result = use(regs, about, memory, sum, says);
     // Whatever came of it: from here on it reaches no memory.
     const stopped = xhci.reset(regs, about);
     _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
@@ -190,7 +225,7 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     print("  stopped again\n", .{});
 }
 
-fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, sum: *Summary) !void {
+fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, sum: *Summary, says: *Summary.About) !void {
     var c: Controller = try .init(regs, about, memory.cpu, memory.device);
     print("  started\n", .{});
     sum.started += 1;
@@ -215,6 +250,35 @@ fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, sum: *Summary) !v
     }
     print("  ports with a device: {d}\n", .{devices});
     sum.devices += devices;
+    for (1..@as(usize, about.ports) + 1) |n| {
+        const p = try c.port(cast(u8, n));
+        if (!p.hasDevice()) continue;
+        device(&c, cast(u8, n), p, sum, says) catch |e| {
+            fail("port {d}: error.{s}, code {d}", .{ n, @errorName(e), c.code });
+            // The next one may still do, unless the controller does not.
+            if (c.broken) return error.Failed;
+        };
+    }
+}
+
+/// Ask a device what it is, and set it up if it is the first keyboard.
+fn device(c: *Controller, n: u8, p: xhci.Port, sum: *Summary, says: *Summary.About) !void {
+    // Such a port needs no reset, and is not for keyboards.
+    if (@backingInt(usb.Speed.super) <= @backingInt(p.speed())) return print("  port {d}: too fast for a keyboard, left alone\n", .{n});
+    // The keyboard's memory is the first, once there is one.
+    var d: Device = try .open(c, n, @intFromBool(says.keyboard != null));
+    var keep = false;
+    defer if (!keep) d.close();
+    print("  port {d}: {x:0>4}:{x:0>4}, {s}, class {x:0>2}, endpoint 0 of {d} bytes, {d} bytes of descriptors\n", .{ n, d.about.vendor, d.about.product, d.speed.text(), d.about.class, d.packet, d.descriptors().len });
+    var w: usb.Walk = .{ .all = d.descriptors() };
+    while (w.next()) |x| if (usb.Interface.parse(x)) |i| print("    interface {d}.{d}: {x:0>2}.{x:0>2}.{x:0>2}\n", .{ i.number, i.alternate, i.class, i.subclass, i.protocol });
+    const k = usb.findKeyboard(d.descriptors(), d.speed) orelse return print("    no keyboard, left alone\n", .{});
+    sum.keyboards += 1;
+    if (says.keyboard != null) return print("    another keyboard, left alone\n", .{});
+    _ = try d.setUp(k);
+    keep = true;
+    says.keyboard = .{ .port = n, .speed = d.speed, .is = d.about, .packet = d.packet, .k = k };
+    print("    a keyboard, set up\n", .{});
 }
 
 fn run(bi: *const t.seL4_BootInfo) !Summary {
@@ -255,10 +319,13 @@ fn run(bi: *const t.seL4_BootInfo) !Summary {
     var walk: Bus.Walk = .init(&config);
     while (try walk.next()) |f| {
         if (f.class != xhci.class) continue;
+        var one: Summary.About = .{ .function = f };
+        const says = if (sum.controllers < sum.list.len) &sum.list[sum.controllers] else &one;
+        says.* = one;
         sum.controllers += 1;
         print("controller {x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}, {s} an IOMMU\n", .{ f.address.bus, f.address.dev, f.address.func, f.vendor, f.device, if (iommu == null) "without" else "behind" });
         // The next one may still do.
-        controller(&dev, &vspace, &config, f, iommu, &sum) catch |e| fail("error.{s}", .{@errorName(e)});
+        controller(&dev, &vspace, &config, f, iommu, &sum, says) catch |e| fail("error.{s}", .{@errorName(e)});
     }
     return sum;
 }
@@ -271,7 +338,17 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
         fail("error.{s}", .{@errorName(e)});
         break :sum .{};
     };
-    print("USB controllers: {d}, started: {d}, ports with a device: {d}\n", .{ sum.controllers, sum.started, sum.devices });
+    for (sum.list[0..@min(sum.controllers, sum.list.len)]) |x| {
+        const a = x.function.address;
+        print("{x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}: ", .{ a.bus, a.dev, a.func, x.function.vendor, x.function.device });
+        if (x.about) |y| print("contexts of {d} bytes, {d} pages for itself", .{ @as(u32, if (y.wide_contexts) 64 else 32), y.scratch });
+        if (x.firmware) |y| print(", the firmware {s}", .{textOf(y)});
+        print("\n", .{});
+        const y = x.keyboard orelse continue;
+        print("  keyboard {x:0>4}:{x:0>4} in port {d}, {s}, endpoint 0 of {d} bytes\n", .{ y.is.vendor, y.is.product, y.port, y.speed.text(), y.packet });
+        print("  configuration {d}, interface {d}, endpoint {x:0>2} of {d} bytes, interval {d}: every {d} us\n", .{ y.k.configuration, y.k.interface, y.k.endpoint, y.k.packet, y.k.interval, @as(u32, 125) << y.k.period(y.speed) });
+    }
+    print("USB controllers: {d}, started: {d}, ports with a device: {d}, keyboards: {d}\n", .{ sum.controllers, sum.started, sum.devices, sum.keyboards });
     print("ZEL4-KEYBOARD-END failures={d}\n", .{failures});
     if (failures == 0) print("ZEL4-KEYBOARD-OK\n", .{});
 }

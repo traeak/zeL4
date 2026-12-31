@@ -38,7 +38,18 @@ pub const Trb = [4]u32;
 pub const trb_bytes = 16;
 
 pub const Type = enum(u6) {
+    normal = 0x01,
+    setup = 0x02,
+    data = 0x03,
+    status = 0x04,
     link = 0x06,
+    enable_slot = 0x09,
+    disable_slot = 0x0a,
+    address_device = 0x0b,
+    configure_endpoints = 0x0c,
+    evaluate_context = 0x0d,
+    reset_endpoint = 0x0e,
+    set_dequeue = 0x10,
     nothing = 0x17,
     transfer_event = 0x20,
     command_done = 0x21,
@@ -122,6 +133,18 @@ pub const Producer = struct {
         p.oldest += 1;
         if (p.oldest == p.entries.len - 1) p.oldest = 0;
     }
+
+    /// None of those under way matters any more: the controller is done with
+    /// them, or is told to go on from `next`.
+    pub fn forget(p: *Producer) void {
+        p.under_way = 0;
+        p.oldest = p.at;
+    }
+
+    /// Where the next one will be, with its cycle bit.
+    pub fn next(p: *const Producer) u64 {
+        return p.address + p.at * trb_bytes | p.cycle;
+    }
 };
 
 /// The ring that the controller fills, in one piece and without a link.
@@ -189,6 +212,21 @@ test "a ring we fill" {
     for (0..3) |_| try p.done(try p.add(@splat(0)));
     try testing.expectEqual(0x06 << 10 | 2, memory[4][3]);
     try testing.expectEqual(1, p.cycle);
+}
+
+test "a ring that is told to forget" {
+    var memory: [5]Trb = @splat(@splat(0));
+    var p: Producer = .init(&memory, 0x40);
+    try testing.expectEqual(0x41, p.next());
+    for (0..3) |_| _ = try p.add(@splat(0));
+    try testing.expectEqual(0x71, p.next());
+    p.forget();
+    try testing.expectError(error.OtherEntry, p.done(0x40));
+    try p.done(try p.add(@splat(0)));
+    // Round the end: the other cycle bit.
+    try testing.expectEqual(0x40, p.next());
+    p.forget();
+    for (0..3) |_| _ = try p.add(@splat(0));
 }
 
 test "a ring we empty" {

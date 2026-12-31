@@ -2711,11 +2711,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) })).step);
     for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig" }) |path| {
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(path),
-            .target = host,
-            .optimize = optimize,
-        }) })).step);
+        const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
+        if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
     // M15: what is on user/gpu's screen, and the tool that looks at it.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -2830,6 +2828,23 @@ fn userImage(b: *std.Build, name: []const u8, src: []const u8, target: std.Build
 const AmdPretend = enum { no, direct, index, train, hand };
 
 /// One that `zig build` alone does not build.
+/// The programs that user/amdgpu has the card run (M19), compiled for that by Zig's own LLVM, always the same way.
+fn amdPrograms(b: *std.Build, module: *std.Build.Module) void {
+    const card = b.resolveTargetQuery(.{ .cpu_arch = .amdgcn, .os_tag = .amdhsa, .cpu_model = .{ .explicit = &std.Target.amdgcn.cpu.gfx1034 } });
+    for ([_][]const u8{ "first", "numbers" }) |name| {
+        const assembly = std.mem.eql(u8, name, "first");
+        const program = b.createModule(.{
+            .root_source_file = if (assembly) null else b.path(b.fmt("user/amdgpu/programs/{s}.zig", .{name})),
+            .target = card,
+            .optimize = .ReleaseFast,
+            .strip = true,
+        });
+        if (assembly) program.addAssemblyFile(b.path(b.fmt("user/amdgpu/programs/{s}.s", .{name})));
+        const object = b.addObject(.{ .name = name, .root_module = program, .use_llvm = true });
+        module.addAnonymousImport(b.fmt("{s}_program", .{name}), .{ .root_source_file = object.getEmittedBin() });
+    }
+}
+
 fn userImageOnly(b: *std.Build, name: []const u8, src: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
@@ -3205,6 +3220,7 @@ fn configure(
         o.addOption(bool, "start", i == 1 or 4 <= i);
         o.addOption(AmdPretend, "pretend", pretend);
         task.root_module.addOptions("options", o);
+        amdPrograms(b, task.root_module);
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);

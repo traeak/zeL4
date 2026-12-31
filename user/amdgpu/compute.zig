@@ -229,6 +229,8 @@ pub const Report = struct {
     compared: usize = 0,
     wrong: usize = 0,
     first: usize = 0,
+    /// All of this is well, whatever became of those who used the programs' queue.
+    done: bool = false,
 };
 
 /// What it needs of the card's memory, from a multiple of 1 MiB on.
@@ -344,8 +346,14 @@ fn wordFor(i: usize) u32 {
     return the_word - @as(u32, @intCast(i));
 }
 
-/// `Space` has `map` and `forget`, for the space whose tables are on.
-pub fn Compute(comptime Io: type, comptime Space: type) type {
+/// For nobody else to use the queue.
+pub const Nothing = struct {
+    pub fn run(_: Nothing, _: anytype) !void {}
+};
+
+/// `Space` has `map` and `forget`, for the space whose tables are on. `Then` has `run`, which gets the programs' queue
+/// as a `Session` when that is known to work.
+pub fn Compute(comptime Io: type, comptime Space: type, comptime Then: type) type {
     return struct {
         io: Io,
         n: *const Numbers,
@@ -355,8 +363,36 @@ pub fn Compute(comptime Io: type, comptime Space: type) type {
         at: u64,
         r: *Report,
         area: [*]align(4096) volatile u8,
+        then: Then,
 
         const Self = @This();
+
+        /// The programs' queue, for others.
+        pub const Session = struct {
+            c: Self,
+            q: Queue,
+            r: *QueueReport,
+            /// What it says when it is done with the next.
+            next: *u32,
+
+            /// Have it do this, and say after how many milliseconds all was done; null: not in time.
+            pub fn do(x: Session, packets: []const u32) !?u32 {
+                var all: [chunk]u32 = undefined;
+                const last = end(x.q, x.next.*);
+                @memcpy(all[0..packets.len], packets);
+                @memcpy(all[packets.len..][0..last.len], &last);
+                defer x.next.* += 1;
+                return x.c.have(x.q, x.r, all[0 .. packets.len + last.len], .{ .word = .{ x.q.places.positions + end_at, x.next.* } });
+            }
+
+            pub fn flush(x: Session) !void {
+                try x.c.flush();
+            }
+
+            pub fn invalidate(x: Session) !void {
+                try x.c.invalidate();
+            }
+        };
 
         fn get(s: Self, name: Name) u32 {
             return s.io.read(s.n.names.get(name));
@@ -610,14 +646,15 @@ pub fn Compute(comptime Io: type, comptime Space: type) type {
             }
         }
 
-        /// No more commands from it, when those it has are done.
-        fn leave(s: Self, q: Queue, r: *QueueReport) !void {
+        /// No more commands from it, when those it has are done; or if they don't end, without them.
+        fn leave(s: Self, q: Queue, r: *QueueReport, stuck: bool) !void {
             if (!r.loaded) return;
             try s.look(q, r);
             if (q.ours) try s.change(.schedulers, 0xff00, 0);
             try s.choose(q);
             errdefer s.chooseNone() catch {};
-            try s.set(.queue_leave, 1);
+            // Linux's word for that; its threads end too.
+            try s.set(.queue_leave, if (stuck) 2 else 1);
             for (0..1000) |ms| {
                 if (s.get(.queue_active) & 1 == 0) {
                     r.ended = @intCast(ms);
@@ -654,8 +691,14 @@ pub fn Compute(comptime Io: type, comptime Space: type) type {
             s.r.fetcher_status = s.get(.fetcher_status);
             s.r.fault = s.get(.fault);
             if (std.meta.isError(first) or std.meta.isError(second)) s.show();
+            var next: u32 = target_at.len + 1;
+            const third = if (std.meta.isError(second) or s.r.fault != 0) {} else s.then.run(Session{ .c = s, .q = q[1], .r = &s.r.queues[1], .next = &next });
+            if (third) |_| {} else |e| {
+                s.io.say("  not done: error.{s}\n", .{@errorName(e)});
+                s.show();
+            }
             s.begin("ending the queues");
-            for (q, &s.r.queues) |x, *r| try s.leave(x, r);
+            for (q, &s.r.queues, [_]bool{ false, std.meta.isError(third) }) |x, *r, stuck| try s.leave(x, r, stuck);
             // As Linux leaves it: halted, and nobody listens.
             try s.set(.engine, 1 << 30 | 1 << 28);
             s.io.wait();
@@ -669,8 +712,12 @@ pub fn Compute(comptime Io: type, comptime Space: type) type {
             try second;
             if (s.r.wrong != 0) return error.MemoryChanged;
             if (s.r.fault != 0) return error.FaultReported;
-            for (s.r.queues) |r| if (r.ended == null) return error.QueueStays;
+            if (s.r.queues[0].ended == null) return error.QueueStays;
+            // Not its own fault, if there are threads that don't end.
+            if (s.r.queues[1].ended == null and !std.meta.isError(third)) return error.QueueStays;
             s.r.stage = "all done";
+            s.r.done = true;
+            try third;
         }
     };
 }
@@ -718,6 +765,9 @@ const Model = struct {
     broken: ?usize = null,
     broken_memory: bool = false,
     stays: bool = false,
+    stays_second: bool = false,
+    /// The programs' queue is to end without waiting for its threads.
+    hard: bool = false,
 
     fn init() !*Model {
         const m = try testing.allocator.create(Model);
@@ -785,7 +835,7 @@ const Model = struct {
             // Read too far by itself, or told so.
             if (was_on and register == last and m.deaf <= 2) m.wakes(q);
             if (register == first + 0x18 and v != 0) {
-                if (v != 1) m.wrong("how it is to end");
+                if (v != @as(u32, if (m.hard and q == 1) 2 else 1)) m.wrong("how it is to end");
                 m.leaving = q;
                 m.delay = 2;
             }
@@ -923,7 +973,7 @@ const Model = struct {
         if (m.delay != 0) return;
         if (m.next) |q| m.go(q);
         m.next = null;
-        if (m.leaving) |q| if (!m.stays) {
+        if (m.leaving) |q| if (!m.stays and !(m.stays_second and q == 1)) {
             m.queues[q][2] = 0;
         };
         m.leaving = null;
@@ -947,7 +997,11 @@ const Model = struct {
     }
 
     fn run(m: *Model, r: *Report) !void {
-        const c: Compute(*Model, *Model) = .{ .io = m, .n = &m.n, .tables = m, .base = base, .at = place, .r = r, .area = m.near.ptr };
+        return m.runWith(r, Nothing{});
+    }
+
+    fn runWith(m: *Model, r: *Report, then: anytype) !void {
+        const c: Compute(*Model, *Model, @TypeOf(then)) = .{ .io = m, .n = &m.n, .tables = m, .base = base, .at = place, .r = r, .area = m.near.ptr, .then = then };
         const result = c.run();
         if (m.failure) |f| {
             std.debug.print("the model: {s}\n", .{f});
@@ -1040,6 +1094,7 @@ test "what the queues do" {
     var r: Report = .{};
     try m.run(&r);
     try testing.expectEqualStrings("all done", r.stage);
+    try testing.expect(r.done);
     try testing.expectEqual(1, m.settled);
     const a: QueueReport = .{ .loaded = true, .bell = 0x4000_0018, .control = 0xd000_050b, .active = 1, .way = .doorbell, .done = .{ 3, 3, 3 }, .read = 768, .said = 768, .written = 768, .ended = 2 };
     const b: QueueReport = .{ .loaded = true, .bell = 0x4000_0020, .control = 0x1000_050b, .active = 1, .way = .doorbell, .done = .{ 3, 3, null }, .read = 512, .said = 512, .written = 512, .ended = 2 };
@@ -1125,4 +1180,64 @@ test "a card that does something else" {
     try testing.expectError(error.MemoryWrong, m.run(&r));
     try testing.expectEqual(0x5000_0000, m.value(0x21b5));
     try testing.expectEqual(0, m.value(0xde0));
+}
+
+test "others with the programs' queue" {
+    const Then = struct {
+        fails: bool = false,
+
+        pub fn run(t: @This(), queue: anytype) !void {
+            // As by hand: a word at the start of the page that is mapped for programs.
+            const word = [_]u32{ 0xc003_3700, 0x10_0500, 0x5000_8000, 0x1234, 0x77 };
+            for (0..2) |_| try testing.expectEqual(3, try queue.do(&word));
+            try queue.flush();
+            try queue.invalidate();
+            if (t.fails) return error.ProgramStays;
+        }
+    };
+    {
+        var m: *Model = try .init();
+        defer m.deinit();
+        var r: Report = .{};
+        // The word is one too many for this step.
+        try testing.expectError(error.MemoryChanged, m.runWith(&r, Then{}));
+        try testing.expectEqual(1, r.wrong);
+        try testing.expectEqual(0x1_5000, r.first);
+        try testing.expect(!r.done);
+        // It goes on counting where this step ended: words in the ring, and what is said at the end.
+        try testing.expectEqualSlices([2]u32, &.{ .{ 8, 256 }, .{ 8, 512 }, .{ 8, 768 }, .{ 8, 1024 } }, m.rung.items[3..]);
+        try testing.expectEqual(4, m.word(0xe0c0));
+    }
+    const Fails = struct {
+        stops: ?*Model = null,
+
+        pub fn run(t: @This(), _: anytype) !void {
+            if (t.stops) |m| m.stays_second = true;
+            return error.ProgramStays;
+        }
+    };
+    for ([_]bool{ false, true }) |stays| {
+        var m: *Model = try .init();
+        defer m.deinit();
+        m.hard = true;
+        var r: Report = .{};
+        // This step is well all the same, also if the queue does not end because of that.
+        try testing.expectError(error.ProgramStays, m.runWith(&r, Fails{ .stops = if (stays) m else null }));
+        try testing.expect(r.done);
+        try testing.expectEqual(2, r.queues[0].ended);
+        try testing.expectEqual(if (stays) @as(?u32, null) else 2, r.queues[1].ended);
+    }
+    // Not asked if the queue doesn't work, or an address was wrong.
+    const Never = struct {
+        pub fn run(_: @This(), _: anytype) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    for (0..2) |i| {
+        var m: *Model = try .init();
+        defer m.deinit();
+        if (i == 0) m.dead = 1 else try m.values.put(testing.allocator, 0x2828, 1);
+        var r: Report = .{};
+        try testing.expectError(if (i == 0) error.ProgramQueueSilent else error.FaultReported, m.runWith(&r, Never{}));
+    }
 }

@@ -4258,7 +4258,7 @@ Steps, each with its own commit:
    *Check: host tests of that source. On the machine: all words equal; how many units took part; the time of both, printed but not
    compared; the picture's words, compared in memory of its own before it is shown; and the picture, by a video.*
 
-*Status: steps 1 and 2 done (2026-12-30).*
+*Status: steps 1 to 3 done (2026-12-30).*
 
 - Step 1: `user/amdgpu/paging.zig` gives the card a space of its own (number 1), with tables of four levels in the card's
   memory, and the copy engine works in it, right after M18 step 6's copies and before it is stopped. `sdma.zig` got what that needs: commands
@@ -4307,6 +4307,34 @@ Steps, each with its own commit:
   - Planted: 99 bugs in `compute.zig` and `paging.zig`, each caught by the host tests; wrong masks of the settings only after the model's registers
     started at the opposite of what they get.
   - Not tested: on the card, the ways out for when something goes wrong; a ring that goes round its end; more than one queue at work at a time.
+- Step 3: `user/amdgpu/program.zig` has the card run two programs, from the programs' queue of step 2 and in its space. They are in
+  `user/amdgpu/programs`: `first.s`, four instructions in assembly, and `numbers.zig`. `build.zig` compiles both with Zig's own LLVM, for `gfx1034`.
+  - **On the machine (2026-12-30, one boot of step 4's image, which has the checks of steps 2 to 4):** `ZEL4-AMDGPU-PROGRAM-OK` and `failures=0`, as the user saw it. Nothing was filmed, so
+    the figures it printed (times, registers, counts) are not known.
+  - **The first reads no memory:** it gets its buffer's address in two registers, and each of 64 threads writes one word. So if it works
+    and the second does not, reading its arguments is what to look at.
+  - **The second in Zig:** a buffer's address and a number, by a page of arguments. Four groups of 64 threads each, not one as planned, so
+    that the group's number counts too. What they write goes over the end of a page, to one that lies before it in the card's memory.
+  - **What the card is told of a program** (how many registers, what is in them at the start) is read from the compiler's object file, and
+    a program is refused that wants more than the driver gives: memory of its own or of its group, other values, or places left to fill in.
+  - **What is compared:** all of the step's 1 MiB before and after each program, the instructions and arguments too.
+  - **Pages:** instructions can't be written, arguments only read; between them is no page, so that a program that runs on is reported.
+  - **If a program does not end,** the output has the fault and its address, and what threads are found, with the instruction they are at. The
+    queue is then ended with Linux's word for stopping threads (`RESET_WAVES`), not that for waiting. How units are numbered there is
+    not in Linux's source, so all 64 numbers that there may be are asked.
+  - **From Linux** come the packets, their order and the registers. It runs programs itself on older cards, to clear registers
+    (`gfx_v9_0.c`). That file and `navi10_enum.h` were not on the list above; both have MIT's terms.
+  - **AMD's manual of the instructions was not used:** its first page is an agreement that a reader accepts by using it, which is for the
+    user to decide. The first program's words were put together by hand from their fields, and then the assembler made the same. So this
+    is a check of the assembler by what is generally known of these fields, not by the manual.
+  - Planted: 84 bugs in `program.zig`, `compute.zig` and `first.s`, each caught on the final source: 83 by a host test, one by an assertion of the driver's. Eight were missed at first; the tests were made
+    stricter for seven, and one check was taken out, as another does the same.
+  - Tried once in QEMU (2026-12-29), with an image for that alone: the pages are mapped by the real tables, the memory is written and compared, and as the
+    stand-in never answers, `ProgramStays` is reported with all that is printed for it.
+  - Not tested: on the card, the ways out for when something goes wrong; programs with memory of their own or of their group; more than one at a time; 64 threads at once instead of 32.
+  - The matrix (2026-12-30, on `weak-agent`) had two hangs of the reference kernel, none of zeL4. ReleaseSafe, KVM: `devices` in `test-ref-smp` (Skylake-Server, `-smp 8`) stopped after
+    "an interrupt before the next child has it", probably upstream bug 5 again (M8), which is not shown; the step passed when run again (145 of 145). Debug, KVM: its own sel4test
+    with the console (`test-fbcon-ref-grub`) stopped in `DOMAINS0005`, as in step 1's matrix, with no failed test before it; the step passed when run again. All else passed at once.
 
 Risks:
 

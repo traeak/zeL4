@@ -4206,7 +4206,8 @@ below, the same card (M18), and no kernel change.
 
 Not in it: drawing, setting a screen's mode, clocks and fans, interrupts from the card, the machine's
 memory as seen by the card, a compiler from SPIR-V, and programs that the driver doesn't
-trust. What comes after: the compiler or the graphics engine, then the display.
+trust. What comes after for the card: the graphics engine, the compiler and the display; but first M20 and
+the rest of what a usable system needs.
 
 M18's rules stay: QEMU has no such card, so host tests with a model of it show that what is
 written is right, and only the stick shows that the card does it. A step that writes is relied on after it ran on the machine;
@@ -4382,6 +4383,68 @@ To confirm; until then as proposed:
 
 What to find out in the steps: whether an engine goes on after a bad address; whether the compute engine works
 without the power controller being told anything, as the copy engine does; and how many of the card's units are on.
+
+**M20. A USB keyboard** (planned 2026-12-30). A program on zeL4 reads what is typed on a USB
+keyboard, on the real machine too, and shows it on the screen. It is the first milestone
+towards a system that can be used, not only tested. The order from here, decided 2026-12-30: this;
+a core system that starts the drivers as services; partitions and a file system on NVMe; a console with a shell that
+starts programs from disk, which is the first usable version. After that TCP/IP and the AMD card's graphics engine.
+
+Not in it: hubs (the keyboard has to be in one of the machine's own ports), devices of USB 3's speeds,
+mice, disks and sound, any keyboard layout but the US one, a keyboard's lights, power management, and a shell.
+
+What is known:
+
+- **The target is `weak-agent`'s keyboard** (HP, 0d62:3f41): in a port of the CPU's controller (1022:149c at 0a:00.3, MSI-X), low speed (1.5 Mb/s),
+  8 bytes for endpoint 0. It has two interfaces; the first is a boot keyboard, whose reports have a fixed form, by endpoint 0x81: 8 bytes, every
+  10 ms. The chipset has a second controller (1022:43ee at 02:00.0), with a Bluetooth radio on it.
+- QEMU has a controller of this kind (`qemu-xhci`) and a keyboard (`usb-kbd`), at 12 Mb/s or 480 Mb/s, **not at low speed**. That is for the host tests,
+  with the descriptors of the real keyboard, and for the stick.
+- Not known, as it takes root there: the size of the real controllers' contexts (32 or 64 bytes), how many pages they want for themselves, and
+  what the firmware does with them. Step 1's stick entry prints it.
+- **Sources:** FreeBSD's `sys/dev/usb/controller/xhci.c`, `xhci.h`, `xhcireg.h` and `sys/dev/hid/hkbd.c` (BSD-2-Clause), with their notices
+  in the files that follow them. Linux's drivers are GPL-2.0 and are not looked at. Intel's specification is under an agreement for whoever adopts it, and is not used.
+
+Steps, each with its own commit:
+
+1. **The controller, started** (`user/xhci`). It is taken over from the firmware, stopped and reset, gets its contexts, its scratch pages, a ring for
+   commands and one for events, and answers commands that do nothing, more than the ring holds. Then its ports are listed: which have a device, and its speed.
+   A new root task, `user/keyboard`, does it, and is on the stick from here on. *Check: both kernels print the same, on all configurations and CPU models of
+   `test-disk`. Host tests with a model of a controller: contexts of both sizes, a firmware that does not let go, a reset that does not end,
+   events that make no sense. On the machine: both controllers answer, and the keyboard's port says low speed.*
+2. **The keyboard, found.** The port is reset, the device gets a slot and an address, its descriptors are read by control transfers, and
+   the first interface that is a boot keyboard is set up with its endpoint. A device that is something else is asked for its descriptors and then left
+   alone. *Check: in QEMU a keyboard at both speeds, one beside a mouse and a disk, and none. Host tests: the real keyboard's descriptors, and
+   ones that are cut off, too long, or go round in a circle; a device that stalls. On the machine: the HP keyboard.*
+3. **Keys.** Reports come by interrupt (MSI-X). Keys pressed and let go, shift and the other modifiers, several at once, the report that says "too many", and
+   repetition while a key is held. `qemu-check` learns to press keys: the guest prints that it is ready for one, the tool sends it, the guest prints what it
+   got, and so on. The keys go by QMP, a socket of its own, so that nothing of it is in the output that is compared. *Check: all keys of the layout, with and without
+   shift, on both kernels. Host tests of the reports. On the machine: a line that the user is asked to type.*
+4. **The driver in a process of its own, and a line to type on.** The child has the registers, its interrupt and its DMA buffers, and sends keys to a client, which has
+   none of these and lets the user edit a line: characters, backspace, enter, shown on the screen and the serial line. *Check: the client gets each key once and in
+   order; the driver is stopped while a key is held, a second one starts on the same controller, and the client goes on. With an IOMMU, a transfer to where the driver may
+   not write arrives nowhere. On the machine: some lines, typed and corrected.*
+
+Decisions, as proposed:
+
+- **The names are `xhci` and `keyboard`,** the step `test-keyboard`: `usb` and `test-usb` are the stick already.
+- The rings, contexts, descriptors and reports are pure code with host tests, apart from registers and memory. What the controller and the device write is input that is checked:
+  a device is less to be trusted than a controller, as anybody can plug one in.
+- **The boot form of the reports,** which every keyboard for a PC's firmware has, and no parser for the general one (HID).
+- One controller at a time, and the first keyboard found. Nothing is sent to other devices but what finds out what they are.
+- Each wait has an end, and the output says which one was reached.
+- **The stick's entry checks itself:** it asks for a line, compares it, and ends with a marker and `failures=0`, or says after a time that nothing was typed.
+
+Risks:
+
+- **The firmware may use the controller itself,** to make USB keyboards look like old ones. It is asked to stop first (its semaphore in the controller's extended capabilities), and
+  its interrupts are switched off, as FreeBSD does.
+- The stick is on one of the two controllers. GRUB has loaded all before the kernel starts, and a reset may not lose anything; that is seen in step 1.
+- A reset port or a new address needs its pauses, which QEMU does not ask for. A keyboard that answers too early or not at all shows only on the machine.
+- The echo on the screen is the kernel's own console, which only a debug kernel has. A console of our own comes with the shell.
+- Output must not depend on time: a repeated key is only checked by host tests, with a clock of their own.
+- Plant: a cycle bit not turned over, an event taken twice, a ring's end not linked, contexts of the wrong size, a speed's wrong packet size, a key let go that is missed, shift taken for a key, a
+  doorbell before its entry, the second driver without a reset.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether
@@ -4657,7 +4720,10 @@ After M5 the userspace layers in order:
 3. Process and thread spawning with ELF loading.
 4. Platform services: ACPI and PCIe enumeration (ECAM), MSI-X routing, BAR
    mapping, DMA memory through the IOMMU.
-5. Drivers: NVMe, xHCI, a NIC, then the GPU.
+5. Drivers: NVMe, a NIC and the GPU (M14, M18, M19), then a USB keyboard (M20).
+6. A system that can be used: a core that starts the drivers as services, partitions and a
+   file system on NVMe, and a console with a shell that starts programs from disk. Then TCP/IP and
+   the GPU's graphics engine.
 
 The GPU is the largest single item in the project and needs its own plan.
 What NoGraphicsAPI requires (Vulkan 1.4-class bindless hardware with mesh

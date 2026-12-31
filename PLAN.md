@@ -4425,6 +4425,35 @@ Steps, each with its own commit:
    order; the driver is stopped while a key is held, a second one starts on the same controller, and the client goes on. With an IOMMU, a transfer to where the driver may
    not write arrives nowhere. On the machine: some lines, typed and corrected.*
 
+*Status: step 1 done (2026-12-31).*
+
+**Step 1, the controllers** (`user/xhci`: `ring.zig`, `xhci.zig`; the root task `user/keyboard`; `test-keyboard`):
+
+- Each controller of the machine is taken over, stopped, reset, started, given 1200 commands that do nothing (one at a time, and 30 at once), asked for its ports,
+  and stopped and reset again. It is no bus master before the reset, unless the firmware left it so, nor after the end.
+- What it says of itself is checked before use: registers behind the BAR's end, no ports, no slots, and lists that lead out of the registers are errors. More than 256 pages for itself are refused, as in FreeBSD.
+- **The firmware's part is only its semaphore.** FreeBSD does no more for this kind of controller; the plan said that its interrupts are switched off too, which was wrong. If the firmware
+  still has the controller after five seconds, it is reset all the same, and the output says so.
+- Commands are polled for; interrupts come with step 3.
+- **In QEMU** (`qemu-xhci`, `nec-usb-xhci`): contexts of 32 bytes, no pages for itself, no firmware semaphore. Devices of 12 Mb/s, 480 Mb/s and 5 Gb/s are seen as such. Behind both kinds of IOMMU it does the same.
+  On the stick's tree OVMF has started the controller, for its keyboard, and leaves it on: it can be taken over from that.
+- **Host tests** (`model.zig`) have what QEMU has not: contexts of 64 bytes, up to 256 pages for itself, 32-bit addresses, a firmware that lets go late or never, a controller that does not stop, reset, start or answer, vanishes, fails,
+  answers for another command, or sends events without an end.
+- Planted, one at a time: 20 bugs in the rings, the start and the handover, for the host tests. They caught 19 at once. A reset that is not waited for to its end was missed, as the model was ready at the moment the reset's bit
+  went out; now it is ready two milliseconds later, and that is caught too. And three that only `test-keyboard` can see: the speed read one bit off, memory that the IOMMU lets the controller only read, and a controller that is
+  not made bus master. The last was missed at first, because QEMU's firmware leaves it one; the driver now switches that off after the reset, until the controller has its memory.
+- **On the machine** (2026-12-31, `weak-agent`, "zeL4 SKIM: keyboard"): both controllers started, did all 1200 commands each and stopped again; no failures.
+  - The CPU's (1022:149c at 0a:00.3): xHCI 1.1, 8 ports, 64 slots, 8 interrupters, 1 MiB of registers, **contexts of 64 bytes**, addresses of 64 bits, 2 pages for itself. The firmware did not have it.
+  - **The keyboard's port says 1.5 Mb/s before it is reset** (port 2, `00020ae1`: connected, not enabled). Port 8 has a device at 5 Gb/s, enabled (`002a1203`).
+  - The chipset's (the first one listed): a device in port 8 that has no speed yet (`000202e1`), so a speed can be missing until the port is reset; step 2 has to read it after that.
+  - Not seen: the chipset's controller's own data (contexts, pages, the firmware), as the console had written over that page before the photograph.
+- **The matrix** (2026-12-31) passes under KVM and the emulator, in Debug and ReleaseSafe, with these reruns:
+  - KVM, ReleaseSafe: `test-bootlog-skim`, `test-gpu` and `test-keyboard` had been run in one build with `install`, which changes the path of the root tasks on the way, and the kernels print that path.
+    Run without it, they pass. `install` has to be a build of its own.
+  - Emulator, Debug: `devices` was too slow in `test-ref-iommu` and `test-amd-iommu`: its parent has 90 ms to stop `edu`'s driver and make the device a bus master again, as the transfer takes 100 ms. Five boots
+    missed that on a busy machine (two of them the reference's), and two in a first rerun (one of them the reference's), with a load of 27 on 16 threads at its end. A second rerun, with a load of 2.7 (median), passed. Nothing else failed in them.
+- Not tested: a controller with ports that are switched off (the model only), one that has only 32 address bits, and more than one PCI bus with controllers on it, but on the machine.
+
 Decisions, as proposed:
 
 - **The names are `xhci` and `keyboard`,** the step `test-keyboard`: `usb` and `test-usb` are the stick already.
@@ -4437,8 +4466,7 @@ Decisions, as proposed:
 
 Risks:
 
-- **The firmware may use the controller itself,** to make USB keyboards look like old ones. It is asked to stop first (its semaphore in the controller's extended capabilities), and
-  its interrupts are switched off, as FreeBSD does.
+- **The firmware may use the controller itself,** to make USB keyboards look like old ones. It is asked to stop first (its semaphore in the controller's extended capabilities), as FreeBSD does.
 - The stick is on one of the two controllers. GRUB has loaded all before the kernel starts, and a reset may not lose anything; that is seen in step 1.
 - A reset port or a new address needs its pauses, which QEMU does not ask for. A keyboard that answers too early or not at all shows only on the machine.
 - The echo on the screen is the kernel's own console, which only a debug kernel has. A console of our own comes with the shell.

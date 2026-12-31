@@ -935,6 +935,69 @@ pub fn build(b: *std.Build) void {
         };
     }
 
+    // M20: user/keyboard on QEMU's xHCI controllers.
+    const test_keyboard = b.step("test-keyboard", "The USB controllers (user/xhci, by user/keyboard) of QEMU's machine, on both kernels in each configuration (M20)");
+    {
+        const KeyboardCase = struct {
+            name: []const u8,
+            task: *std.Build.Step.Compile,
+            /// Null: only zeL4 runs it.
+            ref: ?std.Build.LazyPath,
+            zel4: std.Build.LazyPath,
+            args: []const []const u8 = &.{},
+            devices: []const []const u8 = &.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0,port=1,usb_version=1", "-device", "usb-mouse,bus=x0.0,port=3" },
+            says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2" },
+        };
+        // Two controllers, of two kinds, and one device of each speed QEMU has.
+        const two: []const []const u8 = &.{
+            "-device", "qemu-xhci,id=x0,p2=3,p3=2",
+            "-device", "nec-usb-xhci,id=x1",
+            "-device", "usb-kbd,bus=x1.0,port=2,usb_version=2",
+            "-device", "usb-mouse,bus=x0.0,port=3,usb_version=1",
+            "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
+            "-device", "usb-storage,bus=x0.0,port=1,drive=u0",
+        };
+        const halt = "Kernel entry via";
+        for ([_]KeyboardCase{
+            .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
+            .{ .name = "skim", .task = up.keyboard, .ref = ref_skim_kernel32, .zel4 = kernel_skim32 },
+            .{ .name = "smp", .task = smp.keyboard, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" } },
+            .{ .name = "no-iommu", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
+            .{ .name = "vtd", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" } },
+            .{ .name = "amd", .task = iommu.keyboard, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" } },
+            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 3" } },
+            .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0"} },
+        }) |c| for (cpus) |cpu| {
+            var logs: [2]std.Build.LazyPath = undefined;
+            for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
+                const k = maybe orelse continue;
+                const run = b.addRunArtifact(qemu_check);
+                run.setName(b.fmt("keyboard {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
+                for (c.says) |says| run.addArgs(&.{ "--expect", says });
+                run.addArgs(&.{ "--expect", "ZEL4-KEYBOARD-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("keyboard-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
+                run.addArgs(&.{ "--", "qemu-system-x86_64" });
+                run.addArgs(&qemuArgs(cpu, kvm));
+                run.addArgs(c.args);
+                run.addArgs(c.devices);
+                run.addArg("-kernel");
+                run.addFileArg(k);
+                run.addArg("-initrd");
+                run.addArtifactArg(c.task);
+                run.has_side_effects = true;
+                test_keyboard.dependOn(&run.step);
+            }
+            if (c.ref == null) continue;
+            const diff = b.addRunArtifact(bootlog_diff);
+            diff.setName(b.fmt("bootlog-diff keyboard {s} {s}", .{ c.name, cpu }));
+            diff.addArg(halt);
+            diff.addFileArg(logs[0]);
+            diff.addFileArg(logs[1]);
+            diff.has_side_effects = true;
+            test_keyboard.dependOn(&diff.step);
+        };
+    }
+
     // M15: user/gpu on QEMU's virtio-gpu, whose screen has to show its picture.
     const test_gpu = b.step("test-gpu", "A display (user/gpu) on QEMU's virtio-gpu, on both kernels in each configuration, and what is on its screen (M15)");
     {
@@ -2182,6 +2245,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
+            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "USB controllers: 1, started: 1, ports with a device: 1", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
@@ -2371,6 +2435,8 @@ pub fn build(b: *std.Build) void {
         run.addArg("-drive");
         run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
         run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
+        // OVMF starts the controller, for the keyboard, and leaves it on.
+        if (std.mem.eql(u8, e.title, "keyboard")) run.addArgs(&.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0" });
         // The test machine's 12 CPUs and APIC IDs, 0 to 5 and 8 to 13; the
         // kernels take the first four.
         if (e.smp) run.addArgs(&.{ "-smp", "12,sockets=2,cores=3,threads=2" });
@@ -2710,7 +2776,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
@@ -2906,6 +2972,9 @@ const Configured = struct {
     amdgpu_index: *std.Build.Step.Compile,
     amdgpu_train: *std.Build.Step.Compile,
     amdgpu_hand: *std.Build.Step.Compile,
+    /// M20: the root task for a USB keyboard; paged for a real machine's screen.
+    keyboard: *std.Build.Step.Compile,
+    keyboard_paged: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
@@ -3222,6 +3291,17 @@ fn configure(
         task.root_module.addOptions("options", o);
         amdPrograms(b, task.root_module);
     }
+    // keyboard: M20, USB, for QEMU and for real machines.
+    const xhci_module = b.createModule(.{ .root_source_file = b.path("user/xhci/xhci.zig") });
+    const keyboard_task = userImage(b, b.fmt("keyboard-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
+    const keyboard_paged = userImage(b, b.fmt("keyboard-paged-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
+    for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }, [_]bool{ false, true }) |task, paged| {
+        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        task.root_module.addImport("xhci", xhci_module);
+        const o = b.addOptions();
+        o.addOption(bool, "paged", paged);
+        task.root_module.addOptions("options", o);
+    }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
     for (devices_task.root_module.import_table.keys(), devices_task.root_module.import_table.values()) |name, module| devices_paged.root_module.addImport(name, module);
@@ -3299,6 +3379,8 @@ fn configure(
         .amdgpu_index = amdgpu_tasks[3],
         .amdgpu_train = amdgpu_tasks[4],
         .amdgpu_hand = amdgpu_tasks[5],
+        .keyboard = keyboard_task,
+        .keyboard_paged = keyboard_paged,
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,

@@ -961,8 +961,9 @@ pub fn build(b: *std.Build) void {
         const many: []const []const u8 = &.{
             "-device", "qemu-xhci,id=x0,p2=6,p3=0",
             "-device", "usb-ccid,bus=x0.0,port=1",
-            "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
             "-device", "usb-kbd,bus=x0.0,port=3",
+            // The last one made is the one whose keys QEMU presses.
+            "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
             "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
             "-device", "usb-storage,bus=x0.0,port=4,drive=u0",
             "-device", "usb-hub,bus=x0.0,port=5",
@@ -986,7 +987,13 @@ pub fn build(b: *std.Build) void {
                 const run = b.addRunArtifact(qemu_check);
                 run.setName(b.fmt("keyboard {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
                 for (c.says) |says| run.addArgs(&.{ "--expect", says });
-                run.addArgs(&.{ "--expect", "ZEL4-KEYBOARD-OK", "--expect", halt, "--timeout", "120", "--linger-ms", "500" });
+                run.addArgs(&.{ "--expect", "ZEL4-KEYBOARD-OK", "--expect", halt, "--timeout", "300", "--linger-ms", "500" });
+                // Every key, with and without shift, and what has to come of it. QEMU cannot
+                // have a comma in the path of its socket, and some of the CPUs have one.
+                if (c.devices.len != 0) {
+                    run.addArgs(&.{ "--keys", "layout" });
+                    _ = run.addPrefixedOutputFileArg("--keys-save=", b.fmt("keys-{s}-{s}.txt", .{ c.name, which }));
+                }
                 logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("keyboard-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(cpu, kvm));
@@ -2257,7 +2264,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
-            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "USB controllers: 1, started: 1, ports with a device: 1, keyboards: 1", "ZEL4-KEYBOARD-OK" } },
+            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "without one: 0; too short: 0", "the line: right; held: told again 11 times", "USB controllers: 1, started: 1, ports with a device: 1, keyboards: 1", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
@@ -2436,6 +2443,11 @@ pub fn build(b: *std.Build) void {
         run.addArgs(&.{ "--timeout", if (ipc_bench) "600" else if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300"), "--linger-ms", "1000" });
         const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}-{s}{s}.log", .{ e.kernel, e.title, suffix }));
         const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}-{s}{s}.ppm", .{ e.kernel, e.title, suffix }));
+        // It asks for a line.
+        if (std.mem.eql(u8, e.title, "keyboard")) {
+            run.addArgs(&.{ "--keys", "line" });
+            _ = run.addPrefixedOutputFileArg("--keys-save=", b.fmt("usb-{s}-{s}{s}-keys.txt", .{ e.kernel, e.title, suffix }));
+        }
         run.addArgs(&.{ "--", "qemu-system-x86_64" });
         var args = qemuArgs(qemu_cpu, kvm);
         if (sel4test) {
@@ -3308,7 +3320,7 @@ fn configure(
     const keyboard_task = userImage(b, b.fmt("keyboard-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
     const keyboard_paged = userImage(b, b.fmt("keyboard-paged-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
     for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }, [_]bool{ false, true }) |task, paged| {
-        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
         task.root_module.addImport("xhci", xhci_module);
         const o = b.addOptions();
         o.addOption(bool, "paged", paged);

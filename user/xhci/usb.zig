@@ -109,6 +109,11 @@ pub fn setIdle(interface: u8) Setup {
     return request(0x21, 0x0a, 0, interface, 0);
 }
 
+/// An endpoint that has stalled goes on after this.
+pub fn clearHalt(endpoint: u8) Setup {
+    return request(0x02, 1, 0, endpoint, 0);
+}
+
 pub const About = struct {
     vendor: u16,
     product: u16,
@@ -296,7 +301,7 @@ test "what is no keyboard" {
 test "intervals" {
     var k = findKeyboard(&hp.configuration, .low).?;
     for ([_]struct { u8, Speed, u4 }{
-        .{ 0, .full, 3 }, .{ 1, .low, 3 }, .{ 7, .full, 5 }, .{ 8, .full, 6 }, .{ 255, .low, 10 },
+        .{ 0, .full, 3 }, .{ 1, .low, 3 },  .{ 7, .full, 5 }, .{ 8, .full, 6 },   .{ 255, .low, 10 },
         .{ 0, .high, 0 }, .{ 1, .high, 0 }, .{ 7, .high, 6 }, .{ 16, .high, 15 }, .{ 255, .high, 15 },
     }) |case| {
         k.interval = case[0];

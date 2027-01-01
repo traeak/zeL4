@@ -9,6 +9,7 @@ const std = @import("std");
 const ring = @import("ring.zig");
 const xhci = @import("xhci.zig");
 const usb = @import("usb.zig");
+const keys = @import("keys.zig");
 
 const Trb = ring.Trb;
 const page = xhci.page;
@@ -70,6 +71,14 @@ const Gadget = struct {
     idle: bool = false,
     requests: usize = 0,
 
+    /// Reports that it has yet to send, from the first on.
+    queue: std.ArrayList([]const u8) = .empty,
+    /// So many of its reports come to this instead.
+    troubles: usize = 0,
+    trouble: u32 = 6,
+    /// Its endpoint has stopped, and it was not told to go on.
+    halted: bool = false,
+
     fn packet(g: *const Gadget) u16 {
         return g.device[7];
     }
@@ -87,6 +96,8 @@ const Slot = struct {
     endpoint: u5 = 0,
     period: u32 = 0,
     reports: u64 = 0,
+    reports_cycle: u32 = 1,
+    reports_state: enum { off, runs, halted, stopped } = .off,
 };
 
 const Model = struct {
@@ -145,6 +156,12 @@ const Model = struct {
     to_cycle: u32 = 1,
     answered: usize = 0,
     lost: usize = 0,
+
+    management: u32 = 0,
+    /// An event was told of, and not all are read.
+    told: bool = false,
+    /// Interrupts that nobody has seen yet.
+    signals: usize = 0,
 
     wrong: ?[]const u8 = null,
 
@@ -214,6 +231,7 @@ const Model = struct {
         if (gone) return 0xffff_ffff;
         if (0x3000 <= at and at < 0x3000 + 4 * m.lists.len) return m.lists[(at - 0x3000) / 4];
         if (at == m.runtime + 0x28) return m.table_size;
+        if (at == m.runtime + 0x20) return m.management;
         const o = m.operational;
         if (o + 0x400 <= at and at < o + 0x400 + 16 * @as(usize, m.ports)) {
             m.portNow((at - o - 0x400) / 16);
@@ -254,8 +272,13 @@ const Model = struct {
             return m.work();
         }
         if (m.doorbells < at and at <= m.doorbells + 4 * @as(usize, m.slots)) {
-            if (v != 1) return m.blame("a doorbell for another endpoint than 0");
-            return m.control((at - m.doorbells) / 4);
+            const n = (at - m.doorbells) / 4;
+            if (v == 1) return m.control(n);
+            const s = &m.slot[n];
+            if (v != s.endpoint or s.reports_state == .off or s.reports_state == .halted) return m.blame("a doorbell for an endpoint that is off");
+            s.reports_state = .runs;
+            if (m.word(s.reports + 12).* & 1 != s.reports_cycle) m.blame("a doorbell before its entry");
+            return m.send(n);
         }
         if (at < o) return m.blame("a register written that is not to be");
         if (at == o + 0) {
@@ -263,6 +286,11 @@ const Model = struct {
                 if (m.running() or !m.passed(m.stopped_at, 5)) m.blame("a reset before it stopped");
                 m.command = 2;
                 m.ready_at = if (m.fault == .never_resets) std.math.maxInt(u64) else m.now_us + 3000;
+                return;
+            }
+            if (m.was_reset and m.running() and v == 5) {
+                if (m.management & 2 == 0) m.blame("interrupts that the interrupter does not give");
+                m.command = v;
                 return;
             }
             if (v & 1 != 0) m.begin() else m.stopped_at = m.now_us;
@@ -298,7 +326,12 @@ const Model = struct {
             }
             return;
         }
+        if (at == @as(usize, m.runtime) + 0x20) {
+            m.management = (v & 2) | (m.management & ~v & 1);
+            return;
+        }
         if (at == o + 4) {
+            if (m.running() and v & ~@as(u32, 0x18) != 0) m.blame("more heard than was said");
             m.status &= ~v;
             return;
         }
@@ -308,6 +341,11 @@ const Model = struct {
         }
         if (at == @as(usize, m.runtime) + 0x3c) {
             m.next = m.next & 0xffff_ffff | @as(u64, v) << 32;
+            if (m.running()) {
+                m.told = false;
+                // There is more: that is told too.
+                if (m.next != m.to) m.tell();
+            }
             if (m.fault == .chatters and m.running()) m.post(.{ 0, 0, 0, ring.control(.port_change) });
             return;
         }
@@ -408,6 +446,17 @@ const Model = struct {
         if (mine == 0 or mine % 64 != 0) m.blame("no contexts for the slot");
         const at: u64 = @as(u64, trb[1]) << 32 | trb[0];
         if (kind == 0x0e or kind == 0x10) {
+            if (trb[3] >> 16 & 0x1f == s.endpoint and s.endpoint != 0) {
+                if (kind == 0x0e) {
+                    if (s.reports_state != .halted) m.blame("a reset of the reports, which come");
+                    s.reports_state = .stopped;
+                    return .{ 1, n };
+                }
+                if (s.reports_state != .stopped) m.blame("the reports' ring moved under way");
+                s.reports = at & ~@as(u64, 0xf);
+                s.reports_cycle = @intCast(at & 1);
+                return .{ 1, n };
+            }
             if (trb[3] >> 16 & 0x1f != 1 or !s.halted) m.blame("an endpoint reset that runs");
             if (kind == 0x10) {
                 s.from = at & ~@as(u64, 0xf);
@@ -469,6 +518,8 @@ const Model = struct {
                 s.endpoint = @intCast(last);
                 s.period = e[0] >> 16;
                 s.reports = next & ~@as(u64, 0xf);
+                s.reports_cycle = 1;
+                s.reports_state = if (g.endpoint_off) .off else .stopped;
                 if (!g.endpoint_off) m.part(mine, last, 0).* = 1;
             },
             else => unreachable,
@@ -535,6 +586,12 @@ const Model = struct {
                 if (what == 0x0b) g.boot = value == 0 else g.idle = first[0] >> 16 == 0;
                 break :blk "";
             },
+            // To go on, for the endpoint that is in the index.
+            0x0102 => blk: {
+                if (value != 0 or first[1] & 0xffff != 0x80 | @as(u32, s.endpoint) / 2) break :blk null;
+                g.halted = false;
+                break :blk "";
+            },
             else => null,
         };
         const bytes = answer orelse {
@@ -560,6 +617,55 @@ const Model = struct {
         m.post(.{ @truncate(at), @intCast(at >> 32), 1 << 24, last });
     }
 
+    /// The device's reports, as far as somebody waits for them.
+    fn send(m: *Model, n: usize) void {
+        const s = &m.slot[n];
+        const g = m.gadgets[s.port - 1].?;
+        while (s.reports_state == .runs and g.queue.items.len != 0) {
+            const t: Trb = .{ m.word(s.reports).*, m.word(s.reports + 4).*, m.word(s.reports + 8).*, m.word(s.reports + 12).* };
+            if (t[3] & 1 != s.reports_cycle) return;
+            if (t[3] >> 10 & 0x3f == 6) {
+                s.reports = @as(u64, t[1]) << 32 | t[0];
+                if (t[3] & 2 != 0) s.reports_cycle ^= 1;
+                continue;
+            }
+            if (t[3] & 0xfc7e != 1 << 10 | 1 << 5 | 1 << 2) m.blame("not what a report comes by");
+            if (g.halted) m.blame("reports from one that was not told to go on");
+            if (!g.boot) m.blame("reports of another form");
+            const last: u32 = @as(u32, @intCast(n)) << 24 | @as(u32, s.endpoint) << 16 | 0x20 << 10;
+            const whole = t[2] & 0x1_ffff;
+            if (whole < 8 or whole < g.configuration[31]) m.blame("a report that does not fit");
+            const where = s.reports;
+            s.reports += 16;
+            if (g.troubles != 0) {
+                g.troubles -= 1;
+                g.halted = true;
+                s.reports_state = .halted;
+                return m.post(.{ @truncate(where), @intCast(where >> 32), g.trouble << 24 | whole, last });
+            }
+            const r = g.queue.orderedRemove(0);
+            const to = @as(u64, t[1]) << 32 | t[0];
+            if (to < m.base or m.base + m.memory.len < to + whole) return m.blame("a report outside the memory");
+            @memcpy(m.memory[@intCast(to - m.base)..][0..r.len], r);
+            const missing = whole - @as(u32, @intCast(r.len));
+            m.post(.{ @truncate(where), @intCast(where >> 32), @as(u32, if (missing == 0) 1 else 13) << 24 | missing, last });
+        }
+    }
+
+    /// Something happens on the keyboard in that port.
+    fn press(m: *Model, i: usize, r: []const u8) !void {
+        try m.gadgets[i].?.queue.append(testing.allocator, r);
+        for (&m.slot, 0..) |*s, n| if (s.on and s.port == i + 1 and s.reports_state == .runs) m.send(n);
+    }
+
+    fn tell(m: *Model) void {
+        m.told = true;
+        m.status |= 8;
+        // While one is pending there is no other.
+        if (m.command & 4 != 0 and m.management & 3 == 2) m.signals += 1;
+        m.management |= 1;
+    }
+
     fn post(m: *Model, trb: Trb) void {
         const after = if (m.to + 16 == m.to_end) m.to_start else m.to + 16;
         if (after == m.next) {
@@ -570,6 +676,7 @@ const Model = struct {
         m.word(m.to + 12).* = trb[3] & ~@as(u32, 1) | m.to_cycle;
         if (after == m.to_start) m.to_cycle ^= 1;
         m.to = after;
+        if (!m.told) m.tell();
     }
 
     fn work(m: *Model) void {
@@ -825,13 +932,13 @@ const other = struct {
 
 fn keyboardIs(m: *Model, d: *Device, g: *const Gadget) !void {
     const k = usb.findKeyboard(d.descriptors(), d.speed).?;
-    const reports = try d.setUp(k);
+    try d.setUp(k);
     try testing.expectEqual(1, g.configured);
     try testing.expect(g.boot);
     const s = m.slot[d.slot];
     try testing.expectEqual(3, s.endpoint);
     try testing.expectEqual(k.period(d.speed), s.period);
-    try testing.expectEqual(reports.address, s.reports);
+    try testing.expectEqual(d.reports.address, s.reports);
 }
 
 test "a keyboard" {
@@ -941,7 +1048,7 @@ test "a device that does not do as it should" {
             defer d.close();
             if (g.configuration.ptr == &big) try testing.expectEqual(1024, d.descriptors().len);
             const k = usb.findKeyboard(d.descriptors(), d.speed) orelse break :blk error.NoKeyboard;
-            _ = d.setUp(k) catch |e| break :blk e;
+            d.setUp(k) catch |e| break :blk e;
         };
         if (want) |e| try testing.expectError(e, came) else try came;
         try testing.expectEqual(resets, g.resets);
@@ -996,5 +1103,158 @@ test "no device, no slot, and a controller that is gone" {
     m.fault = .none;
     try testing.expectError(error.Failed, Device.open(&c, 1, 0));
     try testing.expectEqual(1, g.resets);
+    try end(&m);
+}
+
+/// What the keyboard says, found by its interrupts alone.
+const Heard = struct {
+    reports: usize = 0,
+    sum: usize = 0,
+    short: usize = 0,
+    restarted: usize = 0,
+    others: usize = 0,
+
+    fn hear(h: *Heard, m: *Model, c: *Controller, d: *Device) !void {
+        while (m.signals != 0) {
+            m.signals = 0;
+            try c.heard();
+            try testing.expectEqual(0, m.management & 1);
+            try testing.expectEqual(0, m.status & 8);
+            while (try c.next()) |e| switch (try d.arrived(e) orelse {
+                h.others += 1;
+                continue;
+            }) {
+                .report => |r| {
+                    h.reports += 1;
+                    h.sum += r[2];
+                    try testing.expectEqual(r[2] ^ 0xff, r[7]);
+                },
+                .short => |n| {
+                    try testing.expectEqual(5, n);
+                    h.short += 1;
+                },
+                .restarted => h.restarted += 1,
+            };
+        }
+        try testing.expectEqual(m.next, m.to);
+    }
+};
+
+fn reportOf(comptime n: u8) *const [8]u8 {
+    return &.{ 0, 0, n, 0, 0, 0, 0, n ^ 0xff };
+}
+
+test "reports, by interrupt" {
+    for ([_]Model{ .{}, .{ .wide_contexts = true, .scratch = 2 }, .{ .between = true } }) |kind| {
+        for ([_]Gadget{ .{}, .{ .speed = .full } }) |what| {
+            var m = kind;
+            var g = what;
+            defer g.queue.deinit(testing.allocator);
+            var c = try start(&m);
+            m.put(1, &g);
+            var d: Device = try .open(&c, 2, 0);
+            try d.setUp(usb.findKeyboard(d.descriptors(), d.speed).?);
+            var h: Heard = .{};
+            // One that is there before anybody listens is not lost.
+            try m.press(1, reportOf(9));
+            try c.interrupts();
+            try d.listen();
+            try h.hear(&m, &c, &d);
+            try testing.expectEqual(1, h.reports);
+            // One at a time, and more than wait for them: all rings go round.
+            for (0..700) |_| {
+                try m.press(1, reportOf(1));
+                try h.hear(&m, &c, &d);
+            }
+            for (0..200) |_| {
+                for (0..11) |_| try m.press(1, reportOf(3));
+                try h.hear(&m, &c, &d);
+            }
+            try testing.expectEqual(1 + 700 + 2200, h.reports);
+            try testing.expectEqual(9 + 700 + 6600, h.sum);
+            // Too short; and an event of another's.
+            try m.press(1, &.{ 0, 0, 4, 0, 0 });
+            m.post(.{ 0, 0, 1 << 24, 7 << 24 | 3 << 16 | 0x20 << 10 });
+            m.post(.{ 0, 0, 1 << 24, ring.control(.port_change) });
+            try h.hear(&m, &c, &d);
+            try testing.expectEqual(1, h.short);
+            try testing.expectEqual(2, h.others);
+            try testing.expectEqual(0, h.restarted);
+            d.close();
+            try end(&m);
+        }
+    }
+}
+
+test "a keyboard whose reports stop" {
+    for ([_]u32{ 6, 4, 3 }) |trouble| for (1..5) |count| {
+        var m: Model = .{ .wide_contexts = true };
+        var g: Gadget = .{ .trouble = trouble };
+        defer g.queue.deinit(testing.allocator);
+        var c = try start(&m);
+        m.put(1, &g);
+        var d: Device = try .open(&c, 2, 0);
+        try d.setUp(usb.findKeyboard(d.descriptors(), d.speed).?);
+        try c.interrupts();
+        try d.listen();
+        var h: Heard = .{};
+        // At every place in its ring.
+        for (0..70) |i| {
+            for (0..3) |_| try m.press(1, reportOf(2));
+            try h.hear(&m, &c, &d);
+            g.troubles = count;
+            try m.press(1, reportOf(5));
+            if (3 < count) {
+                try testing.expectError(error.TransferFailed, h.hear(&m, &c, &d));
+                try testing.expectEqual(trouble, c.code);
+                break;
+            }
+            try h.hear(&m, &c, &d);
+            try testing.expectEqual(4 * (i + 1), h.reports);
+            try testing.expectEqual(count * (i + 1), h.restarted);
+        }
+        try end(&m);
+    };
+    // It was pulled out.
+    var m: Model = .{};
+    var g: Gadget = .{ .troubles = 1, .trouble = 4 };
+    defer g.queue.deinit(testing.allocator);
+    var c = try start(&m);
+    m.put(1, &g);
+    var d: Device = try .open(&c, 2, 0);
+    try d.setUp(usb.findKeyboard(d.descriptors(), d.speed).?);
+    try c.interrupts();
+    try d.listen();
+    m.port[1] = 0x0002_02a0;
+    try m.press(1, reportOf(5));
+    var h: Heard = .{};
+    try testing.expectError(error.Gone, h.hear(&m, &c, &d));
+    try end(&m);
+}
+
+test "events that nobody waits for" {
+    var m: Model = .{};
+    var g: Gadget = .{};
+    defer g.queue.deinit(testing.allocator);
+    var c = try start(&m);
+    m.put(1, &g);
+    var d: Device = try .open(&c, 2, 0);
+    try d.setUp(usb.findKeyboard(d.descriptors(), d.speed).?);
+    try d.listen();
+    try testing.expectEqual(null, try c.next());
+    const of: u32 = @as(u32, d.slot) << 24 | 3 << 16 | 0x20 << 10;
+    // Of an entry that is not the next; and with more missing than there was.
+    const first = m.slot[d.slot].reports;
+    m.post(.{ @truncate(first + 16), @intCast(first >> 32), 1 << 24, of });
+    try testing.expectError(error.OtherEntry, d.arrived((try c.next()).?));
+    m.post(.{ @truncate(first), @intCast(first >> 32), 13 << 24 | 9, of });
+    try testing.expectError(error.TransferFailed, d.arrived((try c.next()).?));
+    m.post(.{ 0, 0, 1 << 24, ring.control(.command_done) });
+    try testing.expectError(error.OtherEntry, c.next());
+    m.post(.{ 0, 0, 21 << 24, ring.control(.controller_event) });
+    try testing.expectError(error.Failed, c.next());
+    m.status |= 1 << 12;
+    try testing.expectError(error.Failed, c.next());
+    try testing.expectError(error.Failed, c.heard());
     try end(&m);
 }

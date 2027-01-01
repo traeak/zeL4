@@ -4483,6 +4483,38 @@ Steps, each with its own commit:
   - A first pair of KVM runs was thrown away: Debug and ReleaseSafe had been built at once with one cache, and wrote over each other's logs. They need a `--cache-dir` each.
 - Not tested: a device that needs the second try, but in the model; a keyboard behind a hub (not planned); two keyboards on two controllers.
 
+*Status: step 3 done (2026-12-31), with two things open on the machine, see there.*
+
+**Step 3, the keys** (`user/xhci/keys.zig`; the reports in `device.zig`, interrupts in `xhci.zig`; `tools/qemu-check/keys.zig`):
+
+- The keyboard has eight transfers waiting, each with a buffer of its own, and each report is copied once before it is looked at. An endpoint that stops with an error is started again, up to three times in a row; then it is an error.
+- **Interrupts:** by MSI-X, the first entry, or by MSI if there is none. The first one is for a command, on every controller, so the output tells an interrupt that does not come from a keyboard that says nothing.
+  If none comes for a second, the driver looks all the same: the keys go on, and the reports found that way are counted and are a failure.
+- **What is told** is FreeBSD's order: keys up, modifiers up, modifiers down, keys down. A report that says "too many" changes nothing. A key is repeated after 500 ms, every 33 ms; the last one pressed, until it is let go.
+  Caps lock counts for letters only; the block of numbers gives numbers always; ctrl gives the letters' control characters; with alt or the logo key there is no character.
+- **`qemu-check --keys`** presses keys by QMP each time the guest asks, and has its own list of what has to come of each: two kernels with the same driver would agree on a wrong key.
+  209 times: every key without and with shift (left and right in turn), the other modifiers, caps lock, six keys at once and seven. QEMU presses the keyboard that was made last.
+- Repetition is never in output that is compared: how long a key is down in QEMU is the host's business. The host tests have a clock of their own, and the stick's entry has a key held until it was told eleven times.
+- **Host tests:** any bytes as reports; more reports than wait for them; events for others; reports that stop at each place of the ring. The model gives no new interrupt while one is pending, and blames a doorbell before its entry.
+- Planted: 52 bugs for the host tests, 51 caught, three only after the model or a test was made stricter; the last was a line that did nothing, now gone. And two in QEMU: `&` and `*` changed places, which only the tool's list shows, and
+  the interrupt left masked, which also found a mistake of the driver's: a report found without an interrupt was written over by the next.
+- **On the machine** (2026-12-31, `weak-agent`, one boot, photographed): **the line was typed and is right**, on the first keyboard (0d62:3f41, 1.5 Mb/s), now in port 12 of the chipset's controller (02:00.0). 57 reports by 57 interrupts, none
+  found without one, none too short; the held key was told again 11 times, first after 500 ms, ten in 330 ms. The processor's controller interrupts by MSI-X, entry 0 of 8, and its command came by interrupt too.
+- **Open, from that boot: failures=1.** `port 4: error.Gone` on the processor's controller (0a:00.3): a device of 12 Mb/s was no longer there after its port was reset, twice. **Most likely it is the stick:** besides the keyboard and the
+  receiver nothing else is plugged in; port 8, where the stick is at 5 Gb/s, was not in the list of ports with a device (2 and 4), but had one by the time it was its turn. A socket for USB 3 is two ports, one for each kind of speed, and
+  4 and 8 are such a pair if the controller has four of each. So the stick came as a slow device first, and changed over after the 300 ms without a change that the driver waits for. Not shown yet. To do: a device that has left its
+  port is no failure, and the ports are looked at again.
+- **Open: in a USB 3.0 port the keyboard did not work,** says the user: the line was asked for, and nothing appeared. In a USB 2.0 one it works. There is no photograph of the first. Most likely the wireless receiver (046d:c52b, in port 2 of 0a:00.3) was found first: it says it is a boot
+  keyboard too, and each controller has only its first keyboard set up, and the line is asked for on the first of those alone. Not shown yet. To do: listen to every keyboard.
+- **The matrix** (2026-12-31) passes under KVM and the emulator, in Debug and ReleaseSafe, with these reruns, each of one step by itself, once:
+  - The reference's four-core sel4test hung twice: with KVM, ReleaseSafe, in `MULTICORE0003` (`test-sel4test-smp-pit-grub`), and under the emulator, ReleaseSafe, in `IPC1002` with the SKIM window (`test-sel4test-skim`).
+  - Emulator, Debug: the reference hung once in `devices` (`test-ref-smp`, EPYC-Rome), in the part about DMA memory.
+  - Emulator, Debug: **`devices` was too slow again**, in four boots, three of them zeL4's (`test-bootlog-smp` with 2 and 8 cores, `test-pci`) and one the reference's (`test-ref-smp`, Skylake-Server), with a load of 20 and more. In all four
+    the device was not a bus master again within 90 ms. In three of them (two of zeL4's) the next check failed as well: the device had written none of the 8 bytes. That fits a transfer that ended before the device was a bus master again. All
+    of it passed in the reruns, with a load of 19 to 20, so the load is the likely cause but is not shown to be.
+  - The emulator's ReleaseSafe run was started twice: `../seL4` was gone during the first. It was cloned again, at the same commit; the reference kernels built from it are the same, byte for byte.
+- Not tested: MSI on a machine without MSI-X, and an endpoint that stops with an error, but in the model.
+
 Decisions, as proposed:
 
 - **The names are `xhci` and `keyboard`,** the step `test-keyboard`: `usb` and `test-usb` are the stick already.

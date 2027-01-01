@@ -7,7 +7,8 @@
 // Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
 //                   [--linger-ms <ms>] [--screendump <file>]
 //                   [--monitor <command> --monitor-save=<file>]
-//                   [--vnc=<file>]... -- <command...>
+//                   [--vnc=<file>]... [--keys <layout|line> --keys-save=<file>]
+//                   -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
 // --linger-ms keeps reading for that long after the marker, for output that
@@ -21,10 +22,13 @@
 // (id=gpu): the first screen with the first of them, and so on. After the markers, what
 // it shows is written to the file (PPM), once it stays the same. The socket is beside
 // the file, whose path has to be short enough for one.
+// --keys presses keys on QEMU's keyboard as the output asks for them (keys.zig has which), and
+// holds what the guest says of each against what it should. The commands are written to the file.
 
 const std = @import("std");
 const Io = std.Io;
 const vnc = @import("vnc.zig");
+const keys = @import("keys.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -39,6 +43,8 @@ pub fn main(init: std.process.Init) !u8 {
     var monitor: ?[]const u8 = null;
     var monitor_save: ?[]const u8 = null;
     var screens: std.ArrayList([]const u8) = .empty;
+    var keys_mode: ?keys.Mode = null;
+    var keys_save: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -68,6 +74,11 @@ pub fn main(init: std.process.Init) !u8 {
             monitor_save = a["--monitor-save=".len..];
         } else if (std.mem.startsWith(u8, a, "--vnc=")) {
             try screens.append(init.arena.allocator(), a["--vnc=".len..]);
+        } else if (std.mem.eql(u8, a, "--keys")) {
+            i += 1;
+            keys_mode = std.meta.stringToEnum(keys.Mode, args[i]) orelse return usage();
+        } else if (std.mem.startsWith(u8, a, "--keys-save=")) {
+            keys_save = a["--keys-save=".len..];
         } else if (std.mem.eql(u8, a, "--")) {
             i += 1;
             break;
@@ -77,6 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
     const markers = expects.items;
     if (args.len <= i) return usage();
     if ((monitor == null) != (monitor_save == null)) return usage();
+    if ((keys_mode == null) != (keys_save == null)) return usage();
     if (screendump) |path| {
         if (monitor != null) return usage();
         monitor = try std.fmt.allocPrint(init.arena.allocator(), "screendump {s}", .{path});
@@ -89,6 +101,22 @@ pub fn main(init: std.process.Init) !u8 {
         try argv.appendSlice(init.arena.allocator(), &.{ "-vnc", try std.fmt.allocPrint(init.arena.allocator(), "unix:{s},display=gpu,head={d}", .{ socket.*, n }) });
     }
     defer for (sockets) |socket| Io.Dir.cwd().deleteFile(io, socket) catch {};
+
+    var typist: ?keys.Typist = null;
+    if (keys_mode) |mode| {
+        const arena = init.arena.allocator();
+        const socket = try std.fmt.allocPrint(arena, "{s}.sock", .{keys_save.?});
+        const list = try keys.steps(arena, mode);
+        var text: std.ArrayList(u8) = .empty;
+        for (list) |s| try text.appendSlice(arena, try std.fmt.allocPrint(arena, "{s}\n", .{s.keys}));
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = keys_save.?, .data = text.items });
+        try argv.appendSlice(arena, &.{ "-qmp", try std.fmt.allocPrint(arena, "unix:{s},server=on,wait=off", .{socket}) });
+        typist = .{ .io = io, .gpa = arena, .socket = socket, .progress = .{ .list = list } };
+    }
+    defer if (typist) |*t| {
+        t.deinit();
+        Io.Dir.cwd().deleteFile(io, t.socket) catch {};
+    };
 
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
@@ -112,6 +140,10 @@ pub fn main(init: std.process.Init) !u8 {
     var found = false;
     var why: []const u8 = "output ended";
     while (true) {
+        if (typist) |*t| t.look(out.buffered(), deadline) catch |err| {
+            why = try std.fmt.allocPrint(init.arena.allocator(), "no key pressed: {s}", .{@errorName(err)});
+            break;
+        };
         const all = for (markers) |mk| {
             if (std.mem.indexOf(u8, out.buffered(), mk) == null) break false;
         } else true;
@@ -202,8 +234,11 @@ pub fn main(init: std.process.Init) !u8 {
         }
         try e.writeAll("\n");
     }
+    const wrong = if (typist) |t| keys.Progress.wrong(t.progress.list, log) else null;
+    if (wrong) |w_| try e.print("qemu-check: FAIL, keys {s}: \"{s}\", not \"{s}\"\n", .{ w_[0].keys, w_[1], w_[0].says orelse "" });
+    if (typist != null and wrong == null) try e.print("qemu-check: PASS, {d} times keys pressed\n", .{typist.?.progress.done});
     try e.flush();
-    return if (found and dumped) 0 else 1;
+    return if (found and dumped and wrong == null) 0 else 1;
 }
 
 /// Read until the output after `from` holds `n` monitor prompts.
@@ -220,10 +255,11 @@ fn passed(io: Io, deadline: Io.Timeout) bool {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] [--keys <layout|line> --keys-save=<file>] -- <command...>\n", .{});
     return 2;
 }
 
 test {
     _ = vnc;
+    _ = keys;
 }

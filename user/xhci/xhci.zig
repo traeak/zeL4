@@ -41,6 +41,7 @@
 const std = @import("std");
 const ring = @import("ring.zig");
 pub const usb = @import("usb.zig");
+pub const keys = @import("keys.zig");
 pub const Device = @import("device.zig").Device;
 
 pub const Speed = usb.Speed;
@@ -76,6 +77,7 @@ const oper = struct {
 
 /// Behind `About.runtime`: of the first interrupter.
 const event = struct {
+    const management = 0x20;
     const moderation = 0x24;
     const table_size = 0x28;
     const table = 0x30;
@@ -85,10 +87,15 @@ const event = struct {
 
 const command_run = 1 << 0;
 const command_reset = 1 << 1;
+const command_interrupts = 1 << 2;
 const status_halted = 1 << 0;
 /// An access to memory failed, or it has failed itself.
 const status_failed = 1 << 2 | 1 << 12;
 const status_not_ready = 1 << 11;
+/// That there was an interrupt, and that a port changed.
+const status_heard = 1 << 3 | 1 << 4;
+const interrupt_pending = 1 << 0;
+const interrupt_enable = 1 << 1;
 /// It had an event that nobody has seen.
 const event_busy = 1 << 3;
 /// 125 us between interrupts, in units of 250 ns.
@@ -386,7 +393,7 @@ pub fn Controller(comptime Regs: type) type {
             // The cycle bit it begins with is 1.
             c.write64(o + oper.commands, c.commands.address | 1);
 
-            // No interrupts: the caller asks.
+            // No interrupts yet: the caller asks.
             regs.write(o + oper.command, command_run);
             if (!try waitHalted(regs, about, false)) {
                 regs.write(o + oper.command, 0);
@@ -410,6 +417,50 @@ pub fn Controller(comptime Regs: type) type {
         /// Tell it that there are commands.
         pub fn go(c: *const Self) void {
             c.regs.write(c.about.doorbells, 0);
+        }
+
+        /// From now on it interrupts when there is an event: by the message that
+        /// was put into the first entry of its table (MSI-X), or the only one.
+        /// After each, `heard`, and then `next` until it has none.
+        pub fn interrupts(c: *const Self) Error!void {
+            try c.heard();
+            const r = c.about.runtime;
+            c.regs.write(r + event.management, c.regs.read(r + event.management) & ~@as(u32, interrupt_pending) | interrupt_enable);
+            c.regs.write(c.about.operational + oper.command, command_run | command_interrupts);
+        }
+
+        /// An interrupt has come. Before the events are looked at: what comes
+        /// after that is another one.
+        pub fn heard(c: *const Self) Error!void {
+            const status = try c.working();
+            if (status & status_heard != 0) c.regs.write(c.about.operational + oper.status, status & status_heard);
+            const at = c.about.runtime + event.management;
+            const m = c.regs.read(at);
+            if (m & interrupt_pending != 0) c.regs.write(at, m);
+        }
+
+        /// Its status, unless it has failed.
+        fn working(c: *const Self) Error!u32 {
+            const status = c.regs.read(c.about.operational + oper.status);
+            if (status == 0xffff_ffff) return error.NotThere;
+            return if (status & status_failed != 0) error.Failed else status;
+        }
+
+        /// The next event, or null. Nobody waits for one: a command that is
+        /// answered here is one too many. A transfer's is the caller's.
+        pub fn next(c: *Self) Error!?Trb {
+            const e = c.take() orelse {
+                _ = try c.working();
+                return null;
+            };
+            switch (ring.typeOf(e)) {
+                .command_done => return error.OtherEntry,
+                .port_change => c.port_changes += 1,
+                .controller_event => return error.Failed,
+                .transfer_event => {},
+                else => c.other_events += 1,
+            }
+            return e;
         }
 
         /// The next event, or null.
@@ -489,9 +540,7 @@ pub fn Controller(comptime Regs: type) type {
                     if (seen == 4 * events_len) return error.TooManyEvents;
                     continue;
                 }
-                const status = c.regs.read(c.about.operational + oper.status);
-                if (status == 0xffff_ffff) return error.NotThere;
-                if (status & status_failed != 0) return error.Failed;
+                _ = try c.working();
                 if (waited == ms * 1000) return error.NoAnswer;
                 c.regs.us(step);
                 waited += step;
@@ -567,5 +616,6 @@ pub const nothing: Trb = .{ 0, 0, 0, ring.control(.nothing) };
 test {
     _ = ring;
     _ = usb;
+    _ = keys;
     _ = @import("model.zig");
 }

@@ -37,6 +37,7 @@
 const std = @import("std");
 const ring = @import("ring.zig");
 const usb = @import("usb.zig");
+const keys = @import("keys.zig");
 const xhci = @import("xhci.zig");
 
 const Trb = ring.Trb;
@@ -44,16 +45,24 @@ const Error = xhci.Error;
 const page = xhci.page;
 
 /// Of the memory for a device: a page with its contexts and, in its second
-/// half, the ring of endpoint 0; one with the contexts for input and, in its
-/// last quarter, the ring of the keyboard's endpoint; and one for data.
+/// half, the ring of endpoint 0 and the keyboard's reports; one with the
+/// contexts for input and, in its last quarter, the ring of the keyboard's
+/// endpoint; and one for data.
 const at = struct {
     const contexts = 0;
     const control = page / 2;
+    const buffers = page / 4 * 3;
     const input = page;
     const reports = page + page / 4 * 3;
     const data = 2 * page;
 };
 const ring_len = page / 4 / ring.trb_bytes;
+/// Reports that the keyboard can send before anybody looks, and the most
+/// that is taken of each.
+pub const reports_waiting = 8;
+const most_report = page / 4 / reports_waiting;
+/// So many times in a row its endpoint is started again.
+const most_restarts = 3;
 
 /// Of a TRB's last word.
 const trb = struct {
@@ -77,6 +86,15 @@ const code = struct {
 const control_type = 4;
 const interrupt_in_type = 7;
 
+/// What came of a transfer of the keyboard's.
+pub const Came = union(enum) {
+    report: keys.Report,
+    /// Fewer bytes than a report has: it says nothing.
+    short: usize,
+    /// It had stopped, and was started again: reports may be lost.
+    restarted,
+};
+
 /// The most of a configuration that is looked at.
 pub const most_configuration = 1024;
 
@@ -96,6 +114,13 @@ pub fn Device(comptime Controller: type) type {
         about: usb.About = undefined,
         configuration: [most_configuration]u8 = undefined,
         configuration_len: usize = 0,
+        /// By which the keyboard's reports come, once it is set up.
+        reports: ring.Producer = undefined,
+        keyboard: usb.Keyboard = undefined,
+        /// The buffer of the next report, and how much fits.
+        buffer: usize = 0,
+        most: u32 = 0,
+        restarts: usize = 0,
 
         /// The device in that port, ready to be asked. It is tried twice, as
         /// some take their time. `area` is its memory, in which no other one is.
@@ -279,8 +304,8 @@ pub fn Device(comptime Controller: type) type {
         }
 
         /// Set it up as that keyboard of its (usb.findKeyboard). Its reports
-        /// have a fixed form then. The ring they will come by.
-        pub fn setUp(d: *Self, k: usb.Keyboard) Error!ring.Producer {
+        /// have a fixed form then. None comes before `listen`.
+        pub fn setUp(d: *Self, k: usb.Keyboard) Error!void {
             _ = try d.request(usb.setConfiguration(k.configuration));
             const entries: *volatile [ring_len]Trb = @ptrCast(@alignCast(d.memory[at.reports..].ptr));
             const reports: ring.Producer = .init(entries, d.address + at.reports);
@@ -293,7 +318,67 @@ pub fn Device(comptime Controller: type) type {
             _ = try d.request(usb.setBootProtocol(k.interface));
             // It does not have to know this one.
             _ = d.request(usb.setIdle(k.interface)) catch |e| if (e != error.Stalled) return e;
-            return reports;
+            d.reports = reports;
+            d.keyboard = k;
+        }
+
+        /// Have it send reports from now on. Until then no other device may be
+        /// asked, nor afterwards: what comes meanwhile would be lost.
+        pub fn listen(d: *Self) Error!void {
+            // Not less than one of its packets, or a longer one is an error.
+            if (most_report < d.keyboard.packet) return error.BadDescriptor;
+            d.most = @max(@as(u32, d.keyboard.packet), @sizeOf(keys.Report));
+            d.buffer = 0;
+            for (0..reports_waiting) |i| try d.wantReport(i);
+            d.c.knock(d.slot, d.keyboard.index());
+        }
+
+        fn wantReport(d: *Self, n: usize) Error!void {
+            @memset(d.memory[at.buffers + n * most_report ..][0..most_report], 0);
+            const where = d.address + at.buffers + n * most_report;
+            _ = try d.reports.add(.{ @truncate(where), @intCast(where >> 32), d.most, ring.control(.normal) | trb.short | trb.interrupt });
+        }
+
+        /// What this event (Controller.next) says of the keyboard, or null: it
+        /// is another's.
+        pub fn arrived(d: *Self, e: Trb) Error!?Came {
+            const n = d.keyboard.index();
+            if (ring.typeOf(e) != .transfer_event or e[3] & 0xff1f_0000 != @as(u32, d.slot) << 24 | @as(u32, n) << 16) return null;
+            const what: u8 = @intCast(e[2] >> 24);
+            if (what != code.success and what != code.short) {
+                d.c.code = what;
+                try d.restart();
+                return .restarted;
+            }
+            try d.reports.done(ring.pointer(e));
+            const missing = e[2] & 0xff_ffff;
+            if (d.most < missing) return error.TransferFailed;
+            // It is copied once: what is looked at does not change any more.
+            var report: keys.Report = undefined;
+            for (&report, d.memory[at.buffers + d.buffer * most_report ..][0..report.len]) |*x, y| x.* = y;
+            try d.wantReport(d.buffer);
+            d.buffer = (d.buffer + 1) % reports_waiting;
+            d.c.knock(d.slot, n);
+            if (d.most - missing < report.len) return .{ .short = d.most - missing };
+            d.restarts = 0;
+            return .{ .report = report };
+        }
+
+        /// The keyboard's endpoint has stopped with an error, and nothing more
+        /// comes from it. Start it anew.
+        fn restart(d: *Self) Error!void {
+            if (d.restarts == most_restarts) return error.TransferFailed;
+            d.restarts += 1;
+            if (!(try d.c.port(d.port)).enabled()) return error.Gone;
+            const n = d.keyboard.index();
+            const which = @as(u32, d.slot) << 24 | @as(u32, n) << 16;
+            _ = try d.c.command(.{ 0, 0, 0, which | ring.control(.reset_endpoint) });
+            // The device has to know too, or its packets are taken for old ones.
+            _ = try d.request(usb.clearHalt(d.keyboard.endpoint));
+            d.reports.forget();
+            const next = d.reports.next();
+            _ = try d.c.command(.{ @truncate(next), @intCast(next >> 32), 0, which | ring.control(.set_dequeue) });
+            try d.listen();
         }
     };
 }

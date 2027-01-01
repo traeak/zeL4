@@ -8,6 +8,9 @@
 //   Step 2, the keyboard: each device in those ports is asked what it is, and
 //   the first keyboard is set up. Others are left alone after that, and those
 //   of USB 3's speeds from the start.
+//   Step 3, the keys: its reports come by interrupt, and are told as keys that go
+//   down and up. In QEMU each key is asked for (tools/qemu-check presses them);
+//   built with `paged`, a line is to be typed, and a key to be held.
 //
 // On the USB stick it takes over the controller that the stick is on: all that
 // was on it is in memory by then. Built with `paged`, it waits after each page
@@ -22,6 +25,7 @@ const mem = @import("mem");
 const acpi = @import("acpi");
 const pci = @import("pci");
 const dma = @import("dma");
+const irq = @import("irq");
 const xhci = @import("xhci");
 const options = @import("options");
 const caps = sel4.caps;
@@ -144,12 +148,59 @@ var io_map: [pool_pages / 64]u64 = undefined;
 var io_frames: [pool_pages]Word = undefined;
 var io_tables: [8]Word = undefined;
 
+fn now() u64 {
+    return rdtsc() / (second / 1000);
+}
+
+/// A controller's interrupt: by the first entry of its table, or by its only message.
+const Alarm = struct {
+    n: caps.Notification,
+    interrupt: irq.Interrupt,
+    table: ?struct { pci.Msix, pci.MsixTable },
+
+    fn init(dev: *mem.Device, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function, bars: []const pci.Bar) !Alarm {
+        const n: caps.Notification = .from(try irqs.objects.alloc(t.seL4_NotificationObject, 0));
+        const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
+        if (try Bus.msix(config, f, bars)) |m| {
+            const table: pci.MsixTable = .{
+                .entries = m.entries,
+                .table = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.table), m.tableLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
+                .pending = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.pending), m.pendingLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
+            };
+            try Bus.setMsix(config, f, m, .masked);
+            table.maskAll();
+            table.set(0, one.message);
+            table.mask(0, false);
+            try Bus.setMsix(config, f, m, .on);
+            print("  it interrupts by MSI-X, entry 0 of {d}\n", .{m.entries});
+            return .{ .n = n, .interrupt = one, .table = .{ m, table } };
+        }
+        const m = try Bus.msi(config, f) orelse return error.NoInterrupt;
+        try Bus.enableMsi(config, f, m, one.message);
+        print("  it interrupts by MSI\n", .{});
+        return .{ .n = n, .interrupt = one, .table = null };
+    }
+
+    fn placeOf(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
+        for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
+        unreachable; // Bus.msix has looked
+    }
+
+    /// The device is reset, and is no bus master afterwards.
+    fn stop(a: Alarm, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
+        try Bus.stop(config, f, if (a.table) |x| .{ x[0], x[1] } else null);
+        try irqs.release(a.interrupt);
+        try irqs.objects.free(a.n.cptr());
+    }
+};
+
 /// What the last lines say, so that one photograph has it.
 const Summary = struct {
     controllers: usize = 0,
     started: usize = 0,
     devices: usize = 0,
     keyboards: usize = 0,
+    typed: ?Typed = null,
     list: [4]About = undefined,
 
     const About = struct {
@@ -169,6 +220,22 @@ const Keyboard = struct {
     k: usb.Keyboard,
 };
 
+/// How the keys came.
+const Typed = struct {
+    interrupts: usize = 0,
+    reports: usize = 0,
+    /// Reports that were there without an interrupt.
+    unasked: usize = 0,
+    short: usize = 0,
+    restarts: usize = 0,
+    trouble: usize = 0,
+    /// Of the line that was to be typed.
+    line: enum { not_asked, nothing, wrong, right } = .not_asked,
+    repeated: usize = 0,
+    delay_ms: u64 = 0,
+    ten_ms: u64 = 0,
+};
+
 fn textOf(f: xhci.Firmware) []const u8 {
     return switch (f) {
         .none => "has no say in it",
@@ -179,7 +246,7 @@ fn textOf(f: xhci.Firmware) []const u8 {
 }
 
 /// All that is done with one controller. It has no memory of ours afterwards.
-fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Function, iommu: ?*dma.Iommu, sum: *Summary, says: *Summary.About) !void {
+fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function, iommu: ?*dma.Iommu, sum: *Summary, says: *Summary.About) !void {
     var room: [6]pci.Bar = undefined;
     const bars = try Bus.bars(config, f, &room);
     const bar = for (bars) |b| {
@@ -213,10 +280,11 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     var pool: dma.Pool = try .init(vspace, pool_bits, 0x5000_2000_0000, &pool_map, &pool_frames);
     const memory = try pool.alloc(about.bytes(), .{ .space = if (space) |*s| s else null, .limits = .{ .address_bits = about.address_bits } }, .both);
     _ = if (space) |*s| try s.allow(config, f) else try Bus.allowAllMemory(config, f);
-    const result = use(regs, about, memory, sum, says);
-    // Whatever came of it: from here on it reaches no memory.
+    const alarm: Alarm = try .init(dev, config, irqs, f, bars);
+    const result = use(regs, about, memory, alarm.n, sum, says);
+    // Whatever came of it: from here on it reaches no memory, and interrupts nobody.
     const stopped = xhci.reset(regs, about);
-    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
+    try alarm.stop(config, irqs, f);
     try pool.free(memory);
     if (space) |*s| try s.deinit();
     pool.deinit();
@@ -225,7 +293,7 @@ fn controller(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, f: pci.Funct
     print("  stopped again\n", .{});
 }
 
-fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, sum: *Summary, says: *Summary.About) !void {
+fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, n: caps.Notification, sum: *Summary, says: *Summary.About) !void {
     var c: Controller = try .init(regs, about, memory.cpu, memory.device);
     print("  started\n", .{});
     sum.started += 1;
@@ -242,27 +310,206 @@ fn use(regs: Registers, about: xhci.About, memory: dma.Buffer, sum: *Summary, sa
     }
     try c.settle();
     var devices: usize = 0;
-    for (1..@as(usize, about.ports) + 1) |n| {
-        const p = try c.port(cast(u8, n));
+    for (1..@as(usize, about.ports) + 1) |i| {
+        const p = try c.port(cast(u8, i));
         if (!p.hasDevice()) continue;
         devices += 1;
-        print("  port {d}: a device, {s}{s} ({x:0>8})\n", .{ n, p.speed().text(), if (p.enabled()) ", enabled" else "", p.raw });
+        print("  port {d}: a device, {s}{s} ({x:0>8})\n", .{ i, p.speed().text(), if (p.enabled()) ", enabled" else "", p.raw });
     }
     print("  ports with a device: {d}\n", .{devices});
     sum.devices += devices;
-    for (1..@as(usize, about.ports) + 1) |n| {
-        const p = try c.port(cast(u8, n));
+    var keyboard: ?Device = null;
+    for (1..@as(usize, about.ports) + 1) |i| {
+        const p = try c.port(cast(u8, i));
         if (!p.hasDevice()) continue;
-        device(&c, cast(u8, n), p, sum, says) catch |e| {
-            fail("port {d}: error.{s}, code {d}", .{ n, @errorName(e), c.code });
+        device(&c, cast(u8, i), p, &keyboard, sum, says) catch |e| {
+            fail("port {d}: error.{s}, code {d}", .{ i, @errorName(e), c.code });
             // The next one may still do, unless the controller does not.
             if (c.broken) return error.Failed;
         };
     }
+
+    // From here on by interrupt. The first is for a command.
+    _ = n.poll();
+    try c.interrupts();
+    try c.add(xhci.nothing);
+    c.go();
+    const came = signalled(n, 1000);
+    print("  a command, by interrupt: {s}\n", .{if (came) "done" else "no interrupt came"});
+    if (!came) fail("no interrupt", .{});
+    try c.heard();
+    _ = try c.answer(1000);
+
+    const d = &(keyboard orelse return);
+    if (sum.typed != null) return;
+    sum.typed = .{};
+    const k = &sum.typed.?;
+    var typing: Typing = .{ .c = &c, .d = d, .n = n, .says = k };
+    try d.listen();
+    if (options.paged) try typeLine(&typing) else try pressAll(&typing);
+    k.trouble = typing.keys.trouble;
+    if (k.unasked != 0) fail("{d} reports without an interrupt", .{k.unasked});
+    if (!options.paged and k.short + k.restarts != 0) fail("{d} reports too short, stopped {d} times", .{ k.short, k.restarts });
+}
+
+fn signalled(n: caps.Notification, ms: u64) bool {
+    const end = now() + ms;
+    while (n.poll() == 0) if (end < now()) return false;
+    return true;
+}
+
+/// The keyboard's reports, as they come, as keys.
+const Typing = struct {
+    c: *Controller,
+    d: *Device,
+    n: caps.Notification,
+    says: *Typed,
+    keys: xhci.keys.Keys = .{},
+    room: [xhci.keys.most_changes]xhci.keys.Change = undefined,
+    changes: []const xhci.keys.Change = &.{},
+    /// There may be events that are not read.
+    more: bool = false,
+    /// When somebody looked last, without an interrupt too.
+    looked: u64 = 0,
+
+    /// What happens next on the keyboard, or null: nothing within so many milliseconds.
+    fn next(p: *Typing, ms: u64, repeats: bool) !?xhci.keys.Change {
+        const end = now() + ms;
+        while (true) {
+            if (p.changes.len != 0) {
+                defer p.changes = p.changes[1..];
+                return p.changes[0];
+            }
+            if (p.n.poll() != 0) {
+                try p.interrupted();
+            } else if (!p.more and p.looked + 1000 < now()) {
+                // An interrupt that is lost is a mistake, but not the end.
+                try p.look();
+                continue;
+            }
+            if (p.more) {
+                if (try p.c.next()) |e| try p.event(e) else p.more = false;
+                continue;
+            }
+            const time = now();
+            if (repeats) if (p.keys.repeat(time)) |again| return again;
+            if (end < time) return null;
+        }
+    }
+
+    fn interrupted(p: *Typing) !void {
+        p.says.interrupts += 1;
+        p.looked = now();
+        try p.c.heard();
+        p.more = true;
+    }
+
+    fn look(p: *Typing) !void {
+        p.looked = now();
+        const e = try p.c.next() orelse return;
+        // It may have come just now.
+        if (signalled(p.n, 10)) try p.interrupted() else p.says.unasked += 1;
+        p.more = true;
+        try p.event(e);
+    }
+
+    fn event(p: *Typing, e: xhci.Trb) !void {
+        const came = try p.d.arrived(e) orelse {
+            if (!(try p.c.port(p.d.port)).hasDevice()) return error.Gone;
+            return;
+        };
+        switch (came) {
+            .report => |r| {
+                p.says.reports += 1;
+                p.changes = p.keys.feed(r, now(), &p.room);
+            },
+            .short => p.says.short += 1,
+            .restarted => p.says.restarts += 1,
+        }
+    }
+
+    /// All keys are up, and nothing is left to tell.
+    fn idle(p: *const Typing) bool {
+        return p.changes.len == 0 and !p.keys.anyDown();
+    }
+};
+
+/// Ask for keys, and say what came of each, until it is escape with ctrl. No repetition:
+/// how long a key is held here is the host's business.
+fn pressAll(p: *Typing) !void {
+    var asked: usize = 0;
+    var last = false;
+    while (!last) : (asked += 1) {
+        print("key?\n", .{});
+        while (true) {
+            const c = try p.next(60_000, false) orelse return fail("no key", .{});
+            print(" {s}{x:0>2}", .{ if (c.what == .down) "+" else "-", c.key });
+            if (c.char()) |x| if (x < ' ') print("({d})", .{x}) else print("'{c}'", .{x});
+            if (c.key == 0x29 and c.modifiers.ctrl()) last = true;
+            if (p.idle()) break;
+        }
+        print("\n", .{});
+    }
+    print("  {d} times keys, by interrupt\n", .{asked});
+}
+
+/// What is to be typed; tools/qemu-check has it too.
+const wanted = "Hello, zeL4: 6*7=42!";
+
+/// Have a line typed, and a key held.
+fn typeLine(p: *Typing) !void {
+    lines = 0;
+    // Not `print`: no pause may come between these.
+    rt.print("\nPlease type this line, and then Enter. Backspace works, and there are three tries:\n\n  {s}\n\n> ", .{wanted});
+    var text: [100]u8 = undefined;
+    for (0..3) |_| {
+        var n: usize = 0;
+        while (true) {
+            const c = try p.next(120_000, true) orelse {
+                if (p.says.line == .not_asked) p.says.line = .nothing;
+                return rt.print("\nnothing for two minutes\n", .{});
+            };
+            const x = c.char() orelse continue;
+            if (x == '\n') break;
+            if (x == 8) {
+                n -|= 1;
+                rt.print("\n> {s}", .{text[0..n]});
+            } else if (' ' <= x and n < text.len) {
+                text[n] = x;
+                n += 1;
+                rt.print("{c}", .{x});
+            }
+        }
+        const right = std.mem.eql(u8, text[0..n], wanted);
+        p.says.line = if (right) .right else .wrong;
+        rt.print("\n{s}\n", .{if (right) "That is right." else "That is something else."});
+        if (right) break;
+        rt.print("> ", .{});
+    } else fail("the line was not typed", .{});
+
+    rt.print("\nNow hold any letter, until it says to let go:\n", .{});
+    var down: u64 = 0;
+    while (true) {
+        const c = try p.next(120_000, true) orelse return rt.print("nothing for two minutes\n", .{});
+        if (c.what == .down) {
+            down = now();
+            p.says.repeated = 0;
+        }
+        const x = c.char() orelse continue;
+        if (' ' <= x) rt.print("{c}", .{x});
+        if (c.what != .again) continue;
+        p.says.repeated += 1;
+        if (p.says.repeated == 1) p.says.delay_ms = now() - down;
+        if (p.says.repeated < 11) continue;
+        p.says.ten_ms = now() - down - p.says.delay_ms;
+        break;
+    }
+    rt.print("\nlet go\n", .{});
+    while (!p.idle()) _ = try p.next(10_000, false) orelse return fail("it was not let go", .{});
 }
 
 /// Ask a device what it is, and set it up if it is the first keyboard.
-fn device(c: *Controller, n: u8, p: xhci.Port, sum: *Summary, says: *Summary.About) !void {
+fn device(c: *Controller, n: u8, p: xhci.Port, keyboard: *?Device, sum: *Summary, says: *Summary.About) !void {
     // Such a port needs no reset, and is not for keyboards.
     if (@backingInt(usb.Speed.super) <= @backingInt(p.speed())) return print("  port {d}: too fast for a keyboard, left alone\n", .{n});
     // The keyboard's memory is the first, once there is one.
@@ -275,8 +522,9 @@ fn device(c: *Controller, n: u8, p: xhci.Port, sum: *Summary, says: *Summary.Abo
     const k = usb.findKeyboard(d.descriptors(), d.speed) orelse return print("    no keyboard, left alone\n", .{});
     sum.keyboards += 1;
     if (says.keyboard != null) return print("    another keyboard, left alone\n", .{});
-    _ = try d.setUp(k);
+    try d.setUp(k);
     keep = true;
+    keyboard.* = d;
     says.keyboard = .{ .port = n, .speed = d.speed, .is = d.about, .packet = d.packet, .k = k };
     print("    a keyboard, set up\n", .{});
 }
@@ -315,6 +563,7 @@ fn run(bi: *const t.seL4_BootInfo) !Summary {
     var iommus: ?dma.Iommu = .init(&objects, bi);
     const iommu = if (iommus) |*x| x else null;
 
+    var irqs: irq.Interrupts = .{ .objects = &objects };
     var sum: Summary = .{};
     var walk: Bus.Walk = .init(&config);
     while (try walk.next()) |f| {
@@ -325,7 +574,7 @@ fn run(bi: *const t.seL4_BootInfo) !Summary {
         sum.controllers += 1;
         print("controller {x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}, {s} an IOMMU\n", .{ f.address.bus, f.address.dev, f.address.func, f.vendor, f.device, if (iommu == null) "without" else "behind" });
         // The next one may still do.
-        controller(&dev, &vspace, &config, f, iommu, &sum, says) catch |e| fail("error.{s}", .{@errorName(e)});
+        controller(&dev, &vspace, &config, &irqs, f, iommu, &sum, says) catch |e| fail("error.{s}", .{@errorName(e)});
     }
     return sum;
 }
@@ -348,6 +597,15 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
         print("  keyboard {x:0>4}:{x:0>4} in port {d}, {s}, endpoint 0 of {d} bytes\n", .{ y.is.vendor, y.is.product, y.port, y.speed.text(), y.packet });
         print("  configuration {d}, interface {d}, endpoint {x:0>2} of {d} bytes, interval {d}: every {d} us\n", .{ y.k.configuration, y.k.interface, y.k.endpoint, y.k.packet, y.k.interval, @as(u32, 125) << y.k.period(y.speed) });
     }
+    if (options.paged) if (sum.typed) |k| {
+        print("reports: {d}, by {d} interrupts; without one: {d}; too short: {d}; too many keys: {d}; stopped: {d} times\n", .{ k.reports, k.interrupts, k.unasked, k.short, k.trouble, k.restarts });
+        print("the line: {s}; held: told again {d} times, first after {d} ms, ten in {d} ms\n", .{ switch (k.line) {
+            .not_asked => "not asked for",
+            .nothing => "NOTHING WAS TYPED",
+            .wrong => "wrong",
+            .right => "right",
+        }, k.repeated, k.delay_ms, k.ten_ms });
+    };
     print("USB controllers: {d}, started: {d}, ports with a device: {d}, keyboards: {d}\n", .{ sum.controllers, sum.started, sum.devices, sum.keyboards });
     print("ZEL4-KEYBOARD-END failures={d}\n", .{failures});
     if (failures == 0) print("ZEL4-KEYBOARD-OK\n", .{});

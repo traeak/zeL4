@@ -4578,6 +4578,66 @@ Risks:
 - Plant: a cycle bit not turned over, an event taken twice, a ring's end not linked, contexts of the wrong size, a speed's wrong packet size, a key let go that is missed, shift taken for a key, a
   doorbell before its entry, the second driver without a reset.
 
+**M21. A core system** (planned 2026-12-31). One root task, `user/init`, starts the drivers as services, each a process, keeps them
+running, and starts the programs that use them. So far each driver has a root task of its own, which starts it, tests it and halts. What comes after needs
+several at once: the file system a disk, the shell a keyboard and a disk, and all of them the time.
+
+Not in it: partitions and file systems, a shell, programs from disk, a console of our own (output stays the debug kernel's), the network cards and the AMD card as
+services, services on other cores, and devices that come and go while it runs.
+
+What is known:
+
+- **Nothing a process had is given back.** `proc.Process.stop` only suspends it; its objects, frames and slots stay (`user/proc`), and `mem.Objects` never uses
+  memory twice. A keyboard driver takes 106 frames in Debug, 33 in ReleaseSafe, and its CNode, paging structures and the like. The root task has 4096 slots for all it makes
+  (0x1000 to the end of its CNode), so some 35 replacements in Debug use them up.
+- **`user/keyboard` counts 8192 slots there,** twice what there are (`slot_bits`): past the end the kernel would refuse, and the output would not say that the slots had run out. It uses far fewer. To be put right in step 1.
+- **Nothing watches the end of a stack** (`user/rt`), as step 4 of M20 found out.
+- **Nobody can sleep for a time.** The keyboard's driver and its client yield in a loop, which keeps a core busy and only works with equal priorities.
+- **A client whose driver is gone waits forever,** if the driver had taken its call: the answer can't come any more. `user/disk`'s parent resumes the client's thread, which makes the kernel start the
+  call again, with the next driver. An endpoint outlives the drivers behind it, so the client needs no new cap.
+- **The timer.** `weak-agent`'s HPET has 32 bits and QEMU's 64, and nothing of ours has used an HPET there. The PIT works there on both kernels (sel4test, M7). It counts up to 55 ms at a time. The kernels leave it running, and an edge from
+  before its interrupt has a notification stops a program that does not expect it (M5): the service has to acknowledge that one first.
+
+Steps, each with its own commit:
+
+1. **Processes that can be taken back** (`user/proc`, `user/mem`, `user/rt`). Each process is made from one piece of memory of its own, of a size that is said when it is made. At its end that piece is revoked, and it and its slots
+   are used again; so is a `dma.Pool`'s. A start that fails gives back what it had taken, which M20 left open. Below each stack is a page that nobody has, for the root tasks too.
+   *Check, in `user/spawn`, on both kernels: 300 processes one after the other, more than fit without this, with as much memory and as many slots in use after the last one as after the first; a start that fails at each of its
+   allocations in turn; a process that runs over its stack faults there. `user/keyboard` and `user/disk` print what they did before.*
+2. **`user/init`, with the keyboard.** A table says for each service which devices it is for, its image, its priority, how much memory it gets, and what it may reach. Finding the machine's tables, functions, interrupts and IOMMU, and handing a device to a driver and taking it back,
+   are in eight root tasks today, each with its copy; they move to a module (`user/host`). `user/keyboard`, `user/disk` and `user/net` use it from then on. The others keep theirs: what `user/amdgpu` does shows on the machine only. A service prints nothing itself: it sends lines to `init`, which is the only one
+   that prints. Services start one after the other, so that the order is the same each time.
+   *Check: a new step, `test-init`, on both kernels, all configurations and CPU models of `test-disk`: keys pressed arrive in a program that `init` started. The output of those three does not change by a line.*
+3. **Time** (`user/time`): a service that says what time it is since the start, and wakes whoever asked when it is time. It has the PIT's ports and interrupt and nothing else, and no interrupts come while nobody waits. The keyboard's driver and its client sleep
+   then, and need not have the same priority. *Check: sleepers with different times wake in their order, none too early; one that gives up; more of them than there is room for. Host tests of the list with a clock of their own. No output depends on how long it took.
+   With all asleep the idle thread runs.*
+4. **Services that fail.** `init` hears of a fault, of an end, and of a service that does not answer in time. It stops the driver, resets the device, takes all back, starts the next one, and has the calls start again that the old one had
+   taken. After three failures within a minute it gives up: the service's clients get an error from then on, and do not wait. *Check, by planted faults: a crash at its start, one while idle, one with a client's call taken, one that hangs, and one
+   that fails every time; the other services go on meanwhile, and the same memory is in use afterwards.*
+5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
+   at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
+
+*Status: planned.*
+
+Decisions, as proposed (approved 2027-01-01):
+
+- **The real disk.** M21 does not touch it. The stick's entry has no disk driver, and the NVMe service runs in QEMU only. The first step that reads `weak-agent`'s disk, and never writes,
+  belongs to the milestone with partitions, where there is something to read.
+- **The name:** `user/init`, step `test-init`; "core" is taken by the processor's.
+- **The timer:** the PIT, as it is known to work on the machine and is the same in QEMU. An HPET needs fewer interrupts, and can take its place later behind the same calls.
+- **How a program gets a service:** `init` puts the endpoints into fixed slots when it starts the program, by the table, so the table shows who may reach what. Looking one up by name can come with the shell.
+- **When to give up:** three failures within a minute.
+- **The old root tasks stay,** as the tests of their drivers: they do to a driver what `init` never will.
+
+Risks:
+
+- **M20's last boot is open.** If `weak-agent` refuses a controller, or does not hear the keyboard in the USB 3.0 port, that is put right first, in a commit of its own. Steps 1 and 2 do not wait for it; the stick's entry does.
+- Step 2 moves code that three programs rely on. Their output before and after is compared, apart from the comparison with the reference.
+- Whether a call is done twice: one that the old driver had finished but not answered starts again. All of a disk's may be done twice (`user/disk/protocol.zig`); for another service that has to be looked at each time.
+- A key that goes down and up while there is no driver is lost; the client lets go of what was down (M20).
+- Revoking a process's memory can take long, and the kernel lets interrupts in between; `init` does nothing else meanwhile.
+- Plant: memory not given back, a slot freed twice, a device not reset between drivers, a call that is not started again, a failure that is not counted, a sleeper woken too early or never, the PIT's first edge not acknowledged.
+
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether
 they are right.

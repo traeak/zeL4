@@ -43,6 +43,8 @@ const ring = @import("ring.zig");
 pub const usb = @import("usb.zig");
 pub const keys = @import("keys.zig");
 pub const Device = @import("device.zig").Device;
+pub const Keyboards = @import("keyboards.zig").Keyboards;
+pub const Search = @import("keyboards.zig").Search;
 
 pub const Speed = usb.Speed;
 
@@ -135,6 +137,10 @@ pub const Error = ring.Error || error{
     Refused,
     /// The port has no device any more, or another one.
     Gone,
+    /// There are as many keyboards as there is memory for.
+    NoArea,
+    /// Devices come and go without an end.
+    Unsteady,
     /// The port's reset does not end, or leaves it off.
     PortNotReset,
     /// Not one of the speeds a keyboard has.
@@ -166,8 +172,10 @@ const pages = struct {
 const half = page / 2;
 pub const commands_len = 32;
 pub const events_len = page / ring.trb_bytes;
-/// Devices at a time: one that is kept, and one that is looked at.
-pub const areas = 2;
+/// Of those that are set up.
+pub const most_keyboards = 4;
+/// Devices at a time: those that are kept, and one that is looked at.
+pub const areas = most_keyboards + 1;
 pub const area_pages = 3;
 
 pub const About = struct {
@@ -344,6 +352,13 @@ pub fn Controller(comptime Regs: type) type {
         other_events: usize = 0,
         memory: []align(page) volatile u8,
         address: u64,
+        /// The endpoints that are listened to, as events have them, and their
+        /// events that came while something else was waited for: for `next`,
+        /// which tells them first.
+        heard_from: [most_keyboards]u32 = @splat(0),
+        kept: [most_kept]Trb = undefined,
+        kept_from: usize = 0,
+        kept_len: usize = 0,
         /// What the last command or transfer that failed came to.
         code: u8 = 0,
         /// It did not answer a command, and may still use a device's memory: no
@@ -449,7 +464,7 @@ pub fn Controller(comptime Regs: type) type {
         /// The next event, or null. Nobody waits for one: a command that is
         /// answered here is one too many. A transfer's is the caller's.
         pub fn next(c: *Self) Error!?Trb {
-            const e = c.take() orelse {
+            const e = c.keptOne() orelse c.take() orelse {
                 _ = try c.working();
                 return null;
             };
@@ -461,6 +476,23 @@ pub fn Controller(comptime Regs: type) type {
                 else => c.other_events += 1,
             }
             return e;
+        }
+
+        /// One that a keyboard sent while another was seen to. They are older
+        /// than what is in the ring.
+        fn keptOne(c: *Self) ?Trb {
+            if (c.kept_len == 0) return null;
+            defer {
+                c.kept_from = (c.kept_from + 1) % most_kept;
+                c.kept_len -= 1;
+            }
+            return c.kept[c.kept_from];
+        }
+
+        fn keepFor(c: *Self, e: Trb) Error!void {
+            if (c.kept_len == most_kept) return error.TooManyEvents;
+            c.kept[(c.kept_from + c.kept_len) % most_kept] = e;
+            c.kept_len += 1;
         }
 
         /// The next event, or null.
@@ -495,6 +527,23 @@ pub fn Controller(comptime Regs: type) type {
         /// What became of a transfer of that device's endpoint.
         pub fn transferred(c: *Self, slot: u8, endpoint: u5, ms: usize) Error!Trb {
             return c.wait(.transfer_event, @as(u32, slot) << 24 | @as(u32, endpoint) << 16, ms);
+        }
+
+        /// Nothing that comes from that endpoint is to be lost from now on.
+        pub fn listenTo(c: *Self, slot: u8, endpoint: u5) Error!void {
+            const whose = @as(u32, slot) << 24 | @as(u32, endpoint) << 16;
+            for (&c.heard_from) |*x| if (x.* == whose or x.* == 0) {
+                x.* = whose;
+                return;
+            };
+            return error.NoArea;
+        }
+
+        /// What still comes from that device's endpoints is of no use.
+        pub fn ignore(c: *Self, slot: u8) void {
+            for (&c.heard_from) |*x| if (x.* >> 24 == slot) {
+                x.* = 0;
+            };
         }
 
         /// There is something for that device's endpoint to do.
@@ -534,6 +583,9 @@ pub fn Controller(comptime Regs: type) type {
                         .port_change => c.port_changes += 1,
                         // It has lost events, or worse.
                         .controller_event => return error.Failed,
+                        .transfer_event => if (std.mem.indexOfScalar(u32, &c.heard_from, e[3] & 0xff1f_0000) != null) try c.keepFor(e) else {
+                            c.other_events += 1;
+                        },
                         else => c.other_events += 1,
                     }
                     seen += 1;
@@ -610,6 +662,10 @@ pub fn Controller(comptime Regs: type) type {
     };
 }
 
+/// A keyboard has no more reports under way than it has entries for, and each
+/// has one event; one more if its endpoint stops.
+const most_kept = most_keyboards * (@import("device.zig").reports_waiting + 1);
+
 /// A command that does nothing but be answered.
 pub const nothing: Trb = .{ 0, 0, 0, ring.control(.nothing) };
 
@@ -617,5 +673,6 @@ test {
     _ = ring;
     _ = usb;
     _ = keys;
+    _ = @import("keyboards.zig");
     _ = @import("model.zig");
 }

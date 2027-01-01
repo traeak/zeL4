@@ -322,13 +322,14 @@ pub fn Device(comptime Controller: type) type {
             d.keyboard = k;
         }
 
-        /// Have it send reports from now on. Until then no other device may be
-        /// asked, nor afterwards: what comes meanwhile would be lost.
+        /// Have it send reports from now on. What comes while the controller is
+        /// asked for something else is kept for `Controller.next`.
         pub fn listen(d: *Self) Error!void {
             // Not less than one of its packets, or a longer one is an error.
             if (most_report < d.keyboard.packet) return error.BadDescriptor;
             d.most = @max(@as(u32, d.keyboard.packet), @sizeOf(keys.Report));
             d.buffer = 0;
+            try d.c.listenTo(d.slot, d.keyboard.index());
             for (0..reports_waiting) |i| try d.wantReport(i);
             d.c.knock(d.slot, d.keyboard.index());
         }
@@ -369,6 +370,8 @@ pub fn Device(comptime Controller: type) type {
         fn restart(d: *Self) Error!void {
             if (d.restarts == most_restarts) return error.TransferFailed;
             d.restarts += 1;
+            // Until `listen`: its entries so far do not count any more.
+            d.c.ignore(d.slot);
             if (!(try d.c.port(d.port)).enabled()) return error.Gone;
             const n = d.keyboard.index();
             const which = @as(u32, d.slot) << 24 | @as(u32, n) << 16;

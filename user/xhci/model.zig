@@ -57,6 +57,9 @@ const Gadget = struct {
     first_reset: ?u64 = null,
     /// It is pulled out during the reset, so many times.
     loose: usize = 0,
+    /// A device of USB 3 that came in the port for the slower speeds: the reset
+    /// makes it try its own, where it is so much later.
+    moves: ?struct { to: usize, ms: u64 } = null,
     /// The controller sets its endpoint up without starting it.
     endpoint_off: bool = false,
     /// It answers with so many bytes less than it has.
@@ -146,6 +149,8 @@ const Model = struct {
     next: u64 = 0,
     port: [32]u32 = @splat(0x2a0),
     port_write: usize = 0,
+    /// A device on its way to another port.
+    coming: ?struct { g: *Gadget, to: usize, at_us: u64 } = null,
 
     /// The rings from its side.
     from: u64 = 0,
@@ -234,6 +239,11 @@ const Model = struct {
         if (at == m.runtime + 0x20) return m.management;
         const o = m.operational;
         if (o + 0x400 <= at and at < o + 0x400 + 16 * @as(usize, m.ports)) {
+            if (m.coming) |x| if (x.at_us <= m.now_us) {
+                x.g.speed = .super;
+                m.put(x.to, x.g);
+                m.coming = null;
+            };
             m.portNow((at - o - 0x400) / 16);
             return m.port[(at - o - 0x400) / 16];
         }
@@ -319,6 +329,13 @@ const Model = struct {
                 g.boot = false;
                 g.reset_done = if (g.reset_ms) |n| m.now_us + 1000 * n else null;
                 p.* = p.* & ~@as(u32, 0x3c02) | 1 << 4;
+                if (g.moves) |to| {
+                    m.coming = .{ .g = g, .to = to.to, .at_us = m.now_us + 1000 * to.ms };
+                    g.moves = null;
+                    m.gadgets[i] = null;
+                    p.* = 0x0002_02a0;
+                    return;
+                }
                 if (g.loose != 0) {
                     g.loose -= 1;
                     p.* |= 1 << 17;
@@ -1257,4 +1274,213 @@ test "events that nobody waits for" {
     try testing.expectError(error.Failed, c.next());
     try testing.expectError(error.Failed, c.heard());
     try end(&m);
+}
+
+const Search = xhci.Search(Controller);
+const Keyboards = xhci.Keyboards(Controller);
+
+test "a stick that changes its port" {
+    // At once, while it is tried again, and while the last ports are looked at.
+    for ([_]u64{ 1, 20, 300, 520, 790 }) |ms| {
+        var m: Model = .{ .ports = 8 };
+        var board: Gadget = .{};
+        var stick: Gadget = .{ .speed = .high, .speed_before = .full, .moves = .{ .to = 7, .ms = ms } };
+        var late: Gadget = .{ .speed = .high, .speed_before = .full, .moves = .{ .to = 0, .ms = ms } };
+        var c = try start(&m);
+        m.put(1, &board);
+        m.put(3, &stick);
+        try c.settle();
+        var s: Search = .{ .c = &c };
+        try testing.expectEqual(2, try s.next());
+        var d: Device = try .open(&c, 2, 0);
+        try testing.expectEqual(4, try s.next());
+        try testing.expectError(error.Gone, Device.open(&c, 4, 1));
+        try testing.expectEqual(true, try s.left(4));
+        try testing.expectEqual(1, s.count());
+        try testing.expectEqual(8, try s.next());
+        try testing.expectEqual(.super, (try c.port(8)).speed());
+        // One to a port that was passed already.
+        m.put(4, &late);
+        try testing.expectEqual(5, try s.next());
+        try testing.expectError(error.Gone, Device.open(&c, 5, 1));
+        try testing.expectEqual(true, try s.left(5));
+        try testing.expectEqual(1, try s.next());
+        try testing.expectEqual(null, try s.next());
+        try testing.expectEqual(3, s.count());
+        // The keyboard has noticed nothing.
+        try testing.expectEqual(1, board.resets);
+        try keyboardIs(&m, &d, &board);
+        try end(&m);
+    }
+}
+
+test "devices that go" {
+    // Pulled out, for good.
+    var m: Model = .{ .ports = 4 };
+    var g: Gadget = .{ .moves = .{ .to = 0, .ms = 1 << 40 } };
+    var c = try start(&m);
+    m.put(2, &g);
+    var s: Search = .{ .c = &c };
+    try testing.expectEqual(3, try s.next());
+    try testing.expectError(error.Gone, Device.open(&c, 3, 0));
+    try testing.expectEqual(true, try s.left(3));
+    try testing.expectEqual(null, try s.next());
+    try testing.expectEqual(0, s.count());
+    // One that loses its connection in each reset, and is there: that is no device that left.
+    var h: Gadget = .{ .loose = 2 };
+    m.put(1, &h);
+    s = .{ .c = &c };
+    try testing.expectEqual(2, try s.next());
+    try testing.expectError(error.Gone, Device.open(&c, 2, 0));
+    try testing.expectEqual(false, try s.left(2));
+    try testing.expectEqual(null, try s.next());
+    try testing.expectEqual(1, s.count());
+    // One that comes and goes without an end.
+    s = .{ .c = &c, .told = s.told };
+    for (0..Search.most_rounds) |_| {
+        m.put(3, &g);
+        try testing.expectEqual(4, try s.next());
+        m.port[3] = 0x0002_02a0;
+        try testing.expectEqual(true, try s.left(4));
+    }
+    try testing.expectError(error.Unsteady, s.next());
+    try end(&m);
+}
+
+/// Some keyboards of one controller, and what came of each.
+const Several = struct {
+    m: *Model,
+    c: *Controller,
+    k: *Keyboards,
+    now_ms: u64 = 1,
+    downs: [xhci.most_keyboards]usize = @splat(0),
+    ups: [xhci.most_keyboards]usize = @splat(0),
+    restarted: usize = 0,
+    gone: usize = 0,
+    failed: usize = 0,
+
+    fn hear(h: *Several) !void {
+        var room: [xhci.keys.most_changes]xhci.keys.Change = undefined;
+        while (h.m.signals != 0) {
+            h.m.signals = 0;
+            try h.c.heard();
+            while (try h.c.next()) |e| {
+                const came = try h.k.event(e, h.now_ms, &room);
+                switch (came.what) {
+                    .report, .other, .short => {},
+                    .restarted => h.restarted += 1,
+                    .gone => h.gone += 1,
+                    .failed => h.failed += 1,
+                }
+                for (came.changes) |x| {
+                    // Each has a key of its own.
+                    try testing.expectEqual(4 + came.which, x.key);
+                    (if (x.what == .down) &h.downs else &h.ups)[came.which] += 1;
+                }
+            }
+        }
+    }
+
+    fn tap(h: *Several, i: usize) !void {
+        try h.m.press(i, down[i]);
+        try h.m.press(i, up);
+    }
+
+    const up: *const [8]u8 = &@splat(0);
+    const down = [_]*const [8]u8{ &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, &.{ 0, 0, 5, 0, 0, 0, 0, 0 }, &.{ 0, 0, 6, 0, 0, 0, 0, 0 }, &.{ 0, 0, 7, 0, 0, 0, 0, 0 } };
+};
+
+test "all keyboards are heard" {
+    for ([_]Model{ .{}, .{ .wide_contexts = true, .scratch = 2 }, .{ .between = true } }) |kind| {
+        var m = kind;
+        var g: [xhci.most_keyboards]Gadget = @splat(.{});
+        defer for (&g) |*x| x.queue.deinit(testing.allocator);
+        // One that is asked while the others are kept.
+        var radio: Gadget = .{ .speed = .full, .device = &other.device, .configuration = &other.configuration };
+        var c = try start(&m);
+        for (&g, 0..) |*x, i| m.put(i, x);
+        m.put(g.len, &radio);
+        var k: Keyboards = .{ .c = &c };
+        var s: Search = .{ .c = &c };
+        while (try s.next()) |n| {
+            var d: Device = try .open(&c, n, k.len);
+            if (usb.findKeyboard(d.descriptors(), d.speed)) |x| {
+                try d.setUp(x);
+                k.add(d);
+            } else d.close();
+        }
+        try testing.expect(k.isFull());
+        try c.interrupts();
+        try k.listen();
+        var h: Several = .{ .m = &m, .c = &c, .k = &k };
+        for (0..100) |_| {
+            for (0..g.len) |i| try h.tap(i);
+            try h.hear();
+            try h.tap(3);
+            try h.hear();
+        }
+        try testing.expectEqual([_]usize{ 100, 100, 100, 200 }, h.downs);
+        try testing.expectEqual(h.downs, h.ups);
+        try testing.expect(!k.anyDown());
+
+        // One stops, at each place of its ring, and is started again with reports of
+        // all others under way, more than wait for them: none is lost, and they stay in order.
+        for (0..70) |i| {
+            const bad = i % g.len;
+            g[bad].troubles = 1 + i % 3;
+            try m.press(bad, Several.down[bad]);
+            for (0..g.len) |j| if (j != bad) for (0..6) |_| try h.tap(j);
+            try m.press(bad, Several.up);
+            try h.hear();
+            try testing.expect(!k.anyDown());
+        }
+        const each = [_]usize{ 100, 100, 100, 200 };
+        for (each, h.downs, h.ups, 0..) |before, x, y, i| {
+            const own: usize = 70 / 4 + @as(usize, @intFromBool(i < 70 % 4));
+            try testing.expectEqual(before + own + 6 * (70 - own), x);
+            try testing.expectEqual(x, y);
+        }
+        try testing.expectEqual(0, h.gone + h.failed);
+
+        // A key is told again, whosever it is.
+        try m.press(2, Several.down[2]);
+        try h.hear();
+        try testing.expectEqual(null, k.repeat(h.now_ms + 499));
+        try testing.expectEqual(6, k.repeat(h.now_ms + 500).?.key);
+
+        // One is pulled out with a key down: it goes up, and the others go on.
+        m.port[2] = 0x0002_02a0;
+        m.post(.{ 0, 0, 1 << 24, ring.control(.port_change) });
+        try h.hear();
+        try testing.expectEqual(1, h.gone);
+        try testing.expectEqual(h.downs[2], h.ups[2]);
+        try testing.expectEqual(null, k.repeat(h.now_ms + 10_000));
+        // What still comes from it is nobody's.
+        m.post(.{ 0, 0, 1 << 24, @as(u32, k.list[2].d.slot) << 24 | 3 << 16 | 0x20 << 10 });
+        try h.hear();
+        try testing.expectEqual(1, h.gone);
+        // Another one fails for good.
+        g[0].troubles = 4;
+        try h.tap(0);
+        try h.hear();
+        try testing.expectEqual(1, h.failed);
+        const was = h.downs[1];
+        try h.tap(1);
+        try h.hear();
+        try testing.expectEqual(was + 1, h.downs[1]);
+        try testing.expect(k.anyHere());
+        m.port[1] = 0x0002_02a0;
+        // Of one only its reports say so.
+        g[1].troubles = 1;
+        try m.press(1, Several.down[1]);
+        try h.hear();
+        try testing.expectEqual(2, h.gone);
+        m.port[3] = 0x0002_02a0;
+        m.post(.{ 0, 0, 1 << 24, ring.control(.port_change) });
+        try h.hear();
+        try testing.expectEqual(3, h.gone);
+        try testing.expectEqual(3, h.gone);
+        try testing.expect(!k.anyHere());
+        try end(&m);
+    }
 }

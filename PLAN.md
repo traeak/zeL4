@@ -4515,13 +4515,29 @@ Steps, each with its own commit:
   - The emulator's ReleaseSafe run was started twice: `../seL4` was gone during the first. It was cloned again, at the same commit; the reference kernels built from it are the same, byte for byte.
 - Not tested: MSI on a machine without MSI-X, and an endpoint that stops with an error, but in the model.
 
+**After step 3, two fixes** for what was open on the machine (`user/xhci/keyboards.zig`, `user/keyboard`):
+
+- **Every keyboard is listened to,** up to four of each controller, and the controllers (up to four) all work until the end. Before, a keyboard that was not the first one found was not heard. Step 3's program shows that in QEMU, with
+  the other keyboard on the same controller and on another one: it asks for the line, and nothing appears, as on the machine.
+  - While one keyboard's endpoint is started again, the controller is asked for other things, and threw away the reports of the others that came meanwhile. Now they are kept, in order, and no others.
+  - A keyboard that is pulled out or fails lets go of its keys, and the others go on.
+- **A device that has left its port is no failure,** if the port is empty then, and the ports are looked at again until nothing new turns up, six times at most. That is for a device of USB 3, which may come in the port for the slower
+  speeds and leave it when that one is reset. One that fails and is still there is a failure, as before.
+- The last lines on the stick say how many reports came from each keyboard.
+- **In QEMU** the keyboard that is pressed is the last one found, of two on one controller and on two controllers; on the stick's entry, of three on two. **Host tests:** a stick that changes its port at five moments, devices that come
+  and go; four keyboards at once, of which one stops with an error at each place of its ring while the others send more than waits for it, one is pulled out and one fails for good.
+- Planted: 29 bugs for the host tests; all are caught, three of them only after gaps in the tests were closed.
+- Not tested: a device that changes its port in QEMU, which has no such thing; more than four keyboards or controllers; a keyboard that is plugged in after the search is not found.
+- The matrix (KVM and emulator, Debug and ReleaseSafe) passes, without a rerun.
+- **Open: the machine.** The stick with both fixes has run in QEMU only. To see there: the keyboard in the port where it was not heard, with the receiver plugged in, and `failures=0`.
+
 Decisions, as proposed:
 
 - **The names are `xhci` and `keyboard`,** the step `test-keyboard`: `usb` and `test-usb` are the stick already.
 - The rings, contexts, descriptors and reports are pure code with host tests, apart from registers and memory. What the controller and the device write is input that is checked:
   a device is less to be trusted than a controller, as anybody can plug one in.
 - **The boot form of the reports,** which every keyboard for a PC's firmware has, and no parser for the general one (HID).
-- One controller at a time, and the first keyboard found. Nothing is sent to other devices but what finds out what they are.
+- One controller at a time, and the first keyboard found (*changed after step 3: all controllers together, and every keyboard, up to four for each*). Nothing is sent to other devices but what finds out what they are.
 - Each wait has an end, and the output says which one was reached.
 - **The stick's entry checks itself:** it asks for a line, compares it, and ends with a marker and `failures=0`, or says after a time that nothing was typed.
 

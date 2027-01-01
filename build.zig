@@ -253,7 +253,8 @@ pub fn build(b: *std.Build) void {
     const kwindow_task = up.kwindow;
     const kwin_present = "read physical memory window: fault at 0xffffff8000100000, fsr 0x5: present";
     const kwin_absent = "read physical memory window: fault at 0xffffff8000100000, fsr 0x4: not present";
-    const kwin_idt = "read the IDT (sidt): fault, fsr 0x5: present";    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc, smp.spawn, smp.devices, iommu.spawn, iommu.devices, smp.kwindow, iommu.kwindow }) |task| b.getInstallStep().dependOn(&task.step);
+    const kwin_idt = "read the IDT (sidt): fault, fsr 0x5: present";
+    for ([_]*std.Build.Step.Compile{ smp.stub, smp.bidump, smp.hello, smp.tests, iommu.stub, iommu.bidump, iommu.hello, iommu.tests, iommu.dma.?, iommu.dma_clear.?, iommu.hda.?, up.regs, smp.regs, iommu.regs, smp.caps, iommu.caps, smp.alloc, iommu.alloc, smp.spawn, smp.devices, iommu.spawn, iommu.devices, smp.kwindow, iommu.kwindow }) |task| b.getInstallStep().dependOn(&task.step);
 
     // ---- kernel -----------------------------------------------------------
     // x86-64-v3 baseline without any SIMD state: kernel code must not touch
@@ -948,9 +949,11 @@ pub fn build(b: *std.Build) void {
             devices: []const []const u8 = &.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0,port=1,usb_version=1", "-device", "usb-mouse,bus=x0.0,port=3" },
             says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2, keyboards: 1", "keyboard 0627:0001 in port 5, 12 Mb/s, endpoint 0 of 8 bytes" },
         };
-        // Two controllers, of two kinds, and one device of each speed QEMU has.
+        // Two controllers, of two kinds, and one device of each speed QEMU has. Each has a
+        // keyboard; QEMU presses the one made last, which is the one found last.
         const two: []const []const u8 = &.{
             "-device", "qemu-xhci,id=x0,p2=3,p3=2",
+            "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
             "-device", "nec-usb-xhci,id=x1",
             "-device", "usb-kbd,bus=x1.0,port=2,usb_version=2",
             "-device", "usb-mouse,bus=x0.0,port=3,usb_version=1",
@@ -961,9 +964,9 @@ pub fn build(b: *std.Build) void {
         const many: []const []const u8 = &.{
             "-device", "qemu-xhci,id=x0,p2=6,p3=0",
             "-device", "usb-ccid,bus=x0.0,port=1",
-            "-device", "usb-kbd,bus=x0.0,port=3",
-            // The last one made is the one whose keys QEMU presses.
             "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
+            // The last one made is the one whose keys QEMU presses, and not the first one found.
+            "-device", "usb-kbd,bus=x0.0,port=3",
             "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
             "-device", "usb-storage,bus=x0.0,port=4,drive=u0",
             "-device", "usb-hub,bus=x0.0,port=5",
@@ -977,8 +980,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
             .{ .name = "vtd", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" } },
             .{ .name = "amd", .task = iommu.keyboard, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" } },
-            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 1", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
-            .{ .name = "many", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = many, .says = &.{ "12 Mb/s, class 00, endpoint 0 of 64 bytes", "class 09", "another keyboard", "ports with a device: 6, keyboards: 2", "keyboard 0627:0001 in port 2, 12 Mb/s" } },
+            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 4, keyboards: 2", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
+            .{ .name = "many", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = many, .says = &.{ "12 Mb/s, class 00, endpoint 0 of 64 bytes", "class 09", "ports with a device: 6, keyboards: 2", "keyboard 0627:0001 in port 2, 12 Mb/s", "keyboard 0627:0001 in port 3, 480 Mb/s" } },
             .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0, keyboards: 0"} },
         }) |c| for (cpus) |cpu| {
             var logs: [2]std.Build.LazyPath = undefined;
@@ -2264,7 +2267,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
-            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "without one: 0; too short: 0", "the line: right; held: told again 11 times", "USB controllers: 1, started: 1, ports with a device: 1, keyboards: 1", "ZEL4-KEYBOARD-OK" } },
+            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "without one: 0; too short: 0", "the line: right; held: told again 11 times", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 3", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
@@ -2460,7 +2463,11 @@ pub fn build(b: *std.Build) void {
         run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
         run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
         // OVMF starts the controller, for the keyboard, and leaves it on.
-        if (std.mem.eql(u8, e.title, "keyboard")) run.addArgs(&.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0" });
+        if (std.mem.eql(u8, e.title, "keyboard")) run.addArgs(&.{
+            "-device", "qemu-xhci,id=x0",         "-device", "usb-kbd,bus=x0.0",        "-device", "qemu-xhci,id=x1",
+            // The one that is pressed is the last of three, as behind a wireless receiver.
+            "-device", "usb-kbd,bus=x1.0,port=1", "-device", "usb-kbd,bus=x1.0,port=2",
+        });
         // The test machine's 12 CPUs and APIC IDs, 0 to 5 and 8 to 13; the
         // kernels take the first four.
         if (e.smp) run.addArgs(&.{ "-smp", "12,sockets=2,cores=3,threads=2" });

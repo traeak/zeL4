@@ -949,12 +949,13 @@ pub fn build(b: *std.Build) void {
             devices: []const []const u8 = &.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0,port=1,usb_version=1", "-device", "usb-mouse,bus=x0.0,port=3" },
             says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2, keyboards: 1", "keyboard 0627:0001 in port 5, 12 Mb/s, endpoint 0 of 8 bytes" },
         };
-        // Two controllers, of two kinds, and one device of each speed QEMU has. Each has a
+        // Two controllers, of two kinds and with the two kinds of interrupt, and one
+        // device of each speed QEMU has. Each has a
         // keyboard; QEMU presses the one made last, which is the one found last.
         const two: []const []const u8 = &.{
             "-device", "qemu-xhci,id=x0,p2=3,p3=2",
             "-device", "usb-kbd,bus=x0.0,port=2,usb_version=1",
-            "-device", "nec-usb-xhci,id=x1",
+            "-device", "nec-usb-xhci,id=x1,msix=off,msi=on",
             "-device", "usb-kbd,bus=x1.0,port=2,usb_version=2",
             "-device", "usb-mouse,bus=x0.0,port=3,usb_version=1",
             "-drive",  "if=none,id=u0,driver=null-co,read-zeroes=on,size=1M",
@@ -980,7 +981,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32 },
             .{ .name = "vtd", .task = iommu.keyboard, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" } },
             .{ .name = "amd", .task = iommu.keyboard, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" } },
-            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 4, keyboards: 2", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
+            .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 4, keyboards: 2", "it interrupts by MSI\r\n", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
             .{ .name = "many", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = many, .says = &.{ "12 Mb/s, class 00, endpoint 0 of 64 bytes", "class 09", "ports with a device: 6, keyboards: 2", "keyboard 0627:0001 in port 2, 12 Mb/s", "keyboard 0627:0001 in port 3, 480 Mb/s" } },
             .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0, keyboards: 0"} },
         }) |c| for (cpus) |cpu| {
@@ -2267,7 +2268,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
-            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "without one: 0; too short: 0", "the line: right; held: told again 11 times", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 3", "ZEL4-KEYBOARD-OK" } },
+            .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "reports too short: 0;", "the line: right; held: told again 11 times", "its driver replaced: yes; keys let go then: 1; lines after that: 1, with 9 characters", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 3", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
             .{ .title = "tests", .rt = tests.getEmittedBin(), .markers = checks[2].zel4_markers },
@@ -2812,6 +2813,13 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
+    // M20: what user/keyboard's client does with keys.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("user/keyboard/line.zig"),
+        .target = host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "xhci", .module = b.createModule(.{ .root_source_file = b.path("user/xhci/xhci.zig"), .target = host, .optimize = optimize }) }},
+    }) })).step);
     // M15: what is on user/gpu's screen, and the tool that looks at it.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("user/gpu/picture.zig"),
@@ -3327,11 +3335,20 @@ fn configure(
     const keyboard_task = userImage(b, b.fmt("keyboard-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
     const keyboard_paged = userImage(b, b.fmt("keyboard-paged-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
     for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }, [_]bool{ false, true }) |task, paged| {
-        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
         task.root_module.addImport("xhci", xhci_module);
         const o = b.addOptions();
         o.addOption(bool, "paged", paged);
         task.root_module.addOptions("options", o);
+    }
+    // A controller's driver in a process, and who gets the keys.
+    for ([_][]const u8{ "driver", "client" }) |name| {
+        const child = userImage(b, b.fmt("keyboard-{s}{s}", .{ name, suffix }), b.fmt("user/keyboard/{s}.zig", .{name}), user_target, optimize);
+        child.root_module.strip = true;
+        child.root_module.addImport("sel4", libsel4.sel4);
+        child.root_module.addImport("rt", rt_module);
+        child.root_module.addImport("xhci", xhci_module);
+        for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }) |task| task.root_module.addAnonymousImport(b.fmt("keyboard_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);

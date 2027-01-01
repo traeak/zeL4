@@ -217,13 +217,19 @@ pub const About = struct {
         };
         if (a.slots == 0 or a.ports == 0) return error.BadRegisters;
         if (a.operational < reg.end or a.operational % 4 != 0) return error.BadRegisters;
-        const ends = [_]usize{
-            a.operational + oper.port + 16 * (@as(usize, a.ports) + 1),
-            a.runtime + event.end,
-            a.doorbells + 4 * (@as(usize, a.slots) + 1),
-        };
-        for (ends) |end| if (regs.len() < end) return error.BadRegisters;
+        for (a.parts()) |p| if (regs.len() < p[1]) return error.BadRegisters;
         return a;
+    }
+
+    /// The registers that `Controller` uses, and `read`: from and to. Not those
+    /// of `lists` and `takeOver`.
+    pub fn parts(a: About) [4][2]usize {
+        return .{
+            .{ 0, reg.end },
+            .{ a.operational, a.operational + oper.port + 16 * (@as(usize, a.ports) + 1) },
+            .{ a.runtime, a.runtime + event.end },
+            .{ a.doorbells, a.doorbells + 4 * (@as(usize, a.slots) + 1) },
+        };
     }
 
     /// How much memory `Controller.init` takes.

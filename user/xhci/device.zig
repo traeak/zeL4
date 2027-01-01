@@ -225,6 +225,12 @@ pub fn Device(comptime Controller: type) type {
         /// memory until the next request: the device may be lying, but it does
         /// not reach this. A device that stalls can be asked something else.
         pub fn request(d: *Self, setup: usb.Setup) Error![]const volatile u8 {
+            return d.requestInto(setup, d.address + at.data);
+        }
+
+        /// The same, with the data to some other place, as a bug would: to see
+        /// what an IOMMU lets through. What it returns is not that place.
+        pub fn requestInto(d: *Self, setup: usb.Setup, where: u64) Error![]const volatile u8 {
             const len = std.mem.readInt(u16, setup[6..8], .little);
             std.debug.assert(len <= page and (len == 0 or setup[0] & 0x80 != 0));
             const data = d.memory[at.data..][0..len];
@@ -235,7 +241,6 @@ pub fn Device(comptime Controller: type) type {
                 8,
                 ring.control(.setup) | trb.immediate | if (len != 0) @as(u32, trb.data_in) else 0,
             });
-            const where = d.address + at.data;
             const second: ?u64 = if (len == 0) null else try d.control.add(.{ @truncate(where), @intCast(where >> 32), len, ring.control(.data) | trb.in | trb.short });
             // The other way than the data.
             const last = try d.control.add(.{ 0, 0, 0, ring.control(.status) | trb.interrupt | if (len == 0) @as(u32, trb.in) else 0 });

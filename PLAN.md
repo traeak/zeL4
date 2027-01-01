@@ -4513,7 +4513,7 @@ Steps, each with its own commit:
     the device was not a bus master again within 90 ms. In three of them (two of zeL4's) the next check failed as well: the device had written none of the 8 bytes. That fits a transfer that ended before the device was a bus master again. All
     of it passed in the reruns, with a load of 19 to 20, so the load is the likely cause but is not shown to be.
   - The emulator's ReleaseSafe run was started twice: `../seL4` was gone during the first. It was cloned again, at the same commit; the reference kernels built from it are the same, byte for byte.
-- Not tested: MSI on a machine without MSI-X, and an endpoint that stops with an error, but in the model.
+- Not tested: MSI on a machine without MSI-X (*in QEMU since step 4*), and an endpoint that stops with an error, but in the model.
 
 **After step 3, two fixes** for what was open on the machine (`user/xhci/keyboards.zig`, `user/keyboard`):
 
@@ -4530,6 +4530,33 @@ Steps, each with its own commit:
 - Not tested: a device that changes its port in QEMU, which has no such thing; more than four keyboards or controllers; a keyboard that is plugged in after the search is not found.
 - The matrix (KVM and emulator, Debug and ReleaseSafe) passes, without a rerun.
 - **Open: the machine.** The stick with both fixes has run in QEMU only. To see there: the keyboard in the port where it was not heard, with the receiver plugged in, and `failures=0`.
+
+*Status: step 4 done (2026-12-31), but for the boot on the machine, which is open.*
+
+**Step 4, processes, and lines** (`user/keyboard`: `main.zig` the parent, `driver.zig`, `client.zig`, `protocol.zig`, `line.zig`, `common.zig`):
+
+- **A driver process for each controller, and one client.** All of what steps 1 to 3 did is done by these processes now, and there is no second way: the 209 times keys of step 3 are told by the client.
+  - **The parent** finds the controllers, takes them from the firmware, resets them (also after a driver), and sets up their interrupts and memory. It knows no keys.
+  - **A driver** gets the pages of registers that it needs and no others (3 of 4 in QEMU), its interrupt, its memory, and the right to send to the client. It has no caps of memory, and never the page with the MSI-X table: a controller
+    that has both in one page is refused, and the output says where the table is.
+  - **The client** has the endpoint that the keys come to. What a driver sends is checked: a message that is none, or a key that goes down twice or up without having been down, is counted and is a failure.
+- **A driver sends, and waits until the client takes it.** With one endpoint for all drivers the client hears every keyboard; no key is lost or told twice, and a slow client holds up the keyboards, and no memory fills up. A call from the
+  client, as for a disk, would wait for one driver while another has the key.
+- **A driver's first message says that none of its keys are down.** So the client lets go of a key whose driver was stopped while it was held, and needs nobody else to tell it. Until there is another driver, the key stays down.
+- **A driver sleeps until its interrupt,** and looks at the time only while a key is down, for the repetition, yielding in between: it has its client's priority. Step 3's look once a second for a lost interrupt is gone; a lost one now
+  means a key that does not come, which the checks see. The client, which gives up after a time, does not sleep either: there is no service for time yet.
+- **Backspace** shows the line again on the next one: the kernel's console can't go back, nor can the reference's.
+- **In QEMU:** every key; a line with a mistake that is put right; a key that is held until it was told eleven times; then its driver is stopped and its controller reset, another one starts and finds the same keyboards, one key is let go, and
+  another line comes. Each first driver also has the keyboard's descriptor written to a page of the parent's: its 18 bytes arrive without an IOMMU, and none of them with one (`intel-iommu`, `amd-iommu`).
+  Afterwards no page, no registers and no requester ID are still in use. One of the controllers has no MSI-X now, which step 3 had not tested: it interrupts by MSI.
+- The replacement alone, 20 boots on each kernel under the emulator, eight at a time: all pass.
+- **Host tests** (`line.zig`): the message of a key, and words that can't be one; which keys are down when a driver goes; the line.
+- Planted: 21 bugs, each in QEMU with an IOMMU and without. 19 are caught, among them a second driver without a reset, a key told twice, lost or out of order, a first message that is not sent or changes nothing, and a transfer that an IOMMU
+  lets through. Two change nothing there: a driver that does not yield (the kernel's timer does it), and an interrupt that is not acknowledged (with MSI the controller does that itself; the host tests' model sees it).
+- A mistake found on the way: the parent's stack of 64 KiB was too small to start a driver from that deep, and ran over into the variable below it. It has 1 MiB, like other root tasks. Nothing watches the end of a stack (`user/rt`).
+- Not tested: a driver that can't be started, for want of memory or slots (what it had by then is not taken back); one that crashes while it is listening and is replaced (only one that is stopped is); caps lock across a replacement, which the next driver does not know of.
+- The matrix (KVM and emulator, Debug and ReleaseSafe) passes, without a rerun: in each of the four, 68 boots of the keyboard program, 12 of them with an IOMMU, where no byte of the driver's transfer arrives.
+- **Open: the machine,** with that of the two fixes.
 
 Decisions, as proposed:
 

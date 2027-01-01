@@ -11,7 +11,16 @@
 //   Step 3, the keys: their reports come by interrupt, and are told as keys that go
 //   down and up, whichever keyboard they are from: the first one may be a receiver
 //   that nobody uses. In QEMU each key is asked for (tools/qemu-check presses them);
-//   built with `paged`, a line is to be typed, and a key to be held.
+//   then, and built with `paged`, a line is to be typed, and a key to be held.
+//   Step 4, processes: each controller's driver is one (driver.zig), which does
+//   all that was said above but the first and the last, and the keys go to
+//   another (client.zig), which has nothing of the controllers. While a key is held
+//   its driver is stopped, and another one takes its place. In QEMU the first ones
+//   also have the keyboard write where they may not, which an IOMMU stops.
+//
+// What is left here: finding the controllers, taking them from the firmware and
+// resetting them, also after a driver, their interrupts, which registers and which
+// memory a driver gets, and the MSI-X table, which none gets.
 //
 // On the USB stick it takes over the controller that the stick is on: all that
 // was on it is in memory by then. Built with `paged`, it waits after each page
@@ -27,56 +36,37 @@ const acpi = @import("acpi");
 const pci = @import("pci");
 const dma = @import("dma");
 const irq = @import("irq");
+const proc = @import("proc");
+const msgs = @import("protocol.zig");
+const common = @import("common.zig");
 const xhci = @import("xhci");
 const options = @import("options");
 const caps = sel4.caps;
 const t = sel4.types;
 const Word = caps.Word;
 
+const Registers = common.Registers;
+const usb = xhci.usb;
+const print = common.print;
+const fail = common.fail;
+
 pub const panic = rt.panic;
+/// A driver is started from deep inside, and the IOMMU's list of IDs is on it.
+pub const rt_stack_size: usize = 1024 * 1024;
 
 comptime {
     _ = rt;
 }
 
-var failures: u32 = 0;
-const page_lines = 30;
-var lines: usize = 0;
-/// Ticks of the time stamp counter in a second.
-var second: u64 = 0;
-
-fn print(comptime fmt: []const u8, args: anytype) void {
-    rt.print(fmt, args);
-    if (!options.paged) return;
-    lines += comptime std.mem.count(u8, fmt, "\n");
-    if (lines < page_lines) return;
-    lines = 0;
-    rt.print("---- more in 15 seconds ----\n", .{});
-    pause(15 * second);
+fn expectEq(what: []const u8, got: u64, want: u64) void {
+    print("{s}: {d}\n", .{ what, got });
+    if (got != want) fail("expected {d}", .{want});
 }
 
-fn fail(comptime fmt: []const u8, args: anytype) void {
-    print("  FAIL: " ++ fmt ++ "\n", args);
-    failures += 1;
-}
-
-fn pause(ticks: u64) void {
-    const start = rdtsc();
-    while (rdtsc() - start < ticks) asm volatile ("pause");
-}
-
-var slot_bits: [62]u64 = undefined;
+var slot_bits: [128]u64 = undefined;
 var entries: [64]mem.Objects.Entry = undefined;
-var pieces: [1024]mem.Device.Pieces.Piece = undefined;
-
-fn rdtsc() u64 {
-    var hi: u32 = undefined;
-    const lo = asm volatile ("rdtsc"
-        : [lo] "={eax}" (-> u32),
-          [hi] "={edx}" (hi),
-    );
-    return @as(u64, hi) << 32 | lo;
-}
+/// A controller's registers may be 256 pages, each a piece of its own.
+var pieces: [2048]mem.Device.Pieces.Piece = undefined;
 
 fn extra(bi: *const t.seL4_BootInfo, id: Word) ?[]const u8 {
     const base: [*]const u8 = @ptrFromInt(@intFromPtr(bi) + t.seL4_BootInfoFrameSize);
@@ -108,99 +98,77 @@ const PciMapper = struct {
 const Ecam = pci.Ecam(PciMapper);
 const Bus = pci.Bus(Ecam);
 
-/// A controller's registers, as user/xhci wants them.
-const Registers = struct {
-    data: []volatile u8,
-
-    /// No controller has more, and what is behind that is not looked at.
-    const most = 1 << 20;
-
-    pub fn len(r: Registers) usize {
-        return r.data.len;
-    }
-    pub fn read(r: Registers, at: usize) u32 {
-        return @as(*volatile u32, @ptrCast(@alignCast(r.data[at..][0..4]))).*;
-    }
-    pub fn write(r: Registers, at: usize, v: u32) void {
-        @as(*volatile u32, @ptrCast(@alignCast(r.data[at..][0..4]))).* = v;
-    }
-    pub fn read8(r: Registers, at: usize) u8 {
-        return r.data[at];
-    }
-    pub fn write8(r: Registers, at: usize, v: u8) void {
-        r.data[at] = v;
-    }
-    pub fn us(_: Registers, n: u64) void {
-        pause(n * (second / 1_000_000));
-    }
-    pub fn ms(_: Registers, n: u64) void {
-        pause(n * (second / 1000));
-    }
-};
-const Controller = xhci.Controller(Registers);
-const Device = xhci.Device(Controller);
-const Keyboards = xhci.Keyboards(Controller);
-const usb = xhci.usb;
+const driver_image = @embedFile("keyboard_driver_elf");
+const client_image = @embedFile("keyboard_client_elf");
 
 const pool_bits = 20;
 const pool_pages = 1 << (pool_bits - 12);
-/// A controller's, as long as it works.
-const Memory = struct {
-    pool_map: [pool_pages / 64]u64,
-    pool_frames: [pool_pages]Word,
-    io_map: [pool_pages / 64]u64,
-    io_frames: [pool_pages]Word,
-    io_tables: [8]Word,
-    pool: dma.Pool,
-    space: ?dma.Space,
-};
-const most_controllers = 4;
-var memories: [most_controllers]Memory = undefined;
+const most_controllers = msgs.most_drivers;
 var machines: [most_controllers]Machine = undefined;
+/// Where children's frames are filled (proc.Spawner), and where a controller's
+/// registers are looked at.
+const scratch = 0x5000_4000_0000;
+const registers_at = 0x5000_5000_0000;
+/// The drivers', and the client's, which wait for each other by yielding.
+const priority = 100;
 
-fn now() u64 {
-    return rdtsc() / (second / 1000);
-}
+/// What everything is made from, and who is told what.
+const Host = struct {
+    dev: *mem.Device,
+    vspace: *mem.VSpace,
+    config: *Ecam,
+    irqs: *irq.Interrupts,
+    iommu: ?*dma.Iommu,
+    spawner: proc.Spawner,
+    /// This one's, and the one that the drivers send keys to.
+    ep: caps.Endpoint,
+    keys: caps.Endpoint,
+    troubles: Troubles = .{},
 
-/// A controller's interrupt: by the first entry of its table, or by its only message.
-const Alarm = struct {
-    n: caps.Notification,
-    interrupt: irq.Interrupt,
-    table: ?struct { pci.Msix, pci.MsixTable },
-
-    fn init(dev: *mem.Device, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function, bars: []const pci.Bar) !Alarm {
-        const n: caps.Notification = .from(try irqs.objects.alloc(t.seL4_NotificationObject, 0));
-        const one = try irqs.msi(f.address, irq.thisCore(), n, 1);
-        if (try Bus.msix(config, f, bars)) |m| {
-            const table: pci.MsixTable = .{
-                .entries = m.entries,
-                .table = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.table), m.tableLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
-                .pending = @ptrCast(@alignCast(try dev.map(placeOf(bars, m.pending), m.pendingLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
-            };
-            try Bus.setMsix(config, f, m, .masked);
-            table.maskAll();
-            table.set(0, one.message);
-            table.mask(0, false);
-            try Bus.setMsix(config, f, m, .on);
-            print("  it interrupts by MSI-X, entry 0 of {d}\n", .{m.entries});
-            return .{ .n = n, .interrupt = one, .table = .{ m, table } };
+    /// The next message, but for those of trouble, which are counted.
+    fn hear(h: *Host) caps.Received {
+        while (true) {
+            const m = h.ep.recv();
+            if (m.info.get_label() != msgs.label_trouble) return m;
+            h.troubles.add(@fromBackingInt(caps.getMR(0)), caps.getMR(1));
+            caps.reply(caps.message(0, 0, 0));
         }
-        const m = try Bus.msi(config, f) orelse return error.NoInterrupt;
-        try Bus.enableMsi(config, f, m, one.message);
-        print("  it interrupts by MSI\n", .{});
-        return .{ .n = n, .interrupt = one, .table = null };
     }
 
-    fn placeOf(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
-        for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
-        unreachable; // Bus.msix has looked
+    /// The next message, which must be this one.
+    fn expect(h: *Host, badge: Word, label: Word) !void {
+        const m = h.hear();
+        if (m.badge == badge and m.info.get_label() == label) return;
+        other(m);
+        return error.WrongMessage;
     }
 
-    /// The device is reset, and is no bus master afterwards.
-    fn stop(a: Alarm, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function) !void {
-        try Bus.stop(config, f, if (a.table) |x| .{ x[0], x[1] } else null);
-        try irqs.release(a.interrupt);
-        try irqs.objects.free(a.n.cptr());
+    fn other(m: caps.Received) void {
+        fail("badge {d}, label 0x{x}: 0x{x} 0x{x} 0x{x}", .{ m.badge, m.info.get_label(), caps.getMR(0), caps.getMR(1), caps.getMR(2) });
+    }
+};
+
+/// Badges on the parent's endpoint: of a driver, which has its number, and its
+/// faults; and of the client.
+fn badgeOf(number: usize) Word {
+    return 2 * number + 1;
+}
+const badge_client = badgeOf(most_controllers);
+
+const Troubles = struct {
+    short: usize = 0,
+    restarted: usize = 0,
+    too_many: usize = 0,
+    gone: usize = 0,
+    failed: usize = 0,
+
+    fn add(x: *Troubles, what: msgs.Trouble, code: u64) void {
+        switch (what) {
+            inline .short, .restarted, .too_many, .gone, .failed => |w| @field(x, @tagName(w)) += 1,
+            // In the output, as it may be why no more keys come.
+            .broken => fail("a driver can't go on, error {d}", .{code}),
+            _ => fail("trouble {d}", .{@backingInt(what)}),
+        }
     }
 };
 
@@ -210,45 +178,20 @@ const Summary = struct {
     started: usize = 0,
     devices: usize = 0,
     keyboards: usize = 0,
-    typed: ?Typed = null,
+    troubles: Troubles = .{},
+    done: ?msgs.Done = null,
+    replaced: bool = false,
     list: [most_controllers]About = undefined,
 
     const About = struct {
         function: pci.Function,
         about: ?xhci.About = null,
         firmware: ?xhci.Firmware = null,
-        keyboards: [xhci.most_keyboards]Keyboard = undefined,
+        keyboards: [msgs.most_keyboards]msgs.Keyboard = undefined,
         set_up: usize = 0,
+        /// Keys that went down on each.
+        keys: [msgs.most_keyboards]u64 = @splat(0),
     };
-};
-
-const Keyboard = struct {
-    port: u8,
-    speed: usb.Speed,
-    is: usb.About,
-    /// Of endpoint 0.
-    packet: u16,
-    k: usb.Keyboard,
-    reports: usize = 0,
-};
-
-/// How the keys came.
-const Typed = struct {
-    interrupts: usize = 0,
-    reports: usize = 0,
-    /// Reports that were there without an interrupt.
-    unasked: usize = 0,
-    short: usize = 0,
-    restarts: usize = 0,
-    trouble: usize = 0,
-    /// Keyboards that were pulled out, and that failed.
-    gone: usize = 0,
-    failed: usize = 0,
-    /// Of the line that was to be typed.
-    line: enum { not_asked, nothing, wrong, right } = .not_asked,
-    repeated: usize = 0,
-    delay_ms: u64 = 0,
-    ten_ms: u64 = 0,
 };
 
 fn textOf(f: xhci.Firmware) []const u8 {
@@ -260,341 +203,308 @@ fn textOf(f: xhci.Firmware) []const u8 {
     };
 }
 
-/// A controller that works, with its keyboards, until `stop`.
+/// A controller, and its driver while it has one.
 const Machine = struct {
-    memory: *Memory,
+    number: usize,
     f: pci.Function,
-    regs: Registers,
+    bar: pci.Bar,
     about: xhci.About,
-    buffer: dma.Buffer,
-    alarm: Alarm,
-    c: Controller,
-    keyboards: Keyboards,
+    /// Null: it interrupts by its only message (MSI).
+    msix: ?struct { pci.Msix, pci.MsixTable },
     says: *Summary.About,
-    /// There may be events that are not read.
-    more: bool = false,
-    /// When somebody looked last, without an interrupt too.
-    looked: u64 = 0,
 
-    /// It has no memory of ours afterwards.
-    fn stop(m: *Machine, config: *Ecam, irqs: *irq.Interrupts) !void {
+    pool: dma.Pool,
+    space: ?dma.Space,
+    /// A page that no driver is given, nor its controller.
+    ours: dma.Buffer,
+
+    /// The driver's.
+    process: proc.Process,
+    buffer: dma.Buffer,
+    shared: [pool_pages]Word,
+    n: caps.Notification,
+    interrupt: irq.Interrupt,
+    target: u64,
+    has_driver: bool = false,
+
+    pool_map: [pool_pages / 64]u64,
+    pool_frames: [pool_pages]Word,
+    io_map: [pool_pages / 64]u64,
+    io_frames: [pool_pages]Word,
+    io_tables: [8]Word,
+
+    fn to(m: *Machine) dma.Device {
+        return .{ .space = if (m.space) |*x| x else null, .limits = .{ .address_bits = m.about.address_bits } };
+    }
+
+    fn sharedPages(m: *Machine) []Word {
+        return m.shared[0 .. (m.about.bytes() + dma.page - 1) / dma.page];
+    }
+
+    /// The controller's registers, while no driver has them, but for the pages
+    /// with the MSI-X table: who has that says where the interrupts go.
+    fn look(m: *const Machine, h: *const Host) !Registers {
+        var r: Registers = .{ .data = @as([*]volatile u8, @ptrFromInt(registers_at))[0..@min(m.bar.size, Registers.most)] };
+        if (m.msix) |x| for ([_]pci.Msix.Place{ x[0].table, x[0].pending }, [_]u64{ x[0].tableLen(), x[0].pendingLen() }, &r.others) |p, len, *o| {
+            if (p.bar == m.bar.index) o.* = .{ p.offset & ~@as(usize, 0xfff), p.offset + len + 0xfff & ~@as(usize, 0xfff) };
+        };
+        var at: usize = 0;
+        while (at < r.data.len) : (at += 4096) {
+            if (r.isOthers(at)) continue;
+            const frame = try h.dev.pieces.take(m.bar.address + at, 12);
+            try h.vspace.map(.from(frame), registers_at + at, t.seL4_AllRights, t.seL4_X86_Uncacheable);
+        }
+        return r;
+    }
+
+    fn lookedAt(m: *const Machine, h: *const Host, r: Registers) !void {
+        var at: usize = 0;
+        while (at < r.data.len) : (at += 4096) if (!r.isOthers(at)) try h.dev.pieces.giveBack(m.bar.address + at, 4096);
+    }
+
+    /// Whether a driver needs something of that page.
+    fn needs(m: *const Machine, at: usize) bool {
+        for (m.about.parts()) |p| if (p[0] < at + 4096 and at < p[1]) return true;
+        return false;
+    }
+
+    /// Find out what there is, and take it from the firmware. It is stopped
+    /// afterwards, and has no memory.
+    fn find(m: *Machine, h: *Host) !void {
+        var room: [6]pci.Bar = undefined;
+        const bars = try Bus.bars(h.config, m.f, &room);
+        m.bar = for (bars) |b| {
+            if (b.index == 0) break b;
+        } else return error.NoRegisters;
+        if (!m.bar.hasOwnPages()) return error.NoRegisters;
+        m.msix = null;
+        if (try Bus.msix(h.config, m.f, bars)) |x| {
+            m.msix = .{ x, .{
+                .entries = x.entries,
+                .table = @ptrCast(@alignCast(try h.dev.map(placeOf(bars, x.table), x.tableLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
+                .pending = @ptrCast(@alignCast(try h.dev.map(placeOf(bars, x.pending), x.pendingLen(), t.seL4_AllRights, t.seL4_X86_Uncacheable))),
+            } };
+        } else if (try Bus.msi(h.config, m.f) == null) return error.NoInterrupt;
+        _ = try Bus.setCommand(h.config, m.f, pci.command.memory, 0);
+
+        const regs = try m.look(h);
+        defer m.lookedAt(h, regs) catch |e| fail("registers: error.{s}", .{@errorName(e)});
+        m.about = try .read(regs);
+        const about = m.about;
+        m.says.about = about;
+        print("  xHCI {x}.{x}, {d} ports, {d} slots, {d} interrupters, {d} KiB of registers\n", .{ about.version >> 8, about.version >> 4 & 0xf, about.ports, about.slots, about.interrupters, m.bar.size / 1024 });
+        print("  contexts of {d} bytes, addresses of {d} bits, pages it wants for itself: {d}\n", .{ @as(u32, if (about.wide_contexts) 64 else 32), about.address_bits, about.scratch });
+        var pages: usize = 0;
+        for (0..regs.data.len / 4096) |i| pages += @intFromBool(m.needs(i * 4096));
+        if (m.msix) |x| {
+            print("  it interrupts by MSI-X, entry 0 of {d}; its table is in BAR {d} at 0x{x}\n", .{ x[0].entries, x[0].table.bar, x[0].table.offset });
+        } else print("  it interrupts by MSI\n", .{});
+        print("  pages of registers that its driver gets: {d} of {d}\n", .{ pages, regs.data.len / 4096 });
+        for (0..regs.data.len / 4096) |i| if (m.needs(i * 4096)) {
+            _ = try m.grant(i * 4096);
+        };
+        var it = xhci.lists(regs, about);
+        while (try it.next()) |e| {
+            print("  list {d} at 0x{x}: {x:0>8}", .{ e.id, e.at, e.word });
+            for (1..3) |i| if (e.at + 4 * i + 4 <= regs.len()) print(" {x:0>8}", .{regs.read(e.at + 4 * i)});
+            print("\n", .{});
+        }
+
+        const firmware = try xhci.takeOver(regs, about);
+        m.says.firmware = firmware;
+        print("  the firmware: {s}\n", .{textOf(firmware)});
+        try xhci.reset(regs, about);
+        // The firmware may have left this on. It has nothing to reach yet.
+        _ = try Bus.setCommand(h.config, m.f, 0, pci.command.bus_master);
+        print("  stopped and reset\n", .{});
+    }
+
+    fn placeOf(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
+        for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
+        unreachable; // Bus.msix has looked
+    }
+
+    fn grant(m: *const Machine, at: usize) !u64 {
+        return m.bar.grant(at, 4096, if (m.msix) |x| x[0] else null);
+    }
+
+    /// The memory for its drivers, one after the other.
+    fn prepare(m: *Machine, h: *Host) !void {
+        m.space = if (h.iommu) |x| try .init(x, m.f.requester, 0x10_0000, &m.io_map, &m.io_frames, &m.io_tables) else null;
+        m.pool = try .init(h.vspace, pool_bits, 0x5000_2000_0000 + (m.number << pool_bits), &m.pool_map, &m.pool_frames);
+        m.ours = try m.pool.alloc(dma.page, .{}, .both);
+        @memset(m.ours.cpu, 0x5a);
+    }
+
+    fn finish(m: *Machine) !void {
+        try m.pool.free(m.ours);
+        expectEq("  pages still in use", m.pool.range.used, 0);
+        if (m.space) |*x| try x.deinit();
+        m.pool.deinit();
+    }
+
+    /// A driver, and wait until it listens. If this fails there is none.
+    fn start(m: *Machine, h: *Host, first: bool) !msgs.Ready {
+        const objects = h.vspace.objects;
+        m.process = try .create(&h.spawner, .{ .image = driver_image, .endpoint = h.ep, .badge = badgeOf(m.number), .fault_badge = badgeOf(m.number) + 1, .priority = priority });
+        const p = &m.process;
+        const len = @min(m.bar.size, Registers.most);
+        for (0..len / 4096) |i| if (m.needs(i * 4096)) try p.mapDevice(h.dev, try m.grant(i * 4096), 4096, msgs.registers + i * 4096);
+        m.buffer = try m.pool.alloc(m.about.bytes(), m.to(), .both);
+        try m.pool.share(m.buffer, &p.vspace, msgs.memory, m.sharedPages());
+        m.n = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        m.interrupt = try h.irqs.msi(m.f.address, irq.thisCore(), m.n, 1);
+        try p.give(&h.spawner, m.n.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
+        // To send keys, and no more: not to be answered either.
+        try p.give(&h.spawner, h.keys.any(), msgs.slot_client, t.seL4_CanWrite, m.number + 1);
+        if (m.msix) |x| {
+            const msix, const table = x;
+            try Bus.setMsix(h.config, m.f, msix, .masked);
+            table.maskAll();
+            table.set(0, m.interrupt.message);
+            table.mask(0, false);
+            try Bus.setMsix(h.config, m.f, msix, .on);
+        } else try Bus.enableMsi(h.config, m.f, (try Bus.msi(h.config, m.f)).?, m.interrupt.message);
+
+        m.has_driver = true;
+        return m.run(h, first) catch |e| {
+            try m.stop(h);
+            return e;
+        };
+    }
+
+    fn run(m: *Machine, h: *Host, first: bool) !msgs.Ready {
+        const badge = badgeOf(m.number);
+        try m.process.start();
+        try h.expect(badge, msgs.label_start);
+        // The controller was reset, and knows no address of anyone's.
+        _ = if (m.space) |*x| try x.allow(h.config, m.f) else try Bus.allowAllMemory(h.config, m.f);
+        m.target = if (first and !options.paged) m.ours.device else 0;
+        common.put(0, @as(msgs.Start, .{
+            .address = m.buffer.device,
+            .memory_len = m.buffer.cpu.len,
+            .registers_len = @min(m.bar.size, Registers.most),
+            .ticks = common.ticks,
+            .paged = @intFromBool(common.paged),
+            .lines = common.lines,
+            .quiet = @intFromBool(!first),
+            .target = m.target,
+        }));
+        caps.reply(caps.message(0, common.words(msgs.Start), 0));
+        try h.expect(badge, msgs.label_ready);
+        const ready = common.get(msgs.Ready, 0);
+        common.lines = ready.lines;
+        common.failures += ready.failures;
+        if (msgs.most_keyboards < ready.set_up) return error.BadMessage;
+        m.says.set_up = ready.set_up;
+        for (m.says.keyboards[0..ready.set_up], 0..) |*k, i| k.* = common.get(msgs.Keyboard, common.words(msgs.Ready) + i * common.words(msgs.Keyboard));
+        caps.reply(caps.message(0, 0, 0));
+        return ready;
+    }
+
+    /// Stop the driver, wherever it is, and then the controller, and take back
+    /// all it had.
+    fn stop(m: *Machine, h: *Host) !void {
+        const objects = h.vspace.objects;
+        if (!m.has_driver) return;
+        m.has_driver = false;
+        try m.process.stop();
+        for (0..@min(m.bar.size, Registers.most) / 4096) |i| if (m.needs(i * 4096)) try h.dev.pieces.giveBack(try m.grant(i * 4096), 4096);
+        const regs = try m.look(h);
         // Whatever came of it: from here on it reaches no memory, and interrupts nobody.
-        const stopped = xhci.reset(m.regs, m.about);
-        try m.alarm.stop(config, irqs, m.f);
-        try m.memory.pool.free(m.buffer);
-        if (m.memory.space) |*x| try x.deinit();
-        m.memory.pool.deinit();
+        const stopped = xhci.reset(regs, m.about);
+        try Bus.stop(h.config, m.f, if (m.msix) |x| .{ x[0], x[1] } else null);
+        try m.lookedAt(h, regs);
+        try h.irqs.release(m.interrupt);
+        try objects.cnode.revoke(m.n.cptr(), 64);
+        try objects.free(m.n.cptr());
+        // Without an IOMMU it has the addresses until it was reset.
         try stopped;
+        try m.pool.unshare(m.sharedPages());
+        try m.pool.free(m.buffer);
+    }
+
+    /// What the first driver had the keyboard write into our page.
+    fn stray(m: *Machine) void {
+        if (m.target == 0 or m.says.set_up == 0) return;
+        const changed = m.ours.cpu.len - std.mem.count(u8, @volatileCast(m.ours.cpu), "\x5a");
+        expectEq("  bytes its first driver had written where it may not", changed, if (m.space == null) usb.About.bytes else 0);
+        @memset(m.ours.cpu, 0x5a);
+        m.target = 0;
+    }
+
+    fn name(m: *const Machine) void {
         const a = m.f.address;
-        print("{x:0>2}:{x:0>2}.{d}: stopped again\n", .{ a.bus, a.dev, a.func });
+        print("{x:0>2}:{x:0>2}.{d}: ", .{ a.bus, a.dev, a.func });
     }
 };
 
-/// Have a controller work, and its keyboards set up. If that fails it is stopped again.
-fn controller(m: *Machine, memory: *Memory, place: usize, dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, f: pci.Function, iommu: ?*dma.Iommu, sum: *Summary, says: *Summary.About) !void {
-    var room: [6]pci.Bar = undefined;
-    const bars = try Bus.bars(config, f, &room);
-    const bar = for (bars) |b| {
-        if (b.index == 0) break b;
-    } else return error.NoRegisters;
-    if (!bar.hasOwnPages()) return error.NoRegisters;
-    _ = try Bus.setCommand(config, f, pci.command.memory, 0);
-    const len = @min(bar.size, Registers.most);
-    const regs: Registers = .{ .data = (try dev.map(bar.address, len, t.seL4_AllRights, t.seL4_X86_Uncacheable))[0..len] };
-
-    const about: xhci.About = try .read(regs);
-    says.about = about;
-    print("  xHCI {x}.{x}, {d} ports, {d} slots, {d} interrupters, {d} KiB of registers\n", .{ about.version >> 8, about.version >> 4 & 0xf, about.ports, about.slots, about.interrupters, bar.size / 1024 });
-    print("  contexts of {d} bytes, addresses of {d} bits, pages it wants for itself: {d}\n", .{ @as(u32, if (about.wide_contexts) 64 else 32), about.address_bits, about.scratch });
-    var it = xhci.lists(regs, about);
-    while (try it.next()) |e| {
-        print("  list {d} at 0x{x}: {x:0>8}", .{ e.id, e.at, e.word });
-        for (1..3) |i| if (e.at + 4 * i + 4 <= regs.len()) print(" {x:0>8}", .{regs.read(e.at + 4 * i)});
-        print("\n", .{});
+/// The client gets the keys of all keyboards, until it is through.
+fn typing(h: *Host, all: []Machine, sum: *Summary) !void {
+    var client: proc.Process = try .create(&h.spawner, .{
+        .image = client_image,
+        .endpoint = h.ep,
+        .badge = badge_client,
+        .fault_badge = badge_client + 1,
+        .priority = priority,
+        .arg = common.ticks << 1 | @intFromBool(!options.paged),
+    });
+    try client.give(&h.spawner, h.keys.any(), msgs.slot_keys, t.seL4_CanRead, 0);
+    try client.start();
+    defer client.stop() catch |e| fail("the client: error.{s}", .{@errorName(e)});
+    while (true) {
+        const m = h.hear();
+        if (m.badge != badge_client) {
+            Host.other(m);
+            if (m.badge == badge_client + 1) return error.ClientFailed;
+            // A driver's fault. The others go on, and the client does not wait forever.
+            continue;
+        }
+        switch (m.info.get_label()) {
+            msgs.label_held => {
+                const which = caps.getMR(0);
+                if (all.len <= which or sum.replaced) return error.BadMessage;
+                sum.replaced = true;
+                try replace(h, &all[which]);
+            },
+            msgs.label_done => {
+                sum.done = common.get(msgs.Done, 0);
+                for (all) |*x| for (&x.says.keys, 0..) |*k, i| {
+                    k.* = caps.getMR(common.words(msgs.Done) + x.number * msgs.most_keyboards + i);
+                };
+                return;
+            },
+            else => {
+                Host.other(m);
+                return error.WrongMessage;
+            },
+        }
     }
+}
 
-    const firmware = try xhci.takeOver(regs, about);
-    says.firmware = firmware;
-    print("  the firmware: {s}\n", .{textOf(firmware)});
-    try xhci.reset(regs, about);
-    // The firmware may have left this on. It has nothing to reach yet.
-    _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
-    print("  stopped and reset\n", .{});
+/// Another driver for a controller whose first one has a key that is down. The
+/// client waits for its first message meanwhile, and prints nothing.
+fn replace(h: *Host, m: *Machine) !void {
+    const had = m.says.set_up;
+    try m.stop(h);
+    m.name();
+    print("its driver was stopped\n", .{});
+    m.stray();
+    const ready = try m.start(h, false);
+    expectEq("  another one has started; keyboards it found", ready.set_up, had);
+}
 
-    memory.space = if (iommu) |x| try .init(x, f.requester, 0x10_0000, &memory.io_map, &memory.io_frames, &memory.io_tables) else null;
-    memory.pool = try .init(vspace, pool_bits, 0x5000_2000_0000 + (place << pool_bits), &memory.pool_map, &memory.pool_frames);
-    const buffer = try memory.pool.alloc(about.bytes(), .{ .space = if (memory.space) |*x| x else null, .limits = .{ .address_bits = about.address_bits } }, .both);
-    _ = if (memory.space) |*x| try x.allow(config, f) else try Bus.allowAllMemory(config, f);
-    const alarm: Alarm = try .init(dev, config, irqs, f, bars);
-    m.* = .{ .memory = memory, .f = f, .regs = regs, .about = about, .buffer = buffer, .alarm = alarm, .c = undefined, .keyboards = undefined, .says = says };
-    use(m, sum) catch |e| {
-        try m.stop(config, irqs);
+/// A driver for a controller, which goes on until it is stopped.
+fn controller(m: *Machine, h: *Host, sum: *Summary) !void {
+    try m.find(h);
+    try m.prepare(h);
+    const ready = m.start(h, true) catch |e| {
+        m.finish() catch |x| fail("error.{s}", .{@errorName(x)});
         return e;
     };
-}
-
-fn use(m: *Machine, sum: *Summary) !void {
-    const about = m.about;
-    const n = m.alarm.n;
-    const c = &m.c;
-    c.* = try .init(m.regs, about, m.buffer.cpu, m.buffer.device);
-    m.keyboards = .{ .c = c };
-    print("  started\n", .{});
-    sum.started += 1;
-    // Each kind goes round both rings, of the commands and of the events.
-    for ([_]usize{ 1, c.commands.room() }) |at_once| {
-        var good: usize = 0;
-        for (0..600 / at_once) |_| {
-            for (0..at_once) |_| try c.add(xhci.nothing);
-            c.go();
-            for (0..at_once) |_| good += @intFromBool((try c.answer(1000)).code == 1);
-        }
-        print("  commands that do nothing, {d} at once: {d} of 600 done\n", .{ at_once, good });
-        if (good != 600) fail("not all of them", .{});
-    }
-    try c.settle();
-    var devices: usize = 0;
-    for (1..@as(usize, about.ports) + 1) |i| {
-        const p = try c.port(cast(u8, i));
-        if (!p.hasDevice()) continue;
-        devices += 1;
-        print("  port {d}: a device, {s}{s} ({x:0>8})\n", .{ i, p.speed().text(), if (p.enabled()) ", enabled" else "", p.raw });
-    }
-    print("  ports with a device: {d}\n", .{devices});
-    var search: xhci.Search(Controller) = .{ .c = c };
-    while (try search.next()) |i| device(m, i, sum) catch |e| {
-        // The next one may still do, unless the controller does not.
-        if (c.broken) {
-            fail("port {d}: error.{s}, code {d}", .{ i, @errorName(e), c.code });
-            return error.Failed;
-        }
-        // One of USB 3 may come here first, and leave for the port of its own speed.
-        if (e == error.Gone and try search.left(i)) {
-            print("  port {d}: what was there has left\n", .{i});
-        } else fail("port {d}: error.{s}, code {d}", .{ i, @errorName(e), c.code });
-    };
-    sum.devices += search.count();
-
-    // From here on by interrupt. The first is for a command.
-    _ = n.poll();
-    try c.interrupts();
-    try c.add(xhci.nothing);
-    c.go();
-    const came = signalled(n, 1000);
-    print("  a command, by interrupt: {s}\n", .{if (came) "done" else "no interrupt came"});
-    if (!came) fail("no interrupt", .{});
-    try c.heard();
-    _ = try c.answer(1000);
-}
-
-/// All keyboards of all controllers, and the keys that are to come.
-fn listen(all: []Machine, sum: *Summary) !void {
-    var any = false;
-    for (all) |*m| any = any or m.keyboards.len != 0;
-    if (!any) return;
-    sum.typed = .{};
-    const k = &sum.typed.?;
-    var typing: Typing = .{ .all = all, .says = k };
-    for (all) |*m| try m.keyboards.listen();
-    if (options.paged) try typeLine(&typing) else try pressAll(&typing);
-    for (all) |*m| for (m.keyboards.all()) |*x| {
-        k.trouble += x.keys.trouble;
-    };
-    if (k.unasked != 0) fail("{d} reports without an interrupt", .{k.unasked});
-    if (k.failed != 0) fail("{d} keyboards failed", .{k.failed});
-    if (!options.paged and k.short + k.restarts + k.gone != 0) fail("{d} reports too short, stopped {d} times, {d} keyboards gone", .{ k.short, k.restarts, k.gone });
-}
-
-fn signalled(n: caps.Notification, ms: u64) bool {
-    const end = now() + ms;
-    while (n.poll() == 0) if (end < now()) return false;
-    return true;
-}
-
-/// The keyboards' reports, as they come, as keys.
-const Typing = struct {
-    all: []Machine,
-    says: *Typed,
-    room: [xhci.keys.most_changes]xhci.keys.Change = undefined,
-    changes: []const xhci.keys.Change = &.{},
-
-    /// What happens next on the keyboards, or null: nothing within so many milliseconds.
-    fn next(p: *Typing, ms: u64, repeats: bool) !?xhci.keys.Change {
-        const end = now() + ms;
-        while (true) {
-            if (p.changes.len != 0) {
-                defer p.changes = p.changes[1..];
-                return p.changes[0];
-            }
-            if (try p.any()) continue;
-            if (!p.anyHere()) return error.Gone;
-            const time = now();
-            if (repeats) for (p.all) |*m| if (m.keyboards.repeat(time)) |again| return again;
-            if (end < time) return null;
-        }
-    }
-
-    /// One event of any controller, if there is one: what it says is told
-    /// before the next is looked at.
-    fn any(p: *Typing) !bool {
-        for (p.all) |*m| {
-            if (m.alarm.n.poll() != 0) {
-                try p.interrupted(m);
-            } else if (!m.more and m.looked + 1000 < now()) {
-                // An interrupt that is lost is a mistake, but not the end.
-                if (try p.look(m)) return true;
-            }
-            if (!m.more) continue;
-            if (try m.c.next()) |e| {
-                try p.event(m, e);
-                return true;
-            }
-            m.more = false;
-        }
-        return false;
-    }
-
-    fn interrupted(p: *Typing, m: *Machine) !void {
-        p.says.interrupts += 1;
-        m.looked = now();
-        try m.c.heard();
-        m.more = true;
-    }
-
-    fn look(p: *Typing, m: *Machine) !bool {
-        m.looked = now();
-        const e = try m.c.next() orelse return false;
-        // It may have come just now.
-        if (signalled(m.alarm.n, 10)) try p.interrupted(m) else p.says.unasked += 1;
-        m.more = true;
-        try p.event(m, e);
-        return true;
-    }
-
-    fn event(p: *Typing, m: *Machine, e: xhci.Trb) !void {
-        const came = try m.keyboards.event(e, now(), &p.room);
-        p.changes = came.changes;
-        switch (came.what) {
-            .report => {
-                p.says.reports += 1;
-                m.says.keyboards[came.which].reports += 1;
-            },
-            .short => p.says.short += 1,
-            .restarted => p.says.restarts += 1,
-            .gone => p.says.gone += 1,
-            .failed => p.says.failed += 1,
-            .other => {},
-        }
-    }
-
-    fn anyHere(p: *const Typing) bool {
-        for (p.all) |*m| if (m.keyboards.anyHere()) return true;
-        return false;
-    }
-
-    /// All keys are up, and nothing is left to tell.
-    fn idle(p: *const Typing) bool {
-        if (p.changes.len != 0) return false;
-        for (p.all) |*m| if (m.keyboards.anyDown()) return false;
-        return true;
-    }
-};
-
-/// Ask for keys, and say what came of each, until it is escape with ctrl. No repetition:
-/// how long a key is held here is the host's business.
-fn pressAll(p: *Typing) !void {
-    var asked: usize = 0;
-    var last = false;
-    while (!last) : (asked += 1) {
-        print("key?\n", .{});
-        while (true) {
-            const c = try p.next(60_000, false) orelse return fail("no key", .{});
-            print(" {s}{x:0>2}", .{ if (c.what == .down) "+" else "-", c.key });
-            if (c.char()) |x| if (x < ' ') print("({d})", .{x}) else print("'{c}'", .{x});
-            if (c.key == 0x29 and c.modifiers.ctrl()) last = true;
-            if (p.idle()) break;
-        }
-        print("\n", .{});
-    }
-    print("  {d} times keys, by interrupt\n", .{asked});
-}
-
-/// What is to be typed; tools/qemu-check has it too.
-const wanted = "Hello, zeL4: 6*7=42!";
-
-/// Have a line typed, and a key held.
-fn typeLine(p: *Typing) !void {
-    lines = 0;
-    // Not `print`: no pause may come between these.
-    rt.print("\nPlease type this line, and then Enter. Backspace works, and there are three tries:\n\n  {s}\n\n> ", .{wanted});
-    var text: [100]u8 = undefined;
-    for (0..3) |_| {
-        var n: usize = 0;
-        while (true) {
-            const c = try p.next(120_000, true) orelse {
-                if (p.says.line == .not_asked) p.says.line = .nothing;
-                return rt.print("\nnothing for two minutes\n", .{});
-            };
-            const x = c.char() orelse continue;
-            if (x == '\n') break;
-            if (x == 8) {
-                n -|= 1;
-                rt.print("\n> {s}", .{text[0..n]});
-            } else if (' ' <= x and n < text.len) {
-                text[n] = x;
-                n += 1;
-                rt.print("{c}", .{x});
-            }
-        }
-        const right = std.mem.eql(u8, text[0..n], wanted);
-        p.says.line = if (right) .right else .wrong;
-        rt.print("\n{s}\n", .{if (right) "That is right." else "That is something else."});
-        if (right) break;
-        rt.print("> ", .{});
-    } else fail("the line was not typed", .{});
-
-    rt.print("\nNow hold any letter, until it says to let go:\n", .{});
-    var down: u64 = 0;
-    while (true) {
-        const c = try p.next(120_000, true) orelse return rt.print("nothing for two minutes\n", .{});
-        if (c.what == .down) {
-            down = now();
-            p.says.repeated = 0;
-        }
-        const x = c.char() orelse continue;
-        if (' ' <= x) rt.print("{c}", .{x});
-        if (c.what != .again) continue;
-        p.says.repeated += 1;
-        if (p.says.repeated == 1) p.says.delay_ms = now() - down;
-        if (p.says.repeated < 11) continue;
-        p.says.ten_ms = now() - down - p.says.delay_ms;
-        break;
-    }
-    rt.print("\nlet go\n", .{});
-    while (!p.idle()) _ = try p.next(10_000, false) orelse return fail("it was not let go", .{});
-}
-
-/// Ask a device what it is, and set it up if it is a keyboard.
-fn device(m: *Machine, n: u8, sum: *Summary) !void {
-    const p = try m.c.port(n);
-    // Such a port needs no reset, and is not for keyboards.
-    if (@backingInt(usb.Speed.super) <= @backingInt(p.speed())) return print("  port {d}: too fast for a keyboard, left alone\n", .{n});
-    // Behind the memory of those that are kept.
-    var d: Device = try .open(&m.c, n, m.keyboards.len);
-    var keep = false;
-    defer if (!keep) d.close();
-    print("  port {d}: {x:0>4}:{x:0>4}, {s}, class {x:0>2}, endpoint 0 of {d} bytes, {d} bytes of descriptors\n", .{ n, d.about.vendor, d.about.product, d.speed.text(), d.about.class, d.packet, d.descriptors().len });
-    var w: usb.Walk = .{ .all = d.descriptors() };
-    while (w.next()) |x| if (usb.Interface.parse(x)) |i| print("    interface {d}.{d}: {x:0>2}.{x:0>2}.{x:0>2}\n", .{ i.number, i.alternate, i.class, i.subclass, i.protocol });
-    const k = usb.findKeyboard(d.descriptors(), d.speed) orelse return print("    no keyboard, left alone\n", .{});
-    sum.keyboards += 1;
-    if (m.keyboards.isFull()) return print("    one keyboard more than there is room for, left alone\n", .{});
-    try d.setUp(k);
-    keep = true;
-    m.says.keyboards[m.keyboards.len] = .{ .port = n, .speed = d.speed, .is = d.about, .packet = d.packet, .k = k };
-    m.keyboards.add(d);
-    m.says.set_up = m.keyboards.len;
-    print("    a keyboard, set up\n", .{});
+    sum.started += ready.started;
+    sum.devices += ready.devices;
+    sum.keyboards += ready.keyboards;
 }
 
 fn run(bi: *const t.seL4_BootInfo) !Summary {
@@ -632,6 +542,16 @@ fn run(bi: *const t.seL4_BootInfo) !Summary {
     const iommu = if (iommus) |*x| x else null;
 
     var irqs: irq.Interrupts = .{ .objects = &objects };
+    var h: Host = .{
+        .dev = &dev,
+        .vspace = &vspace,
+        .config = &config,
+        .irqs = &irqs,
+        .iommu = iommu,
+        .spawner = .{ .objects = &objects, .vspace = &vspace, .scratch = scratch },
+        .ep = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+        .keys = .from(try objects.alloc(t.seL4_EndpointObject, 0)),
+    };
     var sum: Summary = .{};
     var working: usize = 0;
     var walk: Bus.Walk = .init(&config);
@@ -643,53 +563,102 @@ fn run(bi: *const t.seL4_BootInfo) !Summary {
             fail("one more than there is room for, left alone", .{});
             continue;
         }
-        const i = sum.controllers - 1;
-        sum.list[i] = .{ .function = f };
+        const says = &sum.list[sum.controllers - 1];
+        says.* = .{ .function = f };
         // The next one may still do.
-        controller(&machines[working], &memories[i], i, &dev, &vspace, &config, &irqs, f, iommu, &sum, &sum.list[i]) catch |e| {
+        const m = &machines[working];
+        m.number = working;
+        m.f = f;
+        m.says = says;
+        m.has_driver = false;
+        controller(m, &h, &sum) catch |e| {
             fail("error.{s}", .{@errorName(e)});
             continue;
         };
         working += 1;
     }
+    const all = machines[0..working];
     // All of them work by now: any keyboard will do.
-    listen(machines[0..working], &sum) catch |e| fail("error.{s}", .{@errorName(e)});
-    for (machines[0..working]) |*m| m.stop(&config, &irqs) catch |e| fail("error.{s}", .{@errorName(e)});
+    var any = false;
+    for (all) |*m| any = any or m.says.set_up != 0;
+    if (any) {
+        // No pause may come while a key is held.
+        common.lines = 0;
+        typing(&h, all, &sum) catch |e| fail("error.{s}", .{@errorName(e)});
+        // What is said from here on has to be in one photograph.
+        common.lines = 0;
+    }
+    for (all) |*m| {
+        const had = m.has_driver;
+        m.stop(&h) catch |e| {
+            // Its memory may still be the controller's.
+            fail("error.{s}", .{@errorName(e)});
+            continue;
+        };
+        m.name();
+        print("{s}\n", .{if (had) "stopped again" else "it had no driver any more"});
+        m.stray();
+        m.finish() catch |e| fail("error.{s}", .{@errorName(e)});
+    }
+    if (sum.controllers != 0) expectEq("registers someone still has", dev.pieces.countTaken(), 0);
+    if (iommu) |x| expectEq("requester IDs still taken", x.ids.count(), 0);
+    sum.troubles = h.troubles;
     return sum;
+}
+
+/// What the client says of it all.
+fn judge(sum: *const Summary) void {
+    const d = sum.done orelse return;
+    if (d.bad + d.odd != 0) fail("{d} messages that were none, {d} keys that were down already, or not", .{ d.bad, d.odd });
+    const q = sum.troubles;
+    if (q.failed != 0) fail("{d} keyboards failed", .{q.failed});
+    if (!options.paged and q.short + q.restarted + q.gone != 0) fail("{d} reports too short, stopped {d} times, {d} keyboards gone", .{ q.short, q.restarted, q.gone });
+    // On a real machine there may be nobody to type.
+    if (d.line == @backingInt(msgs.Line.nothing)) {
+        if (!options.paged) fail("no line was typed", .{});
+        return;
+    }
+    if (d.line != @backingInt(msgs.Line.right)) fail("the line was not typed", .{});
+    if (!sum.replaced) fail("no key was held", .{});
+    if (sum.replaced and d.released == 0) fail("no key was down when its driver was stopped", .{});
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {
     const mhz: u64 = if (extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ)) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
-    second = mhz * 1_000_000;
+    common.ticks = mhz * 1000;
+    common.paged = options.paged;
     print("ZEL4-KEYBOARD-BEGIN\n", .{});
     const sum: Summary = run(bi) catch |e| sum: {
         fail("error.{s}", .{@errorName(e)});
         break :sum .{};
     };
-    for (sum.list[0..@min(sum.controllers, sum.list.len)]) |x| {
+    judge(&sum);
+    for (sum.list[0..@min(sum.controllers, sum.list.len)]) |*x| {
         const a = x.function.address;
         print("{x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}: ", .{ a.bus, a.dev, a.func, x.function.vendor, x.function.device });
         if (x.about) |y| print("contexts of {d} bytes, {d} pages for itself", .{ @as(u32, if (y.wide_contexts) 64 else 32), y.scratch });
         if (x.firmware) |y| print(", the firmware {s}", .{textOf(y)});
         print("\n", .{});
-        for (x.keyboards[0..x.set_up]) |y| {
-            print("  keyboard {x:0>4}:{x:0>4} in port {d}, {s}, endpoint 0 of {d} bytes", .{ y.is.vendor, y.is.product, y.port, y.speed.text(), y.packet });
-            // How many QEMU's has is the host's business.
-            if (options.paged) print(", {d} reports", .{y.reports});
-            print("\n", .{});
-            print("  configuration {d}, interface {d}, endpoint {x:0>2} of {d} bytes, interval {d}: every {d} us\n", .{ y.k.configuration, y.k.interface, y.k.endpoint, y.k.packet, y.k.interval, @as(u32, 125) << y.k.period(y.speed) });
+        for (x.keyboards[0..x.set_up], x.keys[0..x.set_up]) |y, keys| {
+            const speed: usb.Speed = @fromBackingInt(@as(u4, @truncate(y.speed)));
+            print("  keyboard {x:0>4}:{x:0>4} in port {d}, {s}, endpoint 0 of {d} bytes: {d} keys\n", .{ y.vendor, y.product, y.port, speed.text(), y.first_packet, keys });
+            print("  configuration {d}, interface {d}, endpoint {x:0>2} of {d} bytes, interval {d}\n", .{ y.configuration, y.interface, y.endpoint, y.packet, y.interval });
         }
     }
-    if (options.paged) if (sum.typed) |k| {
-        print("reports: {d}, by {d} interrupts; without one: {d}; too short: {d}; too many keys: {d}; stopped: {d} times; keyboards gone: {d}\n", .{ k.reports, k.interrupts, k.unasked, k.short, k.trouble, k.restarts, k.gone });
-        print("the line: {s}; held: told again {d} times, first after {d} ms, ten in {d} ms\n", .{ switch (k.line) {
-            .not_asked => "not asked for",
+    const q = sum.troubles;
+    // How often a keyboard says that is the host's business.
+    if (options.paged) print("reports too short: {d}; too many keys: {d}; stopped: {d} times; keyboards gone: {d}, failed: {d}\n", .{ q.short, q.too_many, q.restarted, q.gone, q.failed });
+    if (sum.done) |d| {
+        print("the line: {s}; held: told again {d} times", .{ switch (@as(msgs.Line, @fromBackingInt(d.line))) {
             .nothing => "NOTHING WAS TYPED",
             .wrong => "wrong",
             .right => "right",
-        }, k.repeated, k.delay_ms, k.ten_ms });
-    };
+            _ => "?",
+        }, d.repeated });
+        if (options.paged) print(", first after {d} ms, ten in {d} ms", .{ d.delay_ms, d.ten_ms });
+        print("\nits driver replaced: {s}; keys let go then: {d}; lines after that: {d}, with {d} characters\n", .{ if (sum.replaced) "yes" else "no", d.released, d.lines, d.characters });
+    }
     print("USB controllers: {d}, started: {d}, ports with a device: {d}, keyboards: {d}\n", .{ sum.controllers, sum.started, sum.devices, sum.keyboards });
-    print("ZEL4-KEYBOARD-END failures={d}\n", .{failures});
-    if (failures == 0) print("ZEL4-KEYBOARD-OK\n", .{});
+    print("ZEL4-KEYBOARD-END failures={d}\n", .{common.failures});
+    if (common.failures == 0) print("ZEL4-KEYBOARD-OK\n", .{});
 }

@@ -12,9 +12,9 @@ const std = @import("std");
 const Io = std.Io;
 
 pub const Mode = enum {
-    /// Every key, one after the other (user/keyboard in QEMU).
+    /// Every key, one after the other, and then `line` (user/keyboard in QEMU).
     layout,
-    /// A line, as a person types it, and a key that is held (on the USB stick).
+    /// Lines, as a person types them, and a key that is held (on the USB stick).
     line,
 };
 
@@ -52,7 +52,7 @@ const all = [_]Key{
 const Step = struct {
     /// Pressed once this is in the output, behind what the last step waited for.
     after: []const u8,
-    /// Keys down (+) and up (-), by name, in one go.
+    /// Keys down (+) and up (-), by name, in one go; or none.
     keys: []const u8,
     /// The line that has to follow, if it matters.
     says: ?[]const u8 = null,
@@ -62,6 +62,8 @@ const Step = struct {
 const prompt = "key?\r\n";
 /// What user/keyboard asks for on the stick.
 pub const line = "Hello, zeL4: 6*7=42!";
+/// After that.
+const second = "and again";
 
 pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
     var list: std.ArrayList(Step) = .empty;
@@ -98,28 +100,48 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
                 // one of them is up again.
                 .{ "+a +b +c +d +e +f -a -b -c -d -e -f", "+04'a' +05'b' +06'c' +07'd' +08'e' +09'f' -04 -05 -06 -07 -08 -09" },
                 .{ "+a +b +c +d +e +f +g -a -b -c -d -e -f -g", "+04'a' +05'b' +06'c' +07'd' +08'e' +09'f' -04 +0a'g' -05 -06 -07 -08 -09 -0a" },
-                // With this it ends.
+                // With this that part ends.
                 .{ "+ctrl +esc -esc -ctrl", "+e0 +29 -29 -e0" },
             }) |s| try list.append(gpa, .{ .after = prompt, .keys = s[0], .says = s[1] });
         },
-        .line => {
-            var after: []const u8 = "\n> ";
-            for (line) |c| {
-                const k = for (all) |k| {
-                    if (k[2] == c or k[3] == c) break k;
-                } else unreachable;
-                try list.append(gpa, .{ .after = after, .keys = if (k[2] == c) try print(gpa, "+{s} -{s}", .{ k[0], k[0] }) else try print(gpa, "+shift +{s} -{s} -shift", .{ k[0], k[0] }) });
-                after = try gpa.dupe(u8, &.{c});
-            }
-            try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
-            try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
-            try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
-        },
+        .line => {},
     }
+    // In both: a line, with a mistake that is put right; a key that is held; and
+    // a line for the driver that comes after that.
+    var after: []const u8 = "\n> ";
+    for (line, 0..) |c, i| {
+        if (i == 4) {
+            try list.append(gpa, .{ .after = after, .keys = "+x -x" });
+            try list.append(gpa, .{ .after = "x", .keys = "+backspace -backspace" });
+            after = "\n> " ++ line[0..4];
+        }
+        try list.append(gpa, .{ .after = after, .keys = try typed(gpa, c) });
+        after = try gpa.dupe(u8, &.{c});
+    }
+    try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
+    try list.append(gpa, .{ .after = "\r\n", .keys = "", .says = "That is right." });
+    try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
+    try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
+    after = "\n> ";
+    for (second) |c| {
+        try list.append(gpa, .{ .after = after, .keys = try typed(gpa, c) });
+        after = try gpa.dupe(u8, &.{c});
+    }
+    try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
+    try list.append(gpa, .{ .after = "it reads: ", .keys = "", .says = second });
+    try list.append(gpa, .{ .after = "\n> ", .keys = "+ret -ret" });
     return list.items;
 }
 
 const print = std.fmt.allocPrint;
+
+/// The keys for a character.
+fn typed(gpa: std.mem.Allocator, c: u8) ![]const u8 {
+    const k = for (all) |k| {
+        if (k[2] == c or k[3] == c) break k;
+    } else unreachable;
+    return if (k[2] == c) print(gpa, "+{s} -{s}", .{ k[0], k[0] }) else print(gpa, "+shift +{s} -{s} -shift", .{ k[0], k[0] });
+}
 
 /// How the guest shows a character.
 fn char(gpa: std.mem.Allocator, c: u8) ![]const u8 {
@@ -192,6 +214,7 @@ pub const Typist = struct {
     /// Press what the output asks for.
     pub fn look(t: *Typist, output: []const u8, deadline: Io.Timeout) !void {
         while (t.progress.next(output)) |s| {
+            if (s.keys.len == 0) continue;
             if (t.stream == null) {
                 const address: Io.net.UnixAddress = try .init(t.socket);
                 t.stream = try address.connect(t.io);
@@ -233,9 +256,9 @@ test "steps" {
     defer arena.deinit();
     const gpa = arena.allocator();
     for ([_]Mode{ .layout, .line }) |mode| for (try steps(gpa, mode)) |s| {
-        _ = try command(gpa, s.keys);
+        if (s.keys.len != 0) _ = try command(gpa, s.keys);
         // All keys that go down go up again, but the one that is held.
-        if (mode == .layout) try testing.expectEqual(std.mem.count(u8, s.keys, "+"), std.mem.count(u8, s.keys, "-"));
+        if (std.mem.startsWith(u8, s.after, "key?")) try testing.expectEqual(std.mem.count(u8, s.keys, "+"), std.mem.count(u8, s.keys, "-"));
     };
     for (all, 0..) |k, i| for (all[0..i]) |other| {
         try testing.expect(k[1] != other[1] and !std.mem.eql(u8, k[0], other[0]));

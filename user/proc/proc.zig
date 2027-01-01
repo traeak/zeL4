@@ -22,10 +22,14 @@
 //     the image's entry with the IPC buffer's address and an argument.
 // The child's stack and TLS are in its image (rt's), so they come with it.
 //
+// Below the stack is a page with nothing in it (user.ld).
+//
 // Single-threaded, as user/mem: the thread that owns the Objects does
-// all of this. The objects, frames and paging structures of a process
-// stay in the parent's CSpace (and its memory with them): only device
-// memory can be taken back (mapDevice).
+// all of this. The caps of a process's objects, frames and paging structures
+// are in the parent's CSpace; all of them are made from one untyped, the
+// process's own (mem.Block), and deinit takes them and it back. Device memory
+// (mapDevice) and shared buffers (dma.Pool) are not in there: who
+// gave them takes them back.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -66,6 +70,23 @@ pub const Config = struct {
     arg: Word = 0,
     /// The child's CNode has 2^cnode_bits slots.
     cnode_bits: u6 = 8,
+    /// Its memory: room for so many bytes beyond what its image takes, for
+    /// Process.make, mapFrame, and the paging structures of what it is given.
+    /// It gets all of a power of two, and never more than that.
+    room: usize = 64 * elf.page_size,
+
+    /// The size of all that is made for it.
+    fn memoryBits(c: *const Config, img: *const elf.Image) Error!u6 {
+        // Its PML4 and TCB, its IPC buffer, and three paging structures each for
+        // the image and the IPC buffer.
+        var n: u64 = 9 * elf.page_size;
+        for (img.segments()) |s| n += std.mem.alignForward(u64, s.vaddr + s.memsz, elf.page_size) - std.mem.alignBackward(u64, s.vaddr, elf.page_size);
+        n = std.math.add(u64, n, c.room) catch return error.InvalidArgument;
+        n = std.math.add(u64, n, std.mem.alignForward(u64, @as(u64, 1) << (c.cnode_bits + t.seL4_SlotBits), elf.page_size)) catch return error.InvalidArgument;
+        // No untyped is larger.
+        if (@as(u64, 1) << t.seL4_MaxUntypedBits < n) return error.OutOfUntyped;
+        return sel4.cast(u6, std.math.log2_int_ceil(u64, n));
+    }
 };
 
 const send_and_reply = t.seL4_CapRights_new(1, 0, 0, 1);
@@ -81,24 +102,31 @@ pub const Process = struct {
     /// Frames the image and the IPC buffer took.
     frames: usize = 0,
 
-    /// Make a process from an image; it does not run until start.
+    /// Make a process from an image; it does not run until start. If this fails,
+    /// nothing is left of it.
     pub fn create(s: *Spawner, c: Config) Error!Process {
-        if (c.cnode_bits < 2 or 60 < c.cnode_bits) return error.InvalidArgument;
+        if (c.cnode_bits < 2 or 32 < c.cnode_bits) return error.InvalidArgument;
         const img = try elf.parse(c.image);
         const o = s.objects;
-        const cnode_slot = try o.alloc(t.seL4_CapTableObject, c.cnode_bits);
-        const pml4_slot = try o.alloc(t.seL4_X64_PML4Object, 0);
-        const tcb_slot = try o.alloc(t.seL4_TCBObject, 0);
-        try s.asid_pool.assign(.from(pml4_slot));
+        // Made where it stays: it is large, and the stack may be small.
         var p: Process = .{
-            .tcb = .from(tcb_slot),
-            .cnode = .from(cnode_slot),
+            .tcb = undefined,
+            .cnode = undefined,
             .cnode_bits = c.cnode_bits,
-            .vspace = .{ .root = .from(pml4_slot), .objects = o },
+            .vspace = .{ .root = undefined, .objects = o, .block = .{ .slot = undefined, .ut = undefined } },
             .entry = img.entry,
             .ipc_buffer = img.end() + elf.page_size,
             .arg = c.arg,
         };
+        try p.vspace.block.?.init(o, try c.memoryBits(&img));
+        errdefer p.deinit() catch {};
+        const cnode_slot = try p.make(t.seL4_CapTableObject, c.cnode_bits);
+        const pml4_slot = try p.make(t.seL4_X64_PML4Object, 0);
+        const tcb_slot = try p.make(t.seL4_TCBObject, 0);
+        p.cnode = .from(cnode_slot);
+        p.vspace.root = .from(pml4_slot);
+        p.tcb = .from(tcb_slot);
+        try s.asid_pool.assign(p.vspace.root.any());
 
         // The CSpace of rt.process. The guard takes the bits above the
         // CNode's index, so that cptrs are plain slot numbers.
@@ -112,7 +140,7 @@ pub const Process = struct {
 
         for (img.segments()) |seg| try p.load(s, c.image, seg);
         // The IPC buffer, past a page left unmapped after the image.
-        const ipc_frame = try p.mapFrame(s, p.ipc_buffer, t.seL4_ReadWrite);
+        const ipc_frame = try p.mapFrame(p.ipc_buffer, t.seL4_ReadWrite);
 
         try p.tcb.configure(slots.slot_fault, p.cnode, guard, p.vspace.root.any(), 0, p.ipc_buffer, .from(ipc_frame));
         try p.tcb.setPriority(s.authority, c.priority);
@@ -126,7 +154,7 @@ pub const Process = struct {
         var page = std.mem.alignBackward(Word, seg.vaddr, elf.page_size);
         const end = std.mem.alignForward(Word, seg.vaddr + seg.memsz, elf.page_size);
         while (page < end) : (page += elf.page_size) {
-            const frame = try s.objects.alloc(t.seL4_X86_4K, 0);
+            const frame = try p.make(t.seL4_X86_4K, 0);
             try s.vspace.map(.from(frame), s.scratch, t.seL4_ReadWrite, t.seL4_X86_Default_VMAttributes);
             const dst: *[elf.page_size]u8 = @ptrFromInt(s.scratch);
             // A new frame is zero, but zero it anyway: the loader does not
@@ -145,8 +173,9 @@ pub const Process = struct {
     /// Map a new (zero) frame into the child at vaddr: for its IPC buffer,
     /// or to answer a page fault. Returns the frame's slot in the parent's
     /// CSpace.
-    pub fn mapFrame(p: *Process, s: *Spawner, vaddr: Word, rights: t.seL4_CapRights_t) Error!Word {
-        const frame = try s.objects.alloc(t.seL4_X86_4K, 0);
+    pub fn mapFrame(p: *Process, vaddr: Word, rights: t.seL4_CapRights_t) Error!Word {
+        const frame = try p.make(t.seL4_X86_4K, 0);
+        errdefer p.vspace.free(frame) catch {};
         try p.vspace.map(.from(frame), vaddr, rights, t.seL4_X86_Default_VMAttributes);
         p.frames += 1;
         return frame;
@@ -181,6 +210,22 @@ pub const Process = struct {
     /// Stop the child (it stays as it is: its caps and memory are kept).
     pub fn stop(p: *Process) Error!void {
         try p.tcb.@"suspend"();
+    }
+
+    /// The end of the child, whatever it is doing, and of all that was made for
+    /// it: its memory and its slots are for others then. A call it has made can't be
+    /// answered any more, and one it was to answer is not (mem.Block.deinit says
+    /// what an error leaves).
+    pub fn deinit(p: *Process) Error!void {
+        try p.vspace.block.?.deinit(p.vspace.objects);
+        p.* = undefined;
+    }
+
+    /// An object that ends with the child, out of its memory, such as the
+    /// notification of its interrupt. The parent has its cap, in the slot this
+    /// returns; mem.VSpace.free deletes it before that.
+    pub fn make(p: *Process, obj_type: Word, size_bits: Word) Error!Word {
+        return p.vspace.make(obj_type, size_bits);
     }
 
     /// Put a cap of the parent's into a free slot of the child's CNode

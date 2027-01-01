@@ -31,6 +31,8 @@ const Word = caps.Word;
 const gpu = virtio.gpu;
 
 pub const panic = rt.panic;
+/// Calls go deep here, and have much on the stack; past its end is a fault (user/rt).
+pub const rt_stack_size: usize = 1024 * 1024;
 const print = rt.print;
 
 comptime {
@@ -375,7 +377,7 @@ const Host = struct {
         d.memory = try h.pool.alloc(gpu.bytes(msgs.queue_size), .{ .space = h.space }, .both);
         try h.pool.share(d.memory, &p.vspace, msgs.memory, &d.memory_pages);
 
-        d.notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        d.notification = .from(try p.make(t.seL4_NotificationObject, 0));
         d.interrupt = try h.irqs.msi(f.address, irq.thisCore(), d.notification, 1);
         try p.give(&spawner, d.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         try p.give(&spawner, h.service.any(), msgs.slot_service, t.seL4_CanRead, 0);
@@ -416,7 +418,7 @@ const Host = struct {
         try h.irqs.release(d.interrupt);
         const objects = h.vspace.objects;
         try objects.cnode.revoke(d.notification.cptr(), 64);
-        try objects.free(d.notification.cptr());
+        try d.process.vspace.free(d.notification.cptr());
         try h.dev.pieces.giveBack(h.found.common, h.found.regions.common.len);
         try h.dev.pieces.giveBack(h.found.notify, h.found.regions.notify.len);
         try h.pool.unshare(&d.memory_pages);
@@ -425,6 +427,7 @@ const Host = struct {
         const look = try Registers.map(h.dev, h.found.common, h.found.regions.common.len, 0x5000_1000_0000);
         expectEq("  the device's status, after its reset", @as(*volatile virtio.Common, @ptrCast(@alignCast(look.data))).device_status, 0);
         try look.giveBack(h.dev);
+        try d.process.deinit();
     }
 };
 
@@ -479,7 +482,7 @@ fn session(h: *const Host, data: dma.Buffer, size: gpu.Rectangle, crash: bool) !
     }, [_]msgs.Status{ .ok, .outside, .outside, .outside, .outside, .outside, .outside, .outside, .outside, .unsupported, .unsupported }, 0..) |what, want, i| expectStatus(what, caps.getMR(i), want);
     caps.reply(caps.message(0, 0, 0));
     try hear(h.ep, badge_client, rt.process.exit_label);
-    try client.stop();
+    try client.deinit();
     try h.pool.unshare(pages);
     return driver;
 }
@@ -509,7 +512,7 @@ fn text(h: *const Host, data: dma.Buffer) !void {
     expectStatus("  one with a number of more than 32 bits", caps.getMR(3), .outside);
     caps.reply(caps.message(0, 0, 0));
     try hear(h.ep, badge_client, rt.process.exit_label);
-    try client.stop();
+    try client.deinit();
     try h.pool.unshare(pages);
     // The driver and the device stay as they are, for the screen to be looked at.
 }

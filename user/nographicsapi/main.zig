@@ -54,6 +54,8 @@ const t = sel4.types;
 const Word = caps.Word;
 
 pub const panic = rt.panic;
+/// Calls go deep here, and have much on the stack; past its end is a fault (user/rt).
+pub const rt_stack_size: usize = 1024 * 1024;
 const print = rt.print;
 
 comptime {

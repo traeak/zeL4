@@ -11,7 +11,13 @@
 //   2  reports its image, which child 1's writes did not change (its own
 //      frames), and faults writing to its code (mapped read-only)
 //   3  panics, a user exception (ud2)
-// Images the loader must refuse come first. Only the root task prints,
+//   4  runs over its stack, and faults in the page below it
+// Then hundreds more, each taken back before the next one starts (M21 step 1):
+// one that has ended, one waiting for an answer, one that faulted, one that
+// never ran, one with all of its memory used. What is in use afterwards is what was after
+// the first of each. And with too few slots, making one fails at each of them in
+// turn, and leaves nothing.
+// Images the loader must refuse come before all of them. Only the root task prints,
 // while the child waits for its reply (but for child 3's panic, printed
 // while the root task waits). Nothing printed depends on the kernel or
 // the build: no slots, no code addresses. Marker ZEL4-SPAWN-OK.
@@ -108,10 +114,89 @@ fn imageReport(ep: caps.Endpoint, id: Word) void {
 
 const root: caps.CNode = .from(t.seL4_CapInitThreadCNode);
 
-var slot_bits: [64]u64 = undefined; // 4096 slots from 0x1000
+var slot_bits: [56]u64 = undefined; // 3584 slots from 0x1000
+/// The rest, for failures.
+const few_start = 0x1000 + 56 * 64;
+var few_bits: [8]u64 = undefined;
 var entries: [64]mem.Objects.Entry = undefined;
 
 const fault_badge = 0x80;
+
+/// What a process is doing when it is taken back.
+const State = enum { ended, waiting, faulted, never_ran, full };
+
+fn one(spawner: *proc.Spawner, config: proc.Config, state: State) !void {
+    var c = config;
+    c.badge = 5;
+    c.fault_badge = fault_badge | 5;
+    c.arg = switch (state) {
+        .waiting => 1,
+        .faulted => 6,
+        else => 5,
+    };
+    var p: proc.Process = try .create(spawner, c);
+    if (state != .never_ran) try p.start();
+    switch (state) {
+        .ended, .full => _ = next(c.endpoint, 5, rt.process.exit_label),
+        .waiting => _ = next(c.endpoint, 5, msgs.label_image),
+        .faulted => _ = next(c.endpoint, fault_badge | 5, t.seL4_Fault_VMFault),
+        .never_ran => {},
+    }
+    if (state == .full) {
+        // One that is deleted before the process ends: its slot is free, and not freed
+        // again then, when it may be another's.
+        try p.vspace.free(try p.make(t.seL4_X86_4K, 0));
+        // It gets what it has, and nothing of anyone else's.
+        const before = spawner.objects.used();
+        while (p.make(t.seL4_X86_4K, 0)) |_| {} else |e| if (e != error.OutOfUntyped) return e;
+        if (spawner.objects.used() != before) return error.MemoryOfOthers;
+    }
+    try p.deinit();
+}
+
+/// More than there are slots for, if they were not used again.
+fn many(spawner: *proc.Spawner, config: proc.Config) void {
+    const rounds = 60;
+    const o = spawner.objects;
+    var first: [2]u64 = undefined;
+    for (0..rounds) |i| {
+        for (std.enums.values(State)) |s| must(void, @tagName(s), one(spawner, config, s));
+        if (i == 0) first = .{ o.used(), o.slots.used };
+    }
+    print("processes, one after the other: {d}\n", .{rounds * std.enums.values(State).len});
+    expectEq("  bytes in use since the first of each", o.used() -% first[0], 0);
+    expectEq("  slots", o.slots.used -% first[1], 0);
+}
+
+/// Have making a process fail for want of a slot, at the first one it needs, at the
+/// second one, and so on, until there are enough.
+fn tooFew(objects: *mem.Objects, vspace: *mem.VSpace, config: proc.Config) void {
+    var few: mem.Slots = .init(few_start, &few_bits);
+    var o: mem.Objects = .{ .cnode = root, .slots = &few, .untypeds = objects.untypeds };
+    var v: mem.VSpace = .{ .root = vspace.root, .objects = &o };
+    // Where it is filled, all is there since the first process.
+    var spawner: proc.Spawner = .{ .objects = &o, .vspace = &v, .scratch = 0x2000_0000_0000 };
+    // All are taken but those at the end, one more each time.
+    for (0..few.capacity()) |_| _ = few.alloc();
+    var in_use: ?u64 = null;
+    var wrong: usize = 0;
+    for (0..few.capacity()) |n| {
+        if (proc.Process.create(&spawner, config)) |made| {
+            var p = made;
+            must(void, "  and taking it back", p.deinit());
+            expect("a process fails for want of a slot, until it has enough", 30 < n);
+            break;
+        } else |e| if (e != error.OutOfSlots) must(void, "too few slots", e);
+        // The one slot of the memory that is kept for the next.
+        if (few.used + n != few.capacity() + o.spares) wrong += 1;
+        if (o.spares != 0) {
+            in_use = in_use orelse o.used();
+            if (in_use.? != o.used()) wrong += 1;
+        }
+        few.free(few_start + few.capacity() - 1 - n);
+    } else expect("enough slots", false);
+    expectEq("  times that something of it was left", wrong, 0);
+}
 
 pub fn main(bi: *const t.seL4_BootInfo) void {
     print("ZEL4-SPAWN-BEGIN\n", .{});
@@ -155,7 +240,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     const fsr = caps.getMR(t.seL4_VMFault_FSR);
     expectEq("  a fault, writing at", addr, msgs.demand_addr);
     expectEq("  its fsr (write, not present)", fsr, 0x6);
-    _ = must(Word, "  a frame there", p1.mapFrame(&spawner, std.mem.alignBackward(Word, addr, 4096), t.seL4_ReadWrite));
+    _ = must(Word, "  a frame there", p1.mapFrame(std.mem.alignBackward(Word, addr, 4096), t.seL4_ReadWrite));
     // An empty reply restarts the faulting instruction.
     replyEmpty();
     _ = next(ep, 1, msgs.label_probe);
@@ -191,6 +276,25 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     _ = next(ep, fault_badge | 3, t.seL4_Fault_UserException);
     expectEq("  a user exception, number", caps.getMR(t.seL4_UserException_Number), 6);
     must(void, "  stopped", p3.stop());
+
+    // ---- child 4 ----
+    c.badge = 4;
+    c.fault_badge = fault_badge | 4;
+    c.arg = 4;
+    var p4 = must(proc.Process, "child 4", proc.Process.create(&spawner, c));
+    print("child 4:\n", .{});
+    must(void, "start child 4", p4.start());
+    _ = next(ep, 4, msgs.label_guard);
+    const guard = caps.getMR(0);
+    replyEmpty();
+    _ = next(ep, fault_badge | 4, t.seL4_Fault_VMFault);
+    expect("  a fault in the page below its stack", caps.getMR(t.seL4_VMFault_Addr) -% guard < 4096);
+    expectEq("  its fsr (write, not present)", caps.getMR(t.seL4_VMFault_FSR), 0x6);
+
+    print("all four taken back\n", .{});
+    for ([_]*proc.Process{ &p1, &p2, &p3, &p4 }) |p| must(void, "  taking one back", p.deinit());
+    many(&spawner, config);
+    tooFew(&objects, &vspace, config);
 
     if (failures == 0) print("ZEL4-SPAWN-OK\n", .{}) else stopHere();
 }

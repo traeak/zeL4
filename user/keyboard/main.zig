@@ -63,7 +63,7 @@ fn expectEq(what: []const u8, got: u64, want: u64) void {
     if (got != want) fail("expected {d}", .{want});
 }
 
-var slot_bits: [128]u64 = undefined;
+var slot_bits: [62]u64 = undefined;
 var entries: [64]mem.Objects.Entry = undefined;
 /// A controller's registers may be 256 pages, each a piece of its own.
 var pieces: [2048]mem.Device.Pieces.Piece = undefined;
@@ -345,14 +345,13 @@ const Machine = struct {
 
     /// A driver, and wait until it listens. If this fails there is none.
     fn start(m: *Machine, h: *Host, first: bool) !msgs.Ready {
-        const objects = h.vspace.objects;
         m.process = try .create(&h.spawner, .{ .image = driver_image, .endpoint = h.ep, .badge = badgeOf(m.number), .fault_badge = badgeOf(m.number) + 1, .priority = priority });
         const p = &m.process;
         const len = @min(m.bar.size, Registers.most);
         for (0..len / 4096) |i| if (m.needs(i * 4096)) try p.mapDevice(h.dev, try m.grant(i * 4096), 4096, msgs.registers + i * 4096);
         m.buffer = try m.pool.alloc(m.about.bytes(), m.to(), .both);
         try m.pool.share(m.buffer, &p.vspace, msgs.memory, m.sharedPages());
-        m.n = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        m.n = .from(try p.make(t.seL4_NotificationObject, 0));
         m.interrupt = try h.irqs.msi(m.f.address, irq.thisCore(), m.n, 1);
         try p.give(&h.spawner, m.n.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         // To send keys, and no more: not to be answered either.
@@ -417,11 +416,11 @@ const Machine = struct {
         try m.lookedAt(h, regs);
         try h.irqs.release(m.interrupt);
         try objects.cnode.revoke(m.n.cptr(), 64);
-        try objects.free(m.n.cptr());
         // Without an IOMMU it has the addresses until it was reset.
         try stopped;
         try m.pool.unshare(m.sharedPages());
         try m.pool.free(m.buffer);
+        try m.process.deinit();
     }
 
     /// What the first driver had the keyboard write into our page.
@@ -451,7 +450,7 @@ fn typing(h: *Host, all: []Machine, sum: *Summary) !void {
     });
     try client.give(&h.spawner, h.keys.any(), msgs.slot_keys, t.seL4_CanRead, 0);
     try client.start();
-    defer client.stop() catch |e| fail("the client: error.{s}", .{@errorName(e)});
+    defer client.deinit() catch |e| fail("the client: error.{s}", .{@errorName(e)});
     while (true) {
         const m = h.hear();
         if (m.badge != badge_client) {

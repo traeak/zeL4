@@ -27,6 +27,8 @@ const t = sel4.types;
 const Word = caps.Word;
 
 pub const panic = rt.panic;
+/// Calls go deep here, and have much on the stack; past its end is a fault (user/rt).
+pub const rt_stack_size: usize = 1024 * 1024;
 const print = rt.print;
 
 comptime {
@@ -145,7 +147,7 @@ const Card = struct {
         var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
         c.process = try .create(&spawner, .{ .image = driver_image, .endpoint = c.ep, .badge = 1, .fault_badge = 2, .priority = 100 });
         try c.process.mapDevice(dev, c.registers, e1000e.registers_len, msgs.registers);
-        c.notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        c.notification = .from(try c.process.make(t.seL4_NotificationObject, 0));
         c.interrupt = try irqs.msi(f.address, irq.thisCore(), c.notification, 1);
         try c.process.give(&spawner, c.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         try c.process.start();
@@ -177,10 +179,10 @@ const Card = struct {
         try Bus.stop(config, c.function, .{ c.msix, c.table });
         try irqs.release(c.interrupt);
         try objects.cnode.revoke(c.notification.cptr(), 64);
-        try objects.free(c.notification.cptr());
         try dev.pieces.giveBack(c.registers, e1000e.registers_len);
         try pool.unshare(&c.shared);
         try pool.free(c.memory);
+        try c.process.deinit();
         if (c.space) |*s| try s.deinit();
     }
 };

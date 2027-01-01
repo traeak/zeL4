@@ -9,6 +9,8 @@ pub const label_count = 0x101;
 pub const label_add = 0x102;
 pub const label_target = 0x103;
 pub const label_probe = 0x104;
+/// Word: the page below its stack.
+pub const label_guard = 0x105;
 
 pub const data_value: u64 = 0x5eed_0000_da7a_0001;
 pub const tls_value: u64 = 0x5eed_0000_7105_0002;

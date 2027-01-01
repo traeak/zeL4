@@ -17,9 +17,11 @@
 // Single-threaded: one thread allocates. Other threads ask it (by IPC)
 // or get their own allocators over separate untypeds, slots and windows.
 //
-// Memory given back is not returned to its untyped: the kernel reuses an
-// untyped's memory only after it is revoked. Freed frames are kept and
-// reused by Heap; freed objects' slots are reused.
+// Memory of a single object given back is not returned to its untyped: the
+// kernel reuses an untyped's memory only after it is revoked. Freed frames are
+// kept and reused by Heap; freed objects' slots are reused. What comes and goes
+// as a whole, such as a process, has a Block: an untyped of its own, which
+// is revoked at the end and then used again.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -74,6 +76,11 @@ pub const Objects = struct {
     untypeds: []Entry,
     /// How many objects have been retyped.
     made: usize = 0,
+    /// Untypeds that were given back, with nothing in them.
+    spare: [32]Spare = undefined,
+    spares: usize = 0,
+
+    const Spare = struct { slot: Word, bits: u6 };
 
     pub const Entry = struct { cap: caps.Untyped, ut: Untyped };
 
@@ -100,11 +107,92 @@ pub const Objects = struct {
         try self.cnode.delete(slot, 64);
         self.slots.free(slot);
     }
+
+    /// An untyped of 2^bits bytes with nothing in it, for giveMemory later:
+    /// one of that size that was given back, or a new one.
+    pub fn takeMemory(self: *Objects, bits: u6) Error!Word {
+        for (self.spare[0..self.spares]) |*s| if (s.bits == bits) {
+            const slot = s.slot;
+            self.spares -= 1;
+            s.* = self.spare[self.spares];
+            return slot;
+        };
+        return self.alloc(t.seL4_UntypedObject, bits);
+    }
+
+    /// Delete all that was made from an untyped of takeMemory's, and keep it for
+    /// the next one. The slots of what was in it are empty then; they are the
+    /// caller's to free.
+    pub fn giveMemory(self: *Objects, slot: Word, bits: u6) Error!void {
+        try self.cnode.revoke(slot, 64);
+        // No room to remember it: its memory is lost, as a single object's is.
+        if (self.spares == self.spare.len) return self.free(slot);
+        self.spare[self.spares] = .{ .slot = slot, .bits = bits };
+        self.spares += 1;
+    }
+
+    /// Bytes that can't be had any more, but for those given back.
+    pub fn used(self: *const Objects) u64 {
+        var n: u64 = 0;
+        for (self.untypeds) |e| n += e.ut.watermark;
+        for (self.spare[0..self.spares]) |s| n -= @as(u64, 1) << s.bits;
+        return n;
+    }
+};
+
+/// Memory for objects that all end together, and the slots of their caps.
+pub const Block = struct {
+    /// The untyped they are made from.
+    slot: Word,
+    ut: Untyped,
+    /// Their slots, counted from the first one that Objects has.
+    slots: std.StaticBitSet(4096) = .empty,
+
+    /// Memory of 2^bits bytes for it, with nothing in it.
+    pub fn init(b: *Block, objects: *Objects, bits: u6) Error!void {
+        b.slot = try objects.takeMemory(bits);
+        // Where it is does not matter to anyone.
+        b.ut = .{ .paddr = 0, .size_bits = bits };
+        b.slots = .empty;
+    }
+
+    /// As Objects.alloc, but out of this memory.
+    pub fn alloc(b: *Block, objects: *Objects, obj_type: Word, size_bits: Word) Error!Word {
+        const bits = objectBits(obj_type, size_bits) orelse return error.InvalidArgument;
+        const at = b.ut.place(bits, 1) orelse return error.OutOfUntyped;
+        const slot = objects.slots.alloc() orelse return error.OutOfSlots;
+        errdefer objects.slots.free(slot);
+        const i = slot - objects.slots.start;
+        if (b.slots.capacity() <= i) return error.OutOfSlots;
+        try caps.Untyped.from(b.slot).retype(obj_type, size_bits, objects.cnode, 0, 0, slot, 1);
+        b.ut.commit(at, bits, 1);
+        b.slots.set(cast(usize, i));
+        objects.made += 1;
+        return slot;
+    }
+
+    /// As Objects.free. The memory can be used again when all of it is.
+    pub fn free(b: *Block, objects: *Objects, slot: Word) Error!void {
+        try objects.free(slot);
+        b.slots.unset(cast(usize, slot - objects.slots.start));
+    }
+
+    /// Delete all objects in it, whoever has caps of them, and give the memory
+    /// and the slots back. After an error it is as it was, or has less in it, and this
+    /// can be tried again.
+    pub fn deinit(b: *Block, objects: *Objects) Error!void {
+        try objects.giveMemory(b.slot, b.ut.size_bits);
+        var it = b.slots.iterator(.{});
+        while (it.next()) |i| objects.slots.free(objects.slots.start + i);
+        b.* = undefined;
+    }
 };
 
 pub const VSpace = struct {
     root: caps.X64_PML4,
     objects: *Objects,
+    /// What the paging structures are made from, if not from `objects`.
+    block: ?Block = null,
     /// Paging structures made, by kind.
     pdpts: usize = 0,
     pds: usize = 0,
@@ -124,21 +212,31 @@ pub const VSpace = struct {
         }
     }
 
+    /// An object that ends with this address space if it has memory of its own.
+    pub fn make(self: *VSpace, obj_type: Word, size_bits: Word) Error!Word {
+        return if (self.block) |*b| b.alloc(self.objects, obj_type, size_bits) else self.objects.alloc(obj_type, size_bits);
+    }
+
+    /// Delete one of make's before that.
+    pub fn free(self: *VSpace, slot: Word) Error!void {
+        return if (self.block) |*b| b.free(self.objects, slot) else self.objects.free(slot);
+    }
+
     fn makeLevel(self: *VSpace, level: Word, vaddr: Word) Error!void {
         const attr = t.seL4_X86_Default_VMAttributes;
         switch (level) {
             t.SEL4_MAPPING_LOOKUP_NO_PDPT => {
-                const s = try self.objects.alloc(t.seL4_X86_PDPTObject, 0);
+                const s = try self.make(t.seL4_X86_PDPTObject, 0);
                 caps.X86_PDPT.from(s).map(self.root, vaddr, attr) catch |e| return self.drop(s, e);
                 self.pdpts += 1;
             },
             t.SEL4_MAPPING_LOOKUP_NO_PD => {
-                const s = try self.objects.alloc(t.seL4_X86_PageDirectoryObject, 0);
+                const s = try self.make(t.seL4_X86_PageDirectoryObject, 0);
                 caps.X86_PageDirectory.from(s).map(self.root.any(), vaddr, attr) catch |e| return self.drop(s, e);
                 self.pds += 1;
             },
             t.SEL4_MAPPING_LOOKUP_NO_PT => {
-                const s = try self.objects.alloc(t.seL4_X86_PageTableObject, 0);
+                const s = try self.make(t.seL4_X86_PageTableObject, 0);
                 caps.X86_PageTable.from(s).map(self.root.any(), vaddr, attr) catch |e| return self.drop(s, e);
                 self.pts += 1;
             },
@@ -149,7 +247,7 @@ pub const VSpace = struct {
     /// A paging structure that could not be mapped: delete its cap and
     /// free the slot (its memory stays used until the untyped is revoked).
     fn drop(self: *VSpace, slot: Word, err: Error) Error {
-        self.objects.free(slot) catch {};
+        self.free(slot) catch {};
         return err;
     }
 };

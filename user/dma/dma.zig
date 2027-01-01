@@ -59,6 +59,7 @@ pub const Buffer = struct {
 pub const Pool = struct {
     vspace: *mem.VSpace,
     untyped: caps.Untyped,
+    size_bits: u6,
     range: pages.Range,
     /// The frames' caps, a page each.
     frames: []Word,
@@ -76,7 +77,8 @@ pub const Pool = struct {
         if (frames.len < count or bits.len * 64 < count or vaddr & (page - 1) != 0) return error.InvalidArgument;
         var p: Pool = .{
             .vspace = vspace,
-            .untyped = .from(try vspace.objects.alloc(t.seL4_UntypedObject, size_bits)),
+            .untyped = .from(try vspace.objects.takeMemory(size_bits)),
+            .size_bits = size_bits,
             .range = undefined,
             .frames = frames[0..count],
             .vaddr = vaddr,
@@ -88,13 +90,13 @@ pub const Pool = struct {
         return p;
     }
 
-    /// Give the frames and their slots back. Their memory stays used
-    /// (mem.Objects), and no device may use it any more.
+    /// Give the memory and the slots back. No device may use it any more: it may
+    /// be anyone's next.
     pub fn deinit(p: *Pool) void {
         const objects = p.vspace.objects;
-        objects.cnode.revoke(p.untyped.cptr(), 64) catch {};
+        // If this fails, what is left is lost, and stays in its slots.
+        objects.giveMemory(p.untyped.cptr(), p.size_bits) catch return;
         for (p.frames[0..p.made]) |f| objects.slots.free(f);
-        objects.free(p.untyped.cptr()) catch {};
     }
 
     /// Have the first n pages made and mapped. If that fails, it goes on from

@@ -35,6 +35,8 @@ const t = sel4.types;
 const Word = caps.Word;
 
 pub const panic = rt.panic;
+/// Calls go deep here, and have much on the stack; past its end is a fault (user/rt).
+pub const rt_stack_size: usize = 1024 * 1024;
 const print = rt.print;
 
 comptime {
@@ -542,7 +544,7 @@ const Host = struct {
         try h.pool.share(d.memory, &p.vspace, msgs.memory, d.memory_pages[0..pagesFor(h.target.queue_bytes)]);
         try h.pool.share(h.data, &p.vspace, msgs.data, &d.data_pages);
 
-        d.notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        d.notification = .from(try p.make(t.seL4_NotificationObject, 0));
         d.interrupt = try h.irqs.msi(f.address, irq.thisCore(), d.notification, 1);
         try p.give(&spawner, d.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         try p.give(&spawner, h.service.any(), msgs.slot_service, t.seL4_CanRead, 0);
@@ -583,12 +585,13 @@ const Host = struct {
         try h.irqs.release(d.interrupt);
         const objects = h.vspace.objects;
         try objects.cnode.revoke(d.notification.cptr(), 64);
-        try objects.free(d.notification.cptr());
+        try d.process.vspace.free(d.notification.cptr());
         for (h.target.parts[0..h.target.n_parts]) |r| try h.dev.pieces.giveBack(r.paddr, r.len);
         try h.pool.unshare(d.memory_pages[0..pagesFor(h.target.queue_bytes)]);
         try h.pool.unshare(&d.data_pages);
         if (!try h.pool.takeBack(&.{d.memory}, true)) return error.NotFree;
         d.slots -= before - h.held(&d.process);
+        try d.process.deinit();
     }
 };
 
@@ -715,7 +718,7 @@ fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, target: *cons
     expectStatus("a flush", caps.getMR(0), .ok);
     caps.reply(caps.message(0, 0, 0));
     try hear(h.ep, badge_client, rt.process.exit_label);
-    try client.stop();
+    try client.deinit();
     try h.stop(&two);
     expectEq("the second driver stopped: slots with what it had", two.slots, 0);
     expectEq("  pages of its own still in use", pool.range.used - pagesFor(msgs.data_len) - 1, 0);

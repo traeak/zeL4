@@ -44,9 +44,15 @@ extern const __tdata_start: u8;
 extern const __tdata_end: u8;
 extern const __tbss_end: u8;
 extern const __tls_align: u8;
+extern const __stack_guard: u8;
 
 pub fn imageStart() usize {
     return @intFromPtr(&__image_start);
+}
+
+/// The page below the initial thread's stack (user.ld), where nothing is mapped.
+pub fn stackGuard() usize {
+    return @intFromPtr(&__stack_guard);
 }
 
 // ---- thread-local storage ----
@@ -177,9 +183,9 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
 // ---- entry ----
 
 /// The initial thread's stack: 64 KiB, or `rt_stack_size` if the root
-/// source file declares it.
+/// source file declares it. Running over its end is a fault (stackGuard).
 const stack_size: usize = if (@hasDecl(root, "rt_stack_size")) root.rt_stack_size else 64 * 1024;
-export var zel4_rt_initial_stack: [stack_size]u8 align(16) = undefined;
+export var zel4_rt_initial_stack: [stack_size]u8 align(4096) linksection(".sbss.stack") = undefined;
 var initial_tls: [4096]u8 align(64) = undefined;
 
 export fn _start() callconv(.naked) noreturn {
@@ -210,6 +216,8 @@ fn start(a0: usize, a1: usize) callconv(.c) noreturn {
     } else {
         const bi: *const t.seL4_BootInfo = @ptrFromInt(a0);
         sys.seL4_SetIPCBuffer(bi.ipcBuffer);
+        // The kernel maps all of the image, from its first page to its last.
+        if (client.seL4_X86_Page_Unmap(imageFrameCap(bi, stackGuard())) != t.seL4_NoError) @panic("rt: the page below the stack");
         root.main(bi);
         sys.seL4_DebugHalt();
         while (true) {}

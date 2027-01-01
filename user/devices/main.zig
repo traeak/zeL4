@@ -60,6 +60,8 @@ const t = sel4.types;
 const Word = caps.Word;
 
 pub const panic = rt.panic;
+/// Calls go deep here, and have much on the stack; past its end is a fault (user/rt).
+pub const rt_stack_size: usize = 1024 * 1024;
 
 const page_lines = 40;
 var lines: usize = 0;
@@ -292,7 +294,7 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
     var io_bits: [2]u64 = undefined;
     var io_frames: [128]Word = undefined;
     var io_tables: [8]Word = undefined;
-    const before = slots.used - vspace.pdpts - vspace.pds - vspace.pts;
+    const before = ownSlots(vspace);
     var space: ?dma.Space = if (iommu) |x| try .init(x, edu.function.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
     const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = if (space) |*s| s else null };
     var bits: [1]u64 = undefined;
@@ -313,10 +315,10 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
     }
     for (a.cpu, 0..) |*x, i| x.* = byteAt(i);
 
-    const unmapped = slots.used - vspace.pdpts - vspace.pds - vspace.pts;
+    const unmapped = ownSlots(vspace);
     const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
     // They stay mapped.
-    const regs_slots = slots.used - vspace.pdpts - vspace.pds - vspace.pts - unmapped;
+    const regs_slots = ownSlots(vspace) - unmapped;
     _ = if (space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
     const at = 0x880;
     eduTransfer(regs, .to_device, a.device + at, edu_buffer_len);
@@ -359,6 +361,8 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
         for (0..63) |_| _ = few.alloc();
         var tight = vspace.objects.*;
         tight.slots = &few;
+        // Memory kept there has its slots elsewhere.
+        tight.spares = 0;
         var tight_vspace = vspace.*;
         tight_vspace.objects = &tight;
         // Beside the pool, where the paging structures are there.
@@ -366,7 +370,7 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
         var small_bits: [1]u64 = undefined;
         var small_frames: [4]Word = undefined;
         expectErr("a pool with one slot", dma.Pool.init(&tight_vspace, 14, beside, &small_bits, &small_frames), error.OutOfSlots);
-        expectEq("  slots it left used", few.used, 63);
+        expectEq("  slots it left used", few.used - tight.spares, 63);
         few.free(few_slots);
         few.free(few_slots + 1);
         var small: dma.Pool = try .init(&tight_vspace, 14, beside, &small_bits, &small_frames);
@@ -376,7 +380,7 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
         two.cpu[dma.page] = 1;
         expectEq("  two pages", two.cpu.len, 2 * dma.page);
         small.deinit();
-        expectEq("  slots once it is gone", few.used, 61);
+        expectEq("  slots once it is gone", few.used - tight.spares, 61);
     }
     try pool.free(again);
     try pool.free(c);
@@ -385,7 +389,7 @@ fn dmaMemory(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, edu: Edu, iom
     expectEq("pages in use at the end", pool.range.used, 0);
     if (space) |*s| try s.deinit();
     pool.deinit();
-    expectEq("slots left over", slots.used - vspace.pdpts - vspace.pds - vspace.pts - before - regs_slots, 0);
+    expectEq("slots left over", ownSlots(vspace) - before - regs_slots, 0);
 }
 
 /// What the device can't reach. `a` is a buffer it may only read. The kernel
@@ -702,11 +706,16 @@ fn resetFunction(dev: *mem.Device, config: *Ecam, f: pci.Function, edu: Edu) !vo
     expectEq("edu can't be reset by itself", @intFromBool(try Bus.reset(config, edu.function, Clock{})), 0);
 }
 
-/// Slots in use, but for the paging structures of our address space and a
-/// process's, which stay.
+/// Slots in use, but for what stays: the paging structures of our address space,
+/// and memory that is kept for the next one who wants some.
+fn ownSlots(vspace: *const mem.VSpace) usize {
+    return vspace.objects.slots.used - vspace.objects.spares - vspace.pdpts - vspace.pds - vspace.pts;
+}
+
+/// The same, but for a process's paging structures too.
 fn slotsHeld(vspace: *const mem.VSpace, p: *const proc.Process) usize {
     const v = &p.vspace;
-    return vspace.objects.slots.used - vspace.pdpts - vspace.pds - vspace.pts - v.pdpts - v.pds - v.pts;
+    return ownSlots(vspace) - v.pdpts - v.pds - v.pts;
 }
 
 /// How much of what the child has `edu` copy is in its second buffer.
@@ -952,7 +961,7 @@ fn e1000eProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *ir
     const addr = caps.getMR(t.seL4_VMFault_Addr);
     expectEq("  a fault, writing to the table's page, at", addr, e1000e_msgs.table);
     expectEq("  its fsr (write, not present)", caps.getMR(t.seL4_VMFault_FSR), 6);
-    _ = try p.mapFrame(&spawner, addr, t.seL4_ReadWrite);
+    _ = try p.mapFrame(addr, t.seL4_ReadWrite);
     caps.reply(caps.message(0, 0, 0));
     try next(ep, 1, rt.process.exit_label);
     expectEq("  the child exited, with", caps.getMR(0), 0);

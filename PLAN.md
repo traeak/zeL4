@@ -4617,7 +4617,30 @@ Steps, each with its own commit:
 5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
    at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
 
-*Status: planned.*
+*Status: step 1 done (2027-01-01).*
+
+**Step 1, processes that can be taken back** (`user/mem`, `user/proc`, `user/rt`, `user/user.ld`, `user/dma`):
+
+- **A process is made from one untyped of its own** (`mem.Block`): its CNode, PML4, TCB, frames and paging structures, and what it is given later, such as the notification of its interrupt. Its size is what its image takes and
+  `Config.room` (64 pages if nothing is said), rounded up to a power of two; a process never gets more than that. `Process.deinit` revokes the untyped, whatever the process is doing, and frees the slots.
+- **That memory is used again** (`mem.Objects.takeMemory`, `giveMemory`): the untyped stays in its slot, and the next one who wants that size gets it. So each size that was ever wanted keeps one slot for each block that was in use at the same time. A `dma.Pool`'s
+  memory is used again in the same way.
+- **A start that fails leaves nothing** of the process. The paging structures of the page through which the parent fills frames stay, as before: the next start needs them.
+- **Below each initial stack is a page that is not mapped.** In a process nothing is there; a root task takes the page away when it starts, as the kernel maps all of an image, gaps too. The compiler touches a large frame page by page, so one page is enough.
+- **The page found something at once.** Starting a process took 4 KiB of stack before and 18 KiB in this step's first form (Debug), and `user/gpu`, `user/net` and `user/disk` had used some 50 of their 64 KiB already: they ran over, and stopped with a fault
+  instead of writing into the variables below. They have 1 MiB now, as `user/keyboard` has, and so have `user/devices`, `user/vulkan`, `user/nographicsapi` and `user/amdgpu`, whose deepest calls are not all made in QEMU.
+- **`user/spawn`** has 300 processes one after the other, 60 in each of five states (ended, waiting for an answer, stopped by a fault, never started, and with all of its memory used): no byte and no slot more in use after the last ones than after the
+  first. Starts fail for want of a slot at each slot in turn, until there are enough, with nothing left each time. A fourth child runs over its stack and faults in the page below. All on both kernels.
+- `user/keyboard`, `user/disk`, `user/net`, `user/gpu` and `user/devices` end their processes with `deinit`, and print what they did before (compared with M20's logs, KVM, Debug: all the same but for addresses; refused DMA is as often, in other pages, as memory is used again).
+  `user/keyboard`'s count of its slots is right now.
+- Planted: seven bugs that `user/spawn` catches: memory that is not revoked, not kept for the next, or left by a failed start; all slots, or one, not freed; a slot freed twice (only after a check was added for it); no gap below the stack.
+  An eighth, a root task that leaves the page below its stack mapped, no step catches; by hand, one that writes there stops with a fault, and without the page taken away nothing notices.
+- `test-venus` and `test-nographicsapi` pass, with one Vulkan driver of the host's chosen (`VK_DRIVER_FILES`, RADV): this machine has two for its one card now, AMD's too, and `tools/gpu-check`, which wants each card once, fails with both.
+- Limits: single objects from `mem.Objects` (endpoints, I/O page tables) are still lost when they are deleted; of more than 32 blocks given back at once, the rest are lost; the functions of compiler_rt that divide integers of more than 128 bits have 16 KiB of stack that they do not
+  touch page by page, and could jump over the page (nothing of ours calls them).
+- **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe. Three of its 20 groups (emulator, Debug: GRUB, IOMMU and SMP) were run a second time, in full: they had started `tools/ref/build.sh` in `.ref/build` at the same moment, and CMake
+  failed in all three, as its temporary file was gone. No check of zeL4's had failed. Groups of steps that run side by side need the reference kernels built before.
+- Not tested: a start that fails for another reason than a slot or an image that is refused (memory, the ASID pool, the kernel); `user/amdgpu` with the page below its stack on the machine.
 
 Decisions, as proposed (approved 2027-01-01):
 

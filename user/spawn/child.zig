@@ -9,6 +9,9 @@
 //   2  reports the same, then writes to its own code (read-only: a fault
 //      its parent ends)
 //   3  panics (rt: a ud2, a fault its parent ends)
+//   4  says which page is below its stack, and calls itself until it is there
+//   5  returns
+//   6  writes to an address nothing maps
 // It prints nothing itself but the panic: its parent prints what it
 // reports, while the child waits for the reply.
 
@@ -62,6 +65,15 @@ fn report() void {
     _ = call(msgs.label_count, &.{counter});
 }
 
+/// As deep as the stack is, and deeper: each has a few words there.
+fn deeper(n: Word) Word {
+    var x: [4]Word = undefined;
+    const p: *volatile [4]Word = &x;
+    p[n & 3] = n;
+    if (n == 0) return 0;
+    return @call(.never_inline, deeper, .{n + 1}) +% p[n & 3];
+}
+
 pub fn main(arg: Word) void {
     switch (arg) {
         1 => {
@@ -83,6 +95,11 @@ pub fn main(arg: Word) void {
             _ = call(msgs.label_probe, &.{ 0, 0 });
         },
         3 => @panic("on purpose"),
+        4 => {
+            _ = call(msgs.label_guard, &.{rt.stackGuard()});
+            _ = call(msgs.label_probe, &.{ deeper(1), 0 });
+        },
+        6 => @as(*volatile Word, @ptrFromInt(msgs.demand_addr)).* = 1,
         else => {},
     }
 }

@@ -129,6 +129,11 @@ demand.
   produce the same bytes (`%p` is `0x` plus minimal hex, or `0`).
 - **Inline asm:** never use the `"m"` constraint (it passes a pointer's
   address); use registers. Multiple outputs work in 0.17.
+- **Stacks** in `user/`: an initial thread has 64 KiB, or the `rt_stack_size` its root
+  source file declares; below is a page that is not mapped, so running over is a
+  fault. A root task that drives devices wants 1 MiB.
+- **Processes** (`user/proc`) end with `Process.deinit`, which gives back their memory
+  and slots; what should end with one is made with `Process.make`.
 - **Globals** that upstream leaves in zeroed BSS are zero-initialised
   explicitly, not `undefined`.
 - **Generated code** comes from `spec/` through `tools/`; never edit

@@ -22,6 +22,14 @@ pub const most_keyboards = xhci.most_keyboards;
 /// endpoint, to send to.
 pub const slot_interrupt = 8;
 pub const slot_client = 9;
+/// The time service (user/time), if its argument says that it has it.
+pub const slot_time = 10;
+/// What signals its notification: its controller, and the time.
+pub const badge_interrupt = 1;
+pub const badge_time = 2;
+/// Bits of its argument: its parent prints what it says; it has the time.
+pub const arg_say = 1;
+pub const arg_time = 2;
 /// Where its controller's registers are, those pages that it needs, and its memory.
 pub const registers = 0x2000_0000_0000;
 pub const memory = 0x2000_1000_0000;

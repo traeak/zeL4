@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// The root task of the system (M21; step 2): it starts the services, each a process
+// The root task of the system (M21; step 3): it starts the services, each a process
 // of its own, and the programs that use them, by a table that says what each may
 // reach. It is the only one that prints: what the others say they send here.
 //
 // The services start one after the other, each when the one before is ready, so that
-// the order is the same each time. So far there is one kind, the driver of a USB
-// controller, whose keyboards' keys go to one program. It ends when that does, and
-// takes back all there was. Marker ZEL4-INIT-OK.
+// the order is the same each time: the time service, and then the drivers of USB
+// controllers, whose keyboards' keys go to one program. It ends when the programs
+// have, and takes back all there was, the time last. Marker ZEL4-INIT-OK.
 
 const std = @import("std");
 const sel4 = @import("sel4");
@@ -16,7 +16,9 @@ const pci = @import("pci");
 const proc = @import("proc");
 const host = @import("host");
 const usb = @import("usb");
+const clock = @import("clock");
 const xhci = @import("xhci");
+const slots = @import("slots.zig");
 const Output = @import("output.zig").Output;
 const most_speakers = @import("output.zig").most_speakers;
 const textIn = @import("output.zig").textIn;
@@ -35,56 +37,106 @@ comptime {
 // ---- the table ----
 
 /// An endpoint that outlives the processes at its ends.
-const Door = enum { keys };
+const Door = enum { keys, time };
 
 /// What a process may reach.
 const Reach = struct {
     door: Door,
     slot: Word,
-    /// To send, or to hear. Nobody may pass caps through one.
-    way: enum { in, out },
+    /// To send, or to hear, or to ask and be answered; and the last as a client that
+    /// there is no room for, to see that refused. Nobody may pass caps through one.
+    way: enum { in, out, ask, ask_beyond },
+};
+
+/// How a process is woken when its time has come, if it has any.
+const Waking = union(enum) {
+    none,
+    /// By the notification of its device's interrupt, with this badge.
+    interrupt: Word,
+    /// By one of its own in this slot, and by one that is bound to its thread, with
+    /// that badge.
+    slot: Word,
+    bound: Word,
 };
 
 const Service = struct {
     name: []const u8,
-    /// One for each of these, but no more than `most`.
-    class: u24,
-    most: usize,
-    /// How such a device is handed over.
-    kind: enum { usb_controller },
+    /// What it has, and how that is handed over: the machine's timer, or a function
+    /// of this class, one service for each, but no more than `most`.
+    device: union(enum) {
+        timer,
+        usb_controller: struct { class: u24, most: usize },
+    },
     image: []const u8,
     priority: Word,
     /// Bytes of memory beyond its image.
     room: usize,
-    reaches: []const Reach,
+    reaches: []const Reach = &.{},
+    woken: Waking = .none,
 };
 
 const Program = struct {
     name: []const u8,
     image: []const u8,
-    priority: Word,
+    /// One process for each, which are started together.
+    priorities: []const Word,
     room: usize,
     reaches: []const Reach,
+    woken: Waking,
+    /// Without it, it is not started.
+    needs_keyboard: bool = false,
 };
 
-const services = [_]Service{.{
-    .name = "keyboard",
-    .class = xhci.class,
-    .most = usb.msgs.most_drivers,
-    .kind = .usb_controller,
-    .image = @embedFile("keyboard_driver_elf"),
-    // While a key is down it lets those with its priority run, and no others.
-    .priority = 100,
-    .room = 256 * 1024,
-    .reaches = &.{.{ .door = .keys, .slot = usb.msgs.slot_client, .way = .out }},
-}};
+const services = [_]Service{
+    .{
+        .name = "time",
+        .device = .timer,
+        .image = @embedFile("time_service_elf"),
+        // Above all whom it wakes.
+        .priority = 110,
+        .room = 64 * 1024,
+        .reaches = &.{.{ .door = .time, .slot = clock.msgs.slot_asked, .way = .in }},
+    },
+    .{
+        .name = "keyboard",
+        .device = .{ .usb_controller = .{ .class = xhci.class, .most = usb.msgs.most_drivers } },
+        .image = @embedFile("keyboard_driver_elf"),
+        .priority = 100,
+        .room = 256 * 1024,
+        .reaches = &.{
+            .{ .door = .keys, .slot = usb.msgs.slot_client, .way = .out },
+            .{ .door = .time, .slot = usb.msgs.slot_time, .way = .ask },
+        },
+        .woken = .{ .interrupt = usb.msgs.badge_time },
+    },
+};
 
-const program: Program = .{
-    .name = "lines",
-    .image = @embedFile("init_lines_elf"),
-    .priority = 100,
-    .room = 64 * 1024,
-    .reaches = &.{.{ .door = .keys, .slot = usb.msgs.slot_keys, .way = .in }},
+const programs = [_]Program{
+    .{
+        .name = "sleepers",
+        .image = @embedFile("init_sleepers_elf"),
+        // The first to wake has the highest, and the spare one the least of all.
+        .priorities = &.{ 92, 90, 93, 91, 1 },
+        .room = 64 * 1024,
+        .reaches = &.{
+            .{ .door = .time, .slot = slots.time, .way = .ask },
+            .{ .door = .time, .slot = slots.beyond, .way = .ask_beyond },
+        },
+        .woken = .{ .slot = slots.woken },
+    },
+    .{
+        .name = "lines",
+        .image = @embedFile("init_lines_elf"),
+        // Below the drivers': it sees whether they sleep while a key is held.
+        .priorities = &.{90},
+        .room = 64 * 1024,
+        .reaches = &.{
+            .{ .door = .keys, .slot = usb.msgs.slot_keys, .way = .in },
+            .{ .door = .time, .slot = slots.time, .way = .ask },
+        },
+        .woken = .{ .bound = slots.badge_woken },
+        .needs_keyboard = true,
+    },
 };
 
 // ---- what there is ----
@@ -101,10 +153,21 @@ var ticks: u64 = 0;
 var screen_room: [64]u8 = undefined;
 var screen: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &screen_room };
 var output: Output = .{ .w = &screen };
-/// Who says what: this one, the services, and the program.
+/// Who says what, and who is which client of the time: this one, that service, the
+/// drivers, and the programs of the moment.
 const me = 0;
-const most_services = most_speakers - 2;
-const the_program = most_speakers - 1;
+const the_time = 1;
+const first_driver = 2;
+const most_drivers = 8;
+const first_program = first_driver + most_drivers;
+const most_programs = most_speakers - first_program;
+comptime {
+    std.debug.assert(most_speakers <= clock.msgs.most_clients);
+}
+
+var time: clock.Clock = undefined;
+/// Slots with what it was given.
+var time_slots: usize = 0;
 
 fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
     rt.print("{s}", .{w.buffer[0..w.end]});
@@ -199,24 +262,28 @@ fn unexpected(m: caps.Received) void {
     fail("{s}{s} 0x{x}: 0x{x} 0x{x} 0x{x}", .{ output.lines[m.badge / 2].name, what, m.info.get_label(), words[0], words[1], words[2] });
 }
 
-/// What the table lets it reach, for the one of this kind with that number.
-fn gives(reaches: []const Reach, number: usize, room: []usb.Give) []const usb.Give {
+/// What the table lets this speaker reach. What a driver sends has its number for a
+/// badge, and 1.
+fn gives(reaches: []const Reach, who: usize, number: usize, room: []usb.Give) []const usb.Give {
     for (reaches, room[0..reaches.len]) |r, *g| g.* = .{
         .slot = r.slot,
         .cap = doors.get(r.door).any(),
         .rights = switch (r.way) {
             .in => t.seL4_CanRead,
             .out => t.seL4_CanWrite,
+            .ask, .ask_beyond => t.seL4_CapRights_new(1, 0, 0, 1),
         },
         .badge = switch (r.way) {
             .in => 0,
             .out => number + 1,
+            .ask => who,
+            .ask_beyond => clock.msgs.most_clients,
         },
     };
     return room[0..reaches.len];
 }
 
-/// A service that was started, and its device.
+/// A driver that was started, and its device.
 const Running = struct {
     name: [32]u8,
     controller: *usb.Controller,
@@ -224,12 +291,19 @@ const Running = struct {
     slots: usize,
 };
 
-var running: [most_services]Running = undefined;
+var running: [most_drivers]Running = undefined;
 var n_running: usize = 0;
 var keyboards: usize = 0;
 
+/// It is not woken any more, and then it is stopped.
+fn stopUsb(c: *usb.Controller, who: usize) !void {
+    try time.forget(who);
+    try c.stop(&machine);
+}
+
 /// One whose driver does not work.
-fn giveUp(c: *usb.Controller) void {
+fn giveUp(c: *usb.Controller, who: usize, met: bool) void {
+    if (met) time.forget(who) catch |e| return fail("error.{s}", .{@errorName(e)});
     // If it can't be stopped, its memory may still be the controller's, and is
     // nobody else's.
     c.stop(&machine) catch |e| return fail("error.{s}", .{@errorName(e)});
@@ -245,7 +319,8 @@ fn startUsb(s: *const Service, who: usize, number: usize, f: pci.Function) !void
     // What that took, the MSI-X table for one, stays.
     const before = machine.held();
     try c.prepare(&machine);
-    errdefer giveUp(c);
+    var met = false;
+    errdefer giveUp(c, who, met);
     var room: [4]usb.Give = undefined;
     try c.start(&machine, .{
         .image = s.image,
@@ -253,11 +328,12 @@ fn startUsb(s: *const Service, who: usize, number: usize, f: pci.Function) !void
         .badge = badgeOf(who),
         .fault_badge = badgeOf(who) + 1,
         .priority = s.priority,
-        // It has us print what it says.
-        .arg = 1,
+        .arg = usb.msgs.arg_say | usb.msgs.arg_time,
         .room = s.room,
-        .gives = gives(s.reaches, number, &room),
+        .gives = gives(s.reaches, who, number, &room),
     });
+    try time.meet(&machine, who, c.n, s.woken.interrupt);
+    met = true;
     const found = try c.run(&machine, &ear, badgeOf(who), .{ .ticks = ticks });
     failures += found.ready.failures;
     keyboards += found.ready.set_up;
@@ -265,65 +341,124 @@ fn startUsb(s: *const Service, who: usize, number: usize, f: pci.Function) !void
     running[n_running].slots = machine.held() - before;
 }
 
-fn startAll() !void {
-    for (&services) |*s| {
-        var number: usize = 0;
-        var walk: host.Bus.Walk = .init(&machine.config);
-        while (try walk.next()) |f| {
-            if (f.class != s.class) continue;
-            if (number == s.most or n_running == running.len) {
-                fail("{s}: one more than there is room for, left alone", .{s.name});
-                break;
-            }
-            const who = 1 + n_running;
-            const r = &running[n_running];
-            const name = try std.fmt.bufPrint(&r.name, "{s} {d}: ", .{ s.name, number });
-            output.name(who, name);
-            const a = f.address;
-            print("{s}{x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}\n", .{ name, a.bus, a.dev, a.func, f.vendor, f.device });
-            // The next one may still do.
-            const started = switch (s.kind) {
-                .usb_controller => startUsb(s, who, number, f),
-            };
-            started catch |e| {
-                fail("{s}error.{s}", .{ name, @errorName(e) });
-                continue;
-            };
-            n_running += 1;
-            number += 1;
-        }
-        print("services for {s}: {d}\n", .{ s.name, number });
-    }
+/// The time service. Without it nothing else starts.
+fn startTime(s: *const Service) !void {
+    output.name(the_time, "time: ");
+    const before = machine.held();
+    try time.start(&machine, .{
+        .image = s.image,
+        .endpoint = ep,
+        .badge = badgeOf(the_time),
+        .fault_badge = badgeOf(the_time) + 1,
+        .priority = s.priority,
+        .room = s.room,
+        .ticks = ticks,
+        .asked = doors.get(s.reaches[0].door),
+    });
+    time_slots = machine.held() - before;
+    try time.run(&ear, badgeOf(the_time));
 }
 
-/// Start a program, and go on until it ends.
+fn startDrivers(s: *const Service) !void {
+    const device = s.device.usb_controller;
+    var number: usize = 0;
+    var walk: host.Bus.Walk = .init(&machine.config);
+    while (try walk.next()) |f| {
+        if (f.class != device.class) continue;
+        if (number == device.most or n_running == running.len) {
+            fail("{s}: one more than there is room for, left alone", .{s.name});
+            break;
+        }
+        const who = first_driver + n_running;
+        const r = &running[n_running];
+        const name = try std.fmt.bufPrint(&r.name, "{s} {d}: ", .{ s.name, number });
+        output.name(who, name);
+        const a = f.address;
+        print("{s}{x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}\n", .{ name, a.bus, a.dev, a.func, f.vendor, f.device });
+        // The next one may still do.
+        startUsb(s, who, number, f) catch |e| {
+            fail("{s}error.{s}", .{ name, @errorName(e) });
+            continue;
+        };
+        n_running += 1;
+        number += 1;
+    }
+    print("services for {s}: {d}\n", .{ s.name, number });
+}
+
+/// The processes of a program, while it runs.
+const Copies = struct {
+    processes: [most_programs]proc.Process = undefined,
+    /// Whether it is there, and whether the time service knows it.
+    here: [most_programs]bool = @splat(false),
+    met: [most_programs]bool = @splat(false),
+
+    fn start(c: *Copies, p: *const Program, i: usize, arg: Word) !void {
+        const who = first_program + i;
+        var spawner = machine.spawner();
+        const x = &c.processes[i];
+        x.* = try .create(&spawner, .{
+            .image = p.image,
+            .endpoint = ep,
+            .badge = badgeOf(who),
+            .fault_badge = badgeOf(who) + 1,
+            .priority = p.priorities[i],
+            .room = p.room,
+            .arg = arg,
+        });
+        c.here[i] = true;
+        var room: [4]usb.Give = undefined;
+        for (gives(p.reaches, who, i, &room)) |g| try x.give(&spawner, g.cap, g.slot, g.rights, g.badge);
+        switch (p.woken) {
+            .none, .interrupt => {},
+            .slot, .bound => |w| {
+                const n: caps.Notification = .from(try x.make(t.seL4_NotificationObject, 0));
+                if (p.woken == .bound) try x.tcb.bindNotification(n.any()) else try x.give(&spawner, n.any(), w, t.seL4_CanRead, 0);
+                try time.meet(&machine, who, n, if (p.woken == .bound) w else 1);
+                c.met[i] = true;
+            },
+        }
+    }
+
+    fn end(c: *Copies, i: usize) !void {
+        const who = first_program + i;
+        output.gone(who) catch {};
+        if (c.met[i]) try time.forget(who);
+        c.met[i] = false;
+        if (c.here[i]) try c.processes[i].deinit();
+        c.here[i] = false;
+    }
+};
+
+var copies: Copies = .{};
+
+/// Start a program, all of its processes, and go on until they have ended.
 fn runProgram(p: *const Program) !void {
-    var spawner = machine.spawner();
-    var process: proc.Process = try .create(&spawner, .{
-        .image = p.image,
-        .endpoint = ep,
-        .badge = badgeOf(the_program),
-        .fault_badge = badgeOf(the_program) + 1,
-        .priority = p.priority,
-        .room = p.room,
-    });
-    defer process.deinit() catch |e| fail("{s}: error.{s}", .{ p.name, @errorName(e) });
-    var room: [4]usb.Give = undefined;
-    for (gives(p.reaches, 0, &room)) |g| try process.give(&spawner, g.cap, g.slot, g.rights, g.badge);
+    const n = p.priorities.len;
+    std.debug.assert(n <= most_programs);
+    defer for (0..n) |i| copies.end(i) catch |e| fail("{s}: error.{s}", .{ p.name, @errorName(e) });
+    // For those who sleep: all do by then, a second from now.
+    const base = try time.time().now() + 1_000_000;
+    for (0..n) |i| try copies.start(p, i, base << 3 | i);
     print("{s} starts\n", .{p.name});
-    try process.start();
-    while (true) {
+    for (copies.processes[0..n]) |*x| try x.start();
+    var left = n;
+    var codes: u64 = 0;
+    while (left != 0) {
         const m = ear.hear();
-        if (m.badge == badgeOf(the_program) and m.info.get_label() == rt.process.exit_label) {
-            const code = caps.getMR(0);
-            output.gone(the_program) catch {};
-            expectEq("it has ended, with", code, 0);
-            return;
+        const who = m.badge / 2;
+        const ours = first_program <= who;
+        if (ours and m.badge % 2 == 0 and m.info.get_label() == rt.process.exit_label) {
+            codes +|= caps.getMR(0);
+            try copies.end(who - first_program);
+            left -= 1;
+            continue;
         }
         unexpected(m);
         // A service that is gone is not replaced yet, and the others go on.
-        if (m.badge / 2 == the_program) return error.ProgramFailed;
+        if (ours) return error.ProgramFailed;
     }
+    expectEq("it has ended, with", codes, 0);
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {
@@ -332,15 +467,27 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     ep = .from(try o.alloc(t.seL4_EndpointObject, 0));
     for (std.enums.values(Door)) |d| doors.set(d, .from(try o.alloc(t.seL4_EndpointObject, 0)));
     print("{s} an IOMMU\n", .{if (machine.iommu() == null) "without" else "with"});
-    try startAll();
-    if (keyboards != 0) {
+    try time.find(&machine);
+    for (&services) |*s| switch (s.device) {
+        .timer => startTime(s) catch |e| {
+            fail("time: error.{s}", .{@errorName(e)});
+            return;
+        },
+        .usb_controller => try startDrivers(s),
+    };
+    for (&programs) |*p| {
+        if (p.needs_keyboard and keyboards == 0) {
+            print("no keyboard: {s} is not started\n", .{p.name});
+            continue;
+        }
         const before = machine.held();
-        runProgram(&program) catch |e| fail("{s}: error.{s}", .{ program.name, @errorName(e) });
+        runProgram(p) catch |e| fail("{s}: error.{s}", .{ p.name, @errorName(e) });
         expectEq("  slots with what it had", machine.held() -% before, 0);
-    } else print("no keyboard: {s} is not started\n", .{program.name});
-    for (running[0..n_running], 1..) |*r, who| {
+    }
+    var all: usize = 0;
+    for (running[0..n_running], first_driver..) |*r, who| {
         const before = machine.held();
-        r.controller.stop(&machine) catch |e| {
+        stopUsb(r.controller, who) catch |e| {
             // Its memory may still be the controller's.
             fail("{s}error.{s}", .{ output.lines[who].name, @errorName(e) });
             continue;
@@ -350,6 +497,15 @@ fn run(bi: *const t.seL4_BootInfo) !void {
         r.controller.finish() catch |e| fail("error.{s}", .{@errorName(e)});
         expectEq("  slots with what it had", r.slots -% (before - machine.held()), 0);
         output.gone(who) catch {};
+        all += 1;
+    }
+    // Last, as the others have it signal them.
+    if (all == n_running) {
+        const before = machine.held();
+        try time.stop(&machine);
+        print("time: stopped\n", .{});
+        expectEq("  slots with what it had", time_slots -% (before - machine.held()), 0);
+        output.gone(the_time) catch {};
     }
     expectEq("registers someone still has", machine.dev.pieces.countTaken(), 0);
     expectEq("vectors", machine.irqs.vectors.taken.count(), 0);

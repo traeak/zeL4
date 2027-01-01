@@ -976,7 +976,7 @@ pub fn build(b: *std.Build) void {
             "-device", "usb-hub,bus=x0.0,port=5",
             "-device", "usb-tablet,bus=x0.0,port=6",
         };
-        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "caps I have: 6", "> Hellx\r\n> Hello, ", "lines: 2" };
+        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 7", "> Hellx\r\n> Hello, ", "lines: 2" };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -2822,7 +2822,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig", "user/time/alarms.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
@@ -3243,6 +3243,7 @@ fn configure(
             .{ .name = "sel4", .module = libsel4.sel4 },
             .{ .name = "mem", .module = mem_module },
             .{ .name = "pci", .module = pci_module },
+            .{ .name = "acpi", .module = devices_task.root_module.import_table.get("acpi").? },
         },
     }));
     devices_task.root_module.addImport("dma", b.createModule(.{
@@ -3363,6 +3364,9 @@ fn configure(
         o.addOption(bool, "paged", paged);
         task.root_module.addOptions("options", o);
     }
+    // The time service (M21 step 3): what its clients know of it.
+    const time_module = b.createModule(.{ .root_source_file = b.path("user/time/protocol.zig") });
+    time_module.addImport("sel4", libsel4.sel4);
     // A controller's driver in a process, and who gets the keys.
     for ([_][]const u8{ "driver", "client" }) |name| {
         const child = userImage(b, b.fmt("keyboard-{s}{s}", .{ name, suffix }), b.fmt("user/keyboard/{s}.zig", .{name}), user_target, optimize);
@@ -3370,8 +3374,14 @@ fn configure(
         child.root_module.addImport("sel4", libsel4.sel4);
         child.root_module.addImport("rt", rt_module);
         child.root_module.addImport("xhci", xhci_module);
+        child.root_module.addImport("time", time_module);
         for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }) |task| task.root_module.addAnonymousImport(b.fmt("keyboard_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
     }
+    // The time service itself (M21 step 3).
+    const time_service = userImage(b, b.fmt("time-service{s}", .{suffix}), "user/time/service.zig", user_target, optimize);
+    time_service.root_module.strip = true;
+    time_service.root_module.addImport("sel4", libsel4.sel4);
+    time_service.root_module.addImport("rt", rt_module);
     // init: M21, the services and the programs that use them.
     const init_task = userImage(b, b.fmt("init-roottask{s}", .{suffix}), "user/init/main.zig", user_target, optimize);
     {
@@ -3387,14 +3397,23 @@ fn configure(
         }
         init_task.root_module.addImport("usb", usb_module);
         init_task.root_module.addAnonymousImport("keyboard_driver_elf", .{ .root_source_file = keyboard_task.root_module.import_table.get("keyboard_driver_elf").?.root_source_file.? });
-        const lines = userImage(b, b.fmt("init-lines{s}", .{suffix}), "user/init/lines.zig", user_target, optimize);
-        lines.root_module.strip = true;
-        lines.root_module.addImport("sel4", libsel4.sel4);
-        lines.root_module.addImport("rt", rt_module);
+        const clock_module = b.createModule(.{ .root_source_file = b.path("user/time/clock.zig") });
+        for ([_][]const u8{ "sel4", "acpi", "irq", "proc" }) |name| clock_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        clock_module.addImport("host", host_module);
+        clock_module.addImport("time", time_module);
         const line_module = b.createModule(.{ .root_source_file = b.path("user/keyboard/line.zig") });
         line_module.addImport("xhci", xhci_module);
-        lines.root_module.addImport("line", line_module);
-        init_task.root_module.addAnonymousImport("init_lines_elf", .{ .root_source_file = lines.getEmittedBin() });
+        init_task.root_module.addImport("clock", clock_module);
+        init_task.root_module.addAnonymousImport("time_service_elf", .{ .root_source_file = time_service.getEmittedBin() });
+        for ([_][]const u8{ "lines", "sleepers" }) |name| {
+            const program = userImage(b, b.fmt("init-{s}{s}", .{ name, suffix }), b.fmt("user/init/{s}.zig", .{name}), user_target, optimize);
+            program.root_module.strip = true;
+            program.root_module.addImport("sel4", libsel4.sel4);
+            program.root_module.addImport("rt", rt_module);
+            program.root_module.addImport("time", time_module);
+            program.root_module.addImport("line", line_module);
+            init_task.root_module.addAnonymousImport(b.fmt("init_{s}_elf", .{name}), .{ .root_source_file = program.getEmittedBin() });
+        }
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);

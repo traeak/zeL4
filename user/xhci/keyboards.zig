@@ -146,6 +146,15 @@ pub fn Keyboards(comptime Controller: type) type {
             return null;
         }
 
+        /// When the first of them is to be told again, or null: none is held.
+        pub fn repeatAt(s: *const Self) ?u64 {
+            var first: ?u64 = null;
+            for (s.list[0..s.len]) |*k| if (k.keys.repeatAt()) |at| if (first == null or at < first.?) {
+                first = at;
+            };
+            return first;
+        }
+
         pub fn anyDown(s: *const Self) bool {
             for (s.list[0..s.len]) |*k| if (k.keys.anyDown()) return true;
             return false;

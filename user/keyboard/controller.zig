@@ -208,7 +208,7 @@ pub const Controller = struct {
         m.buffer = try m.pool.alloc(m.about.bytes(), m.to(), .both);
         try m.pool.share(m.buffer, &p.vspace, msgs.memory, m.sharedPages());
         m.n = .from(try p.make(t.seL4_NotificationObject, 0));
-        m.interrupt = try h.irqs.msi(m.f.address, irq.thisCore(), m.n, 1);
+        m.interrupt = try h.irqs.msi(m.f.address, irq.thisCore(), m.n, msgs.badge_interrupt);
         try p.give(&spawner, m.n.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         for (d.gives) |g| try p.give(&spawner, g.cap, g.slot, g.rights, g.badge);
         if (m.msix) |x| {

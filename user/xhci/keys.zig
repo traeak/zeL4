@@ -165,6 +165,11 @@ pub const Keys = struct {
         return k.change(h.key, .again, k.before[0]);
     }
 
+    /// When that is, or null: none is held.
+    pub fn repeatAt(k: *const Keys) ?u64 {
+        return if (k.held) |h| h.at_ms else null;
+    }
+
     pub fn anyDown(k: *const Keys) bool {
         return k.before[0] != 0 or !std.mem.allEqual(u8, k.before[2..], 0);
     }
@@ -304,9 +309,12 @@ test "caps lock" {
 test "repetition" {
     var k: Keys = .{};
     try testing.expectEqual(null, k.repeat(0));
+    try testing.expectEqual(null, k.repeatAt());
     try says(&k, .{ 0, 0, 4, 0, 0, 0, 0, 0 }, 1000, "+04a");
     try testing.expectEqual(null, k.repeat(1499));
+    try testing.expectEqual(1500, k.repeatAt().?);
     try testing.expectEqual('a', k.repeat(1500).?.char());
+    try testing.expectEqual(1533, k.repeatAt().?);
     try testing.expectEqual(null, k.repeat(1532));
     // With shift from now on, which begins nothing anew.
     try says(&k, .{ 2, 0, 4, 0, 0, 0, 0, 0 }, 1532, "+e1");

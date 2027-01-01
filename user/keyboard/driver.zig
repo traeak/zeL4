@@ -6,15 +6,17 @@
 // of any memory, and can't let the controller be a bus master. The controller
 // was reset when it starts.
 //
-// It sleeps until the controller interrupts. Only while a key is down it looks
-// at the time too, as that is to be told again, and lets others run in between:
-// it has to have its client's priority for that.
+// It sleeps until the controller interrupts, or, while a key is held, until that is to
+// be told again, which the time service (user/time) says. Without that (user/keyboard)
+// it looks at the time as long as a key is down, and lets others run in between: it
+// has to have its client's priority for that.
 
 const sel4 = @import("sel4");
 const rt = @import("rt");
 const xhci = @import("xhci");
 const msgs = @import("protocol.zig");
 const common = @import("common.zig");
+const Time = @import("time").Time;
 const caps = sel4.caps;
 const Word = caps.Word;
 const usb = xhci.usb;
@@ -32,6 +34,7 @@ comptime {
 const parent: caps.Endpoint = .from(rt.process.slot_parent);
 const interrupt: caps.Notification = .from(msgs.slot_interrupt);
 const client: caps.Endpoint = .from(msgs.slot_client);
+var time: ?Time = null;
 
 const Controller = xhci.Controller(common.Registers);
 const Device = xhci.Device(Controller);
@@ -151,7 +154,11 @@ fn listen() !noreturn {
     while (true) {
         while (try c.next()) |e| try event(e);
         for (keyboards.all(), 0..) |*k, i| if (k.keys.repeat(common.now())) |again| tell(i, again);
-        if (!keyboards.anyDown()) {
+        if (time) |x| {
+            // One that is not needed any more, as the key went up, does no harm.
+            if (keyboards.repeatAt()) |at| try x.wakeIn((at -| common.now()) * 1000);
+            if (interrupt.wait() & msgs.badge_interrupt == 0) continue;
+        } else if (!keyboards.anyDown()) {
             _ = interrupt.wait();
         } else if (interrupt.poll() == 0) {
             caps.yield();
@@ -180,9 +187,10 @@ fn event(e: xhci.Trb) !void {
     }
 }
 
-/// The argument: 0, or 1 to have its parent print what it says.
+/// The argument: msgs.arg_say and msgs.arg_time.
 pub fn main(arg: Word) void {
-    if (arg & 1 != 0) rt.sayTo(rt.process.slot_parent);
+    if (arg & msgs.arg_say != 0) rt.sayTo(rt.process.slot_parent);
+    if (arg & msgs.arg_time != 0) time = .{ .ep = .from(msgs.slot_time) };
     _ = parent.call(caps.message(msgs.label_start, 0, 0));
     const s = common.get(msgs.Start, 0);
     common.ticks = s.ticks;

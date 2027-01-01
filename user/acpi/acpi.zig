@@ -263,6 +263,42 @@ pub const Madt = struct {
     pub fn iterator(m: Madt) Iterator {
         return .{ .rest = m.entries };
     }
+
+    /// Where an interrupt arrives: the I/O APIC by its place in the table, which is
+    /// how the kernel counts them, and its pin.
+    pub const Pin = struct { io_apic: u8, pin: u8, level: bool = false, low: bool = false };
+
+    /// An ISA interrupt's pin, or null: no I/O APIC has it. Without an override it
+    /// has the global number it has on the bus, on an edge, and active high.
+    pub fn isa(m: Madt, source: u8) Error!?Pin {
+        var gsi: u32 = source;
+        var pin: Pin = .{ .io_apic = 0, .pin = 0 };
+        var it = m.iterator();
+        while (try it.next()) |e| switch (e) {
+            .isa_override => |o| if (o.source == source) {
+                gsi = o.gsi;
+                // 0 is as the bus has it, and 1 what ISA has.
+                pin.low = o.flags & 3 == 3;
+                pin.level = o.flags >> 2 & 3 == 3;
+            },
+            else => {},
+        };
+        var best: ?u32 = null;
+        var n: u8 = 0;
+        it = m.iterator();
+        while (try it.next()) |e| switch (e) {
+            .io_apic => |a| {
+                if (a.gsi_base <= gsi and gsi - a.gsi_base < 24 and (best == null or best.? < a.gsi_base)) {
+                    best = a.gsi_base;
+                    pin.io_apic = n;
+                    pin.pin = @intCast(gsi - a.gsi_base);
+                }
+                n += 1;
+            },
+            else => {},
+        };
+        return if (best == null) null else pin;
+    }
 };
 
 // ---- host tests ----
@@ -293,6 +329,23 @@ const qemu_mcfg = hex(
     "4d4346473c000000018c424f4348532042585043202020200100000042585043" ++
         "010000000000000000000000000000b000000000000000ff00000000",
 );
+
+test "the pin of an ISA interrupt" {
+    const m: Madt = try .parse(&qemu_madt);
+    // The timer's is another one, number 5 is on a level, and 4 has no entry.
+    try testing.expectEqual(Madt.Pin{ .io_apic = 0, .pin = 2 }, (try m.isa(0)).?);
+    try testing.expectEqual(Madt.Pin{ .io_apic = 0, .pin = 5, .level = true }, (try m.isa(5)).?);
+    try testing.expectEqual(Madt.Pin{ .io_apic = 0, .pin = 4 }, (try m.isa(4)).?);
+    // Two I/O APICs, the second one's pins from 24 on, and an override to there.
+    const two = hex("010c000000000000" ++ "00000000" ++ "010c010000000000" ++ "18000000" ++ "020a00001a0000000f00" ++ "020a0001500000000000");
+    const other: Madt = .{ .local_apic = 0, .pcat_compat = true, .entries = &two };
+    try testing.expectEqual(Madt.Pin{ .io_apic = 1, .pin = 2, .level = true, .low = true }, (try other.isa(0)).?);
+    try testing.expectEqual(null, try other.isa(1));
+    try testing.expectEqual(Madt.Pin{ .io_apic = 0, .pin = 8 }, (try other.isa(8)).?);
+    // Cut short, and nothing there.
+    try testing.expectError(error.Truncated, (Madt{ .local_apic = 0, .pcat_compat = true, .entries = two[0..20] }).isa(0));
+    try testing.expectEqual(null, try (Madt{ .local_apic = 0, .pcat_compat = true, .entries = &.{} }).isa(0));
+}
 
 /// Make the bytes' sum 0 by changing the one at `at`.
 fn seal(bytes: []u8, at: usize) void {

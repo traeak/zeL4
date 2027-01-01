@@ -4617,7 +4617,7 @@ Steps, each with its own commit:
 5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
    at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
 
-*Status: steps 1 and 2 done (2027-01-01).*
+*Status: steps 1 to 3 done (2027-01-01).*
 
 **Step 1, processes that can be taken back** (`user/mem`, `user/proc`, `user/rt`, `user/user.ld`, `user/dma`):
 
@@ -4660,6 +4660,29 @@ Steps, each with its own commit:
 - **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe, with nothing run again.
 - Limits: a service that fails is reported and not replaced (step 4). A fault, or a message nobody expects, of one service while another one starts makes `init` give up on the one that starts. `init` prints what it finds out about a controller without its name in front.
 - Not tested: a line that is interrupted by another speaker, and a message with less text than it says, but in the host tests; a real machine. A driver that crashes at its start was tried by hand only, as the first of two: it is reported, the second one starts, lines are typed by its keyboard, and no registers and no vectors are still in use afterwards (slots are counted only for services that worked).
+
+**Step 3, time** (`user/time`, `user/init`, `user/keyboard/driver.zig`, `user/irq`, `user/acpi`):
+
+- **The time service** (`service.zig`) is a process with the PIT's ports and interrupt, the endpoint it is asked at, and the right to signal its clients' notifications. What time it is the time stamp counter says; the PIT, loaded for the first alarm and for 55 ms at most, only wakes the process. So an
+  interrupt is a hint, a late one delays a client and an early one wakes nobody. While nobody waits it is not loaded.
+- **Waking is a signal, not an answer that is held back.** The keyboard's driver waits for its controller's interrupt or the time, whichever comes first, and so will `init` in step 4: a client that is stuck in a call can wait for one thing only. The signal goes to the notification it waits on anyway, or to
+  one bound to its thread. Each client has one alarm, and sets it anew or gives it up. So "more of them than there is room for" is a client with a number that the service has no room for, which is refused. The list (`alarms.zig`) has host tests with a clock of its own.
+- **What the PIT does** (a probe of 160 boots, both kernels, KVM and the emulator, alike): an edge that comes while the kernel has the pin masked, from an interrupt to its acknowledgement, is lost, so the service acknowledges before it loads the PIT; choosing one-shot mode without a count does not stop QEMU's;
+  and no interrupt was there when the handler was made ("Undelivered IRQ"). M5 had seen one; why not here is not known, and the service does not count on it.
+- **The pin** is the one the MADT says (`acpi.Madt.isa`): number 2 in QEMU.
+- **Two faults of the first form, found by the first boots:** the last edge, when the PIT is brought to its end, came after the notification was gone in one of four boots, and the kernel printed that; now the handler goes first, which masks the pin. And the table with the pin was mapped each time it was asked for, which takes slots.
+- **The keyboard's driver sleeps while a key is held,** when it is told that it has the time; under `init` it has a higher priority than the program that gets the keys. `user/keyboard` has no time service, and its drivers and client still yield to each other, at the same priority: its entry on the stick is the one whose boot is open. Its output is what it was.
+- **`lines` waits two minutes** for each key, by a notification bound to its thread, and then ends.
+- **A fault that the first matrix found,** in one boot of `test-init` (zeL4, KVM, Debug), which hung: `lines` set its alarm first and then worked out from the time when that would be. Held up in between for more than the millisecond it allowed for, it took the signal for one of an alarm from before, and waited on with none set.
+  Now it takes the time first and sets the alarm for that (`wakeAt`), so what comes before it is of another alarm, and its own is still set. With 5 ms planted between the two, the old form hangs at the same place, and the new one passes; 180 boots on a busy machine, on both kernels, print the same.
+- **`sleepers`** (`user/init`): four processes sleep until different times and wake in that order, none too early by the service's clock and by their own look at the time stamp counter; one gives up in time and is not woken; one sets 300 short alarms; one ends with an alarm set. A fifth, with the least priority of all, runs while the others
+  sleep, which is when the idle thread would, and counts no interrupts while nobody waits. Nothing printed depends on how long it took.
+- Planted: twelve bugs that `test-init` catches, two of them only after checks were added: woken too early, in the wrong order, or in another's place; an alarm that is not given up, or not forgotten with its client; a PIT that goes on by itself, or is not loaded for a later alarm; a client too many; a driver that does not ask to be woken, or looks at the time over and over;
+  a notification that is not bound; and ports not given back.
+  Two that it does not catch: acknowledging after loading, where only an edge within a few microseconds is lost and the next thing anyone asks makes up for it (the probe shows the loss); and no acknowledgement before the first interrupt, as QEMU has none there.
+- **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe: a second run, in full, of all 24 groups, after the fault above had failed one of the first run's. Nothing in it was run again.
+- Limits: the time is right as far as the kernel's measure of the time stamp counter is, and nothing here checks that against another clock (step 5 does, with a watch). One alarm for each client. If the service fails, whoever asks it waits forever (step 4).
+- Not tested: a real machine; an I/O APIC pin that is active low or on a level, but in the host tests.
 
 Decisions, as proposed (approved 2027-01-01):
 

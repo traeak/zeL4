@@ -16,6 +16,7 @@ const caps = sel4.caps;
 const t = sel4.types;
 const mem = @import("mem");
 const pci = @import("pci");
+const acpi = @import("acpi");
 const vectors = @import("vectors.zig");
 const cast = sel4.cast;
 
@@ -69,6 +70,28 @@ pub const Interrupts = struct {
             .signal = signal,
             .message = vectors.message(apic, vector + t.IRQ_OFFSET),
         };
+    }
+
+    /// An interrupt that arrives at a pin of an I/O APIC. The kernel masks the pin from
+    /// each interrupt to its acknowledgement, and one may have come before there was
+    /// a notification: acknowledge it once before waiting. The device writes no message.
+    pub fn ioapic(self: *Interrupts, pin: acpi.Madt.Pin, to: caps.Notification, badge: Word) Error!Interrupt {
+        const cnode = self.objects.cnode;
+        const slots = self.objects.slots;
+        const vector = self.vectors.alloc() orelse return error.OutOfVectors;
+        errdefer self.vectors.free(vector);
+
+        const signal = slots.alloc() orelse return error.OutOfSlots;
+        errdefer slots.free(signal);
+        try cnode.mint(signal, 64, cnode, to.cptr(), 64, t.seL4_AllRights, badge);
+        errdefer cnode.delete(signal, 64) catch {};
+
+        const handler = slots.alloc() orelse return error.OutOfSlots;
+        errdefer slots.free(handler);
+        try self.control.getIOAPIC(cnode, handler, 64, pin.io_apic, pin.pin, @intFromBool(pin.level), @intFromBool(pin.low), vector);
+        errdefer cnode.delete(handler, 64) catch {};
+        try caps.IRQHandler.from(handler).setNotification(.from(signal));
+        return .{ .vector = vector, .handler = .from(handler), .signal = signal, .message = .{ .address = 0, .data = 0 } };
     }
 
     /// Give an interrupt back. The device no longer raises it.

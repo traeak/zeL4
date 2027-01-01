@@ -16,7 +16,7 @@ pub const Mode = enum {
     layout,
     /// Lines, as a person types them, and a key that is held (on the USB stick).
     line,
-    /// Lines, and nothing else (user/init).
+    /// Lines, and then a key that is held (user/init).
     lines,
 };
 
@@ -113,11 +113,11 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
     if (mode == .lines) {
         try asked(gpa, &list, "it reads: ", line);
         try another(gpa, &list);
+        try held(gpa, &list);
         return list.items;
     }
     try asked(gpa, &list, "\r\n", "That is right.");
-    try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
-    try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
+    try held(gpa, &list);
     try another(gpa, &list);
     return list.items;
 }
@@ -136,6 +136,12 @@ fn asked(gpa: std.mem.Allocator, list: *std.ArrayList(Step), behind: []const u8,
     }
     try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
     try list.append(gpa, .{ .after = behind, .keys = "", .says = says });
+}
+
+/// A key that is down until the guest has had enough of it.
+fn held(gpa: std.mem.Allocator, list: *std.ArrayList(Step)) !void {
+    try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
+    try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
 }
 
 /// A second line, and an empty one, which is the last.

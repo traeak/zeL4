@@ -30,6 +30,7 @@ pub const scratch = 0x5000_4000_0000;
 pub const Machine = struct {
     slots: mem.Slots,
     objects: mem.Objects,
+    tables: acpi.Tables(AcpiMapper),
     vspace: mem.VSpace,
     dev: mem.Device,
     config: Ecam,
@@ -67,14 +68,20 @@ pub const Machine = struct {
         m.objects.untypeds = m.entries[0..n];
 
         const rsdp = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp;
-        const tables: acpi.Tables(AcpiMapper) = try .init(.{ .dev = &m.dev }, rsdp);
-        const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
+        m.tables = try .init(.{ .dev = &m.dev }, rsdp);
+        const mcfg: acpi.Mcfg = try .parse(try m.tables.find("MCFG") orelse return error.NoMcfg);
         const window = for (0..mcfg.count()) |i| {
             const e = try mcfg.get(i);
             if (e.segment == 0 and e.first_bus == 0) break e;
         } else return error.NoSegment0;
         m.config = .{ .mapper = .{ .dev = &m.dev }, .base = window.base, .first_bus = window.first_bus, .last_bus = window.last_bus };
         m.iommus = .init(&m.objects, bi);
+    }
+
+    /// The pin of an ISA interrupt. The table is mapped for it each time.
+    pub fn isaPin(m: *Machine, source: u8) !acpi.Madt.Pin {
+        const madt: acpi.Madt = try .parse(try m.tables.find("APIC") orelse return error.NoMadt);
+        return try madt.isa(source) orelse error.NoPin;
     }
 
     /// Makes processes of this memory.

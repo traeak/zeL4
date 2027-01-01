@@ -4,7 +4,7 @@
 // of the drivers, and a line that is typed.
 
 const std = @import("std");
-const protocol = @import("protocol.zig");
+pub const protocol = @import("protocol.zig");
 const Key = protocol.Key;
 
 /// The keys that are down, by driver and keyboard.

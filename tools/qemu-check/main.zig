@@ -7,7 +7,7 @@
 // Usage: qemu-check --expect <marker>... [--timeout <seconds>] [--save <file>]
 //                   [--linger-ms <ms>] [--screendump <file>]
 //                   [--monitor <command> --monitor-save=<file>]
-//                   [--vnc=<file>]... [--keys <layout|line> --keys-save=<file>]
+//                   [--vnc=<file>]... [--keys <layout|line|lines> --keys-save=<file>]
 //                   -- <command...>
 //
 // --save writes the command's output (as seen up to the marker) to a file.
@@ -255,7 +255,7 @@ fn passed(io: Io, deadline: Io.Timeout) bool {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] [--keys <layout|line> --keys-save=<file>] -- <command...>\n", .{});
+    std.debug.print("usage: qemu-check --expect <marker> [--timeout <seconds>] [--save <file>] [--linger-ms <ms>] [--screendump <file>] [--monitor <command> --monitor-save=<file>] [--keys <layout|line|lines> --keys-save=<file>] -- <command...>\n", .{});
     return 2;
 }
 

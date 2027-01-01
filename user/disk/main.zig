@@ -21,7 +21,6 @@ const sel4 = @import("sel4");
 const cast = sel4.cast;
 const rt = @import("rt");
 const mem = @import("mem");
-const acpi = @import("acpi");
 const pci = @import("pci");
 const dma = @import("dma");
 const virtio = @import("virtio");
@@ -29,6 +28,7 @@ const nvme = @import("nvme");
 const pattern = @import("pattern.zig");
 const msgs = @import("protocol.zig");
 const irq = @import("irq");
+const host = @import("host");
 const proc = @import("proc");
 const caps = sel4.caps;
 const t = sel4.types;
@@ -73,9 +73,6 @@ fn expectSays(what: []const u8, d: anytype, token: u16, want: virtio.blk.Status)
     if (a.status != want) fail("expected {s}", .{@tagName(want)});
 }
 
-var slot_bits: [62]u64 = undefined;
-var entries: [64]mem.Objects.Entry = undefined;
-var pieces: [1024]mem.Device.Pieces.Piece = undefined;
 /// Ticks of the time stamp counter in a second.
 var second: u64 = 0;
 
@@ -88,35 +85,10 @@ fn rdtsc() u64 {
     return @as(u64, hi) << 32 | lo;
 }
 
-fn extra(bi: *const t.seL4_BootInfo, id: Word) ?[]const u8 {
-    const base: [*]const u8 = @ptrFromInt(@intFromPtr(bi) + t.seL4_BootInfoFrameSize);
-    var at: usize = 0;
-    while (at < bi.extraLen) {
-        const h: *align(1) const t.seL4_BootInfoHeader = @ptrCast(base + at);
-        if (h.id == id) return base[at + @sizeOf(t.seL4_BootInfoHeader) .. at + h.len];
-        at += h.len;
-    }
-    return null;
-}
-
-const AcpiMapper = struct {
-    dev: *mem.Device,
-    pub const Error = mem.Device.Error;
-    pub fn map(m: AcpiMapper, paddr: u64, len: u64) mem.Device.Error![]const u8 {
-        const p = try m.dev.map(paddr, len, t.seL4_CanRead, t.seL4_X86_WriteBack);
-        return @volatileCast(p[0..len]);
-    }
-};
-
-const PciMapper = struct {
-    dev: *mem.Device,
-    pub const Error = mem.Device.Error;
-    pub fn map(m: PciMapper, paddr: u64, len: u64) mem.Device.Error![*]volatile u8 {
-        return m.dev.map(paddr, len, t.seL4_AllRights, t.seL4_X86_Uncacheable);
-    }
-};
-const Ecam = pci.Ecam(PciMapper);
-const Bus = pci.Bus(Ecam);
+/// The machine, and what is made of its memory.
+var machine: host.Machine = undefined;
+const Ecam = host.Ecam;
+const Bus = host.Bus;
 
 const Disk = virtio.blk.Disk(16);
 const queue_size = 16;
@@ -186,7 +158,7 @@ const Found = struct {
             .own = try grant(bars, own, m),
             .own_len = own.len,
             .msix = m,
-            .table = try mapTable(dev, bars, m),
+            .table = try host.mapTable(dev, bars, m),
         };
     }
 
@@ -195,21 +167,6 @@ const Found = struct {
         unreachable; // virtio.find looked
     }
 };
-
-/// The MSI-X table, which no driver gets.
-fn mapTable(dev: *mem.Device, bars: []const pci.Bar, m: pci.Msix) !pci.MsixTable {
-    const uc = t.seL4_X86_Uncacheable;
-    return .{
-        .entries = m.entries,
-        .table = @ptrCast(@alignCast(try dev.map(place(bars, m.table), m.tableLen(), t.seL4_AllRights, uc))),
-        .pending = @ptrCast(@alignCast(try dev.map(place(bars, m.pending), m.pendingLen(), t.seL4_CanRead, uc))),
-    };
-}
-
-fn place(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
-    for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
-    unreachable; // Bus.msix looked
-}
 
 /// The next answer. A disk that says nothing for ten seconds has failed.
 fn answer(d: anytype) !virtio.blk.Answer {
@@ -486,7 +443,7 @@ const Target = struct {
             .kind = .nvme,
             .function = f,
             .msix = m,
-            .table = try mapTable(dev, bars, m),
+            .table = try host.mapTable(dev, bars, m),
             .image = nvme_driver_image,
             .queue_bytes = nvme.bytes,
             .parts = .{ .{ .paddr = at, .len = nvme.registers_len, .vaddr = msgs.common }, .{}, .{} },
@@ -533,7 +490,7 @@ const Host = struct {
     fn start(h: *const Host, crash_at: u64, wrong: u64) !Driver {
         const f = h.target.function;
         const objects = h.vspace.objects;
-        var spawner: proc.Spawner = .{ .objects = objects, .vspace = h.vspace, .scratch = scratch };
+        var spawner: proc.Spawner = .{ .objects = objects, .vspace = h.vspace, .scratch = host.scratch };
         var d: Driver = undefined;
         d.process = try .create(&spawner, .{ .image = h.target.image, .endpoint = h.ep, .badge = badge_driver, .fault_badge = badge_driver_fault, .priority = 100 });
         const p = &d.process;
@@ -548,11 +505,7 @@ const Host = struct {
         d.interrupt = try h.irqs.msi(f.address, irq.thisCore(), d.notification, 1);
         try p.give(&spawner, d.notification.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         try p.give(&spawner, h.service.any(), msgs.slot_service, t.seL4_CanRead, 0);
-        try Bus.setMsix(h.config, f, h.target.msix, .masked);
-        h.target.table.maskAll();
-        h.target.table.set(0, d.interrupt.message);
-        h.target.table.mask(0, false);
-        try Bus.setMsix(h.config, f, h.target.msix, .on);
+        try host.onlyEntry0(h.config, f, h.target.msix, h.target.table, d.interrupt.message);
 
         d.slots = h.held(p) - before;
         try p.start();
@@ -612,9 +565,6 @@ fn pagesFor(len: usize) usize {
     return (len + dma.page - 1) / dma.page;
 }
 
-/// Where children's frames are filled (proc.Spawner).
-const scratch = 0x5000_4000_0000;
-
 fn expectStatus(what: []const u8, got: Word, want: msgs.Status) void {
     const s: msgs.Status = @fromBackingInt(@intCast(got));
     print("{s}: {s}\n", .{ what, std.enums.tagName(msgs.Status, s) orelse "?" });
@@ -653,7 +603,7 @@ fn processes(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, target: *cons
 
     // The client's third request is the write.
     var one = try h.start(3, ours.device);
-    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
+    var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = host.scratch };
     var client: proc.Process = try .create(&spawner, .{ .image = client_image, .endpoint = h.ep, .badge = badge_client, .fault_badge = badge_client_fault, .priority = 90 });
     var client_pages: [pagesFor(msgs.data_len)]Word = undefined;
     try pool.share(h.data, &client.vspace, msgs.data, &client_pages);
@@ -742,55 +692,26 @@ fn blocked(d: anytype, pool: *dma.Pool, b: dma.Buffer) !void {
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {
-    var slots: mem.Slots = .init(0x1000, &slot_bits);
-    var n: usize = 0;
-    var objects: mem.Objects = .{ .cnode = .from(t.seL4_CapInitThreadCNode), .slots = &slots, .untypeds = &.{} };
-    var vspace: mem.VSpace = .{ .root = .from(t.seL4_CapInitThreadVSpace), .objects = &objects };
-    var dev: mem.Device = .{
-        .vspace = &vspace,
-        .pieces = .{ .backend = .{ .objects = &objects }, .list = &pieces },
-        .next = 0x6000_0000_0000,
-        .end = 0x6001_0000_0000,
-    };
-    for (bi.untypedList[0 .. bi.untyped.end - bi.untyped.start], 0..) |u, i| {
-        const cap = bi.untyped.start + i;
-        const bits = cast(u6, u.sizeBits);
-        if (u.isDevice != 0) {
-            try dev.pieces.add(cap, u.paddr, bits);
-        } else if (0x1000000 <= u.paddr and n < entries.len) {
-            entries[n] = .{ .cap = .from(cap), .ut = .{ .paddr = u.paddr, .size_bits = bits } };
-            n += 1;
-        }
-    }
-    objects.untypeds = entries[0..n];
+    try machine.init(bi);
+    const config = &machine.config;
+    const iommu = machine.iommu();
 
-    const rsdp = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp;
-    const tables: acpi.Tables(AcpiMapper) = try .init(.{ .dev = &dev }, rsdp);
-    const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
-    const window = for (0..mcfg.count()) |i| {
-        const e = try mcfg.get(i);
-        if (e.segment == 0 and e.first_bus == 0) break e;
-    } else return error.NoSegment0;
-    var config: Ecam = .{ .mapper = .{ .dev = &dev }, .base = window.base, .first_bus = window.first_bus, .last_bus = window.last_bus };
-
-    const disks = try findDisks(&config);
+    const disks = try findDisks(config);
     const f = disks[0] orelse return error.NoDisk;
-    var iommus: ?dma.Iommu = .init(&objects, bi);
-    print("a virtio disk, {s} an IOMMU\n", .{if (iommus == null) "without" else "behind"});
-    const iommu = if (iommus) |*x| x else null;
-    const found: Found = try .get(&dev, &config, f, iommu != null);
-    try disk(&dev, &vspace, &config, &found, iommu);
-    try processes(&dev, &vspace, &config, &.ofVirtio(&found), iommu);
+    print("a virtio disk, {s} an IOMMU\n", .{if (iommu == null) "without" else "behind"});
+    const found: Found = try .get(&machine.dev, config, f, iommu != null);
+    try disk(&machine.dev, &machine.vspace, config, &found, iommu);
+    try processes(&machine.dev, &machine.vspace, config, &.ofVirtio(&found), iommu);
 
     const g = disks[1] orelse return error.NoNvme;
     print("an NVMe disk, {s} an IOMMU\n", .{if (iommu == null) "without" else "behind"});
-    const target: Target = try .ofNvme(&dev, &config, g);
-    try controller(&dev, &vspace, &config, &target, iommu);
-    try processes(&dev, &vspace, &config, &target, iommu);
+    const target: Target = try .ofNvme(&machine.dev, config, g);
+    try controller(&machine.dev, &machine.vspace, config, &target, iommu);
+    try processes(&machine.dev, &machine.vspace, config, &target, iommu);
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {
-    const mhz: u64 = if (extra(bi, t.SEL4_BOOTINFO_HEADER_X86_TSC_FREQ)) |b| std.mem.readInt(u32, b[0..4], .little) else 3000;
+    const mhz = host.mhz(bi);
     second = mhz * 1_000_000;
     print("ZEL4-DISK-BEGIN\n", .{});
     run(bi) catch |e| fail("error.{s}", .{@errorName(e)});

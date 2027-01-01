@@ -936,11 +936,14 @@ pub fn build(b: *std.Build) void {
         };
     }
 
-    // M20: user/keyboard on QEMU's xHCI controllers.
+    // M20: user/keyboard on QEMU's xHCI controllers; M21: user/init with the same.
     const test_keyboard = b.step("test-keyboard", "The USB controllers (user/xhci, by user/keyboard) of QEMU's machine, on both kernels in each configuration (M20)");
+    const test_init = b.step("test-init", "The services that user/init starts, and a program that gets lines typed, on both kernels in each configuration (M21)");
     {
         const KeyboardCase = struct {
             name: []const u8,
+            /// user/init, not user/keyboard.
+            init: bool = false,
             task: *std.Build.Step.Compile,
             /// Null: only zeL4 runs it.
             ref: ?std.Build.LazyPath,
@@ -973,6 +976,7 @@ pub fn build(b: *std.Build) void {
             "-device", "usb-hub,bus=x0.0,port=5",
             "-device", "usb-tablet,bus=x0.0,port=6",
         };
+        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "caps I have: 6", "> Hellx\r\n> Hello, ", "lines: 2" };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -984,21 +988,31 @@ pub fn build(b: *std.Build) void {
             .{ .name = "two", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "a device, 5 Gb/s", "a device, 12 Mb/s", "a device, 480 Mb/s", "USB controllers: 2, started: 2, ports with a device: 4, keyboards: 2", "it interrupts by MSI\r\n", "too fast for a keyboard", "keyboard 0627:0001 in port 6, 480 Mb/s, endpoint 0 of 64 bytes" } },
             .{ .name = "many", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = many, .says = &.{ "12 Mb/s, class 00, endpoint 0 of 64 bytes", "class 09", "ports with a device: 6, keyboards: 2", "keyboard 0627:0001 in port 2, 12 Mb/s", "keyboard 0627:0001 in port 3, 480 Mb/s" } },
             .{ .name = "none", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{"USB controllers: 0, started: 0, ports with a device: 0, keyboards: 0"} },
+            .{ .name = "plain", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .says = init_says },
+            .{ .name = "skim", .init = true, .task = up.init, .ref = ref_skim_kernel32, .zel4 = kernel_skim32, .says = init_says },
+            .{ .name = "smp", .init = true, .task = smp.init, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" }, .says = init_says },
+            .{ .name = "no-iommu", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .says = init_says },
+            .{ .name = "vtd", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .says = init_says },
+            .{ .name = "amd", .init = true, .task = iommu.init, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .says = init_says },
+            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2" } },
+            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started" } },
         }) |c| for (cpus) |cpu| {
+            const what = if (c.init) "init" else "keyboard";
+            const step = if (c.init) test_init else test_keyboard;
             var logs: [2]std.Build.LazyPath = undefined;
             for ([_]?std.Build.LazyPath{ c.ref, c.zel4 }, [_][]const u8{ "ref", "zel4" }, 0..) |maybe, which, i| {
                 const k = maybe orelse continue;
                 const run = b.addRunArtifact(qemu_check);
-                run.setName(b.fmt("keyboard {s} {s} {s}{s}", .{ c.name, cpu, which, if (kvm) " (kvm)" else "" }));
+                run.setName(b.fmt("{s} {s} {s} {s}{s}", .{ what, c.name, cpu, which, if (kvm) " (kvm)" else "" }));
                 for (c.says) |says| run.addArgs(&.{ "--expect", says });
-                run.addArgs(&.{ "--expect", "ZEL4-KEYBOARD-OK", "--expect", halt, "--timeout", "300", "--linger-ms", "500" });
+                run.addArgs(&.{ "--expect", if (c.init) "ZEL4-INIT-OK" else "ZEL4-KEYBOARD-OK", "--expect", halt, "--timeout", "300", "--linger-ms", "500" });
                 // Every key, with and without shift, and what has to come of it. QEMU cannot
                 // have a comma in the path of its socket, and some of the CPUs have one.
                 if (c.devices.len != 0) {
-                    run.addArgs(&.{ "--keys", "layout" });
-                    _ = run.addPrefixedOutputFileArg("--keys-save=", b.fmt("keys-{s}-{s}.txt", .{ c.name, which }));
+                    run.addArgs(&.{ "--keys", if (c.init) "lines" else "layout" });
+                    _ = run.addPrefixedOutputFileArg("--keys-save=", b.fmt("keys-{s}-{s}.txt", .{ b.fmt("{s}{s}", .{ if (c.init) "init-" else "", c.name }), which }));
                 }
-                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("keyboard-{s}-{s}-{s}.log", .{ c.name, cpu, which }));
+                logs[i] = run.addPrefixedOutputFileArg("--save=", b.fmt("{s}-{s}-{s}-{s}.log", .{ what, c.name, cpu, which }));
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(cpu, kvm));
                 run.addArgs(c.args);
@@ -1008,16 +1022,16 @@ pub fn build(b: *std.Build) void {
                 run.addArg("-initrd");
                 run.addArtifactArg(c.task);
                 run.has_side_effects = true;
-                test_keyboard.dependOn(&run.step);
+                step.dependOn(&run.step);
             }
             if (c.ref == null) continue;
             const diff = b.addRunArtifact(bootlog_diff);
-            diff.setName(b.fmt("bootlog-diff keyboard {s} {s}", .{ c.name, cpu }));
+            diff.setName(b.fmt("bootlog-diff {s} {s} {s}", .{ what, c.name, cpu }));
             diff.addArg(halt);
             diff.addFileArg(logs[0]);
             diff.addFileArg(logs[1]);
             diff.has_side_effects = true;
-            test_keyboard.dependOn(&diff.step);
+            step.dependOn(&diff.step);
         };
     }
 
@@ -2808,7 +2822,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
@@ -3014,6 +3028,8 @@ const Configured = struct {
     /// M20: the root task for a USB keyboard; paged for a real machine's screen.
     keyboard: *std.Build.Step.Compile,
     keyboard_paged: *std.Build.Step.Compile,
+    /// M21: the root task that starts services and programs.
+    init: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
@@ -3249,12 +3265,16 @@ fn configure(
     e1000e_child.root_module.addImport("rt", rt_module);
     devices_task.root_module.addAnonymousImport("e1000e_child_elf", .{ .root_source_file = e1000e_child.getEmittedBin() });
     // disk: M14, drivers for disks. For QEMU only: it takes over the disk.
+    // host: M21, what those that give devices to processes need of the machine.
+    const host_module = b.createModule(.{ .root_source_file = b.path("user/host/host.zig") });
+    for ([_][]const u8{ "sel4", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| host_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     const disk_task = userImage(b, b.fmt("disk-roottask{s}", .{suffix}), "user/disk/main.zig", user_target, optimize);
     for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma" }) |name| disk_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     const virtio_module = b.createModule(.{
         .root_source_file = b.path("user/virtio/virtio.zig"),
         .imports = &.{.{ .name = "pci", .module = pci_module }},
     });
+    disk_task.root_module.addImport("host", host_module);
     disk_task.root_module.addImport("virtio", virtio_module);
     const nvme_module = b.createModule(.{ .root_source_file = b.path("user/nvme/nvme.zig") });
     disk_task.root_module.addImport("nvme", nvme_module);
@@ -3273,6 +3293,7 @@ fn configure(
     const net_task = userImage(b, b.fmt("net-roottask{s}", .{suffix}), "user/net/main.zig", user_target, optimize);
     for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| net_task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
     const e1000e_module = b.createModule(.{ .root_source_file = b.path("user/e1000e/e1000e.zig") });
+    net_task.root_module.addImport("host", host_module);
     net_task.root_module.addImport("e1000e", e1000e_module);
     const net_driver = userImage(b, b.fmt("net-driver{s}", .{suffix}), "user/net/driver.zig", user_target, optimize);
     net_driver.root_module.strip = true;
@@ -3336,6 +3357,7 @@ fn configure(
     const keyboard_paged = userImage(b, b.fmt("keyboard-paged-roottask{s}", .{suffix}), "user/keyboard/main.zig", user_target, optimize);
     for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }, [_]bool{ false, true }) |task, paged| {
         for ([_][]const u8{ "sel4", "rt", "mem", "acpi", "pci", "dma", "irq", "proc" }) |name| task.root_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        task.root_module.addImport("host", host_module);
         task.root_module.addImport("xhci", xhci_module);
         const o = b.addOptions();
         o.addOption(bool, "paged", paged);
@@ -3349,6 +3371,30 @@ fn configure(
         child.root_module.addImport("rt", rt_module);
         child.root_module.addImport("xhci", xhci_module);
         for ([_]*std.Build.Step.Compile{ keyboard_task, keyboard_paged }) |task| task.root_module.addAnonymousImport(b.fmt("keyboard_{s}_elf", .{name}), .{ .root_source_file = child.getEmittedBin() });
+    }
+    // init: M21, the services and the programs that use them.
+    const init_task = userImage(b, b.fmt("init-roottask{s}", .{suffix}), "user/init/main.zig", user_target, optimize);
+    {
+        const usb_module = b.createModule(.{ .root_source_file = b.path("user/keyboard/controller.zig") });
+        for ([_][]const u8{ "sel4", "rt", "pci", "dma", "irq", "proc" }) |name| {
+            const module = devices_task.root_module.import_table.get(name).?;
+            usb_module.addImport(name, module);
+            init_task.root_module.addImport(name, module);
+        }
+        for ([_]*std.Build.Module{ usb_module, init_task.root_module }) |module| {
+            module.addImport("host", host_module);
+            module.addImport("xhci", xhci_module);
+        }
+        init_task.root_module.addImport("usb", usb_module);
+        init_task.root_module.addAnonymousImport("keyboard_driver_elf", .{ .root_source_file = keyboard_task.root_module.import_table.get("keyboard_driver_elf").?.root_source_file.? });
+        const lines = userImage(b, b.fmt("init-lines{s}", .{suffix}), "user/init/lines.zig", user_target, optimize);
+        lines.root_module.strip = true;
+        lines.root_module.addImport("sel4", libsel4.sel4);
+        lines.root_module.addImport("rt", rt_module);
+        const line_module = b.createModule(.{ .root_source_file = b.path("user/keyboard/line.zig") });
+        line_module.addImport("xhci", xhci_module);
+        lines.root_module.addImport("line", line_module);
+        init_task.root_module.addAnonymousImport("init_lines_elf", .{ .root_source_file = lines.getEmittedBin() });
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
@@ -3429,6 +3475,7 @@ fn configure(
         .amdgpu_hand = amdgpu_tasks[5],
         .keyboard = keyboard_task,
         .keyboard_paged = keyboard_paged,
+        .init = init_task,
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,

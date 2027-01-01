@@ -44,6 +44,10 @@ skim=OFF
 oracle="$out/oracle"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+# One at a time: builds of zig's run side by side, and CMake's temporary files
+# are in the build directory.
+exec 9>"$out/.build-lock"
+flock 9
 build="$out/build"
 
 if [ "$variant" = patched-smp ] || [ "$variant" = patched-fb-smp ]; then

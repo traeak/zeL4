@@ -180,7 +180,9 @@ fn event(e: xhci.Trb) !void {
     }
 }
 
-pub fn main(_: Word) void {
+/// The argument: 0, or 1 to have its parent print what it says.
+pub fn main(arg: Word) void {
+    if (arg & 1 != 0) rt.sayTo(rt.process.slot_parent);
     _ = parent.call(caps.message(msgs.label_start, 0, 0));
     const s = common.get(msgs.Start, 0);
     common.ticks = s.ticks;

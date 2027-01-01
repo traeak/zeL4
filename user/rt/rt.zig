@@ -131,6 +131,11 @@ pub const process = struct {
     /// The label of the message main's return sends (one word: the exit
     /// code). Fault messages' labels are the fault types, all below it.
     pub const exit_label: t.seL4_Word = 0xe817;
+    /// Text to print (sayTo). Words: how many bytes, and then these, eight in a
+    /// word, the first one lowest.
+    pub const text_label: t.seL4_Word = 0xe818;
+    /// As many bytes as fit in a message.
+    pub const most_text = (t.seL4_MsgMaxLength - 1) * 8;
 };
 
 /// End a process: tell the parent (process.exit_label, `code`) and
@@ -145,20 +150,51 @@ pub fn exit(code: t.seL4_Word) noreturn {
 
 // ---- output ----
 
+/// Who prints for us, or nobody: this does.
+var printer: t.seL4_CPtr = 0;
+
+/// From now on what is printed goes to this endpoint, in messages with
+/// process.text_label that ask for no answer. Each overwrites the message
+/// registers.
+pub fn sayTo(endpoint: t.seL4_CPtr) void {
+    printer = endpoint;
+}
+
+fn put(text: []const u8) void {
+    if (printer == 0) {
+        for (text) |c| sys.seL4_DebugPutChar(c);
+        return;
+    }
+    var rest = text;
+    while (rest.len != 0) {
+        const n = @min(rest.len, process.most_text);
+        var words: usize = 1;
+        sys.seL4_SetMR(0, n);
+        while ((words - 1) * 8 < n) : (words += 1) {
+            var eight: [8]u8 = @splat(0);
+            const from = rest[(words - 1) * 8 .. @min(words * 8, n)];
+            @memcpy(eight[0..from.len], from);
+            sys.seL4_SetMR(@intCast(words), std.mem.readInt(u64, &eight, .little));
+        }
+        sys.seL4_Send(printer, t.seL4_MessageInfo_t.new(process.text_label, 0, 0, words));
+        rest = rest[n..];
+    }
+}
+
 fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-    for (w.buffer[0..w.end]) |c| sys.seL4_DebugPutChar(c);
+    put(w.buffer[0..w.end]);
     w.end = 0;
     var n: usize = 0;
     for (data[0 .. data.len - 1]) |chunk| {
-        for (chunk) |c| sys.seL4_DebugPutChar(c);
+        put(chunk);
         n += chunk.len;
     }
     const last = data[data.len - 1];
-    for (0..splat) |_| for (last) |c| sys.seL4_DebugPutChar(c);
+    for (0..splat) |_| put(last);
     return n + last.len * splat;
 }
 
-/// Debug output (seL4_DebugPutChar). One writer for all threads: print only
+/// Debug output (seL4_DebugPutChar, or sayTo). One writer for all threads: print only
 /// from one thread at a time.
 var out_buf: [256]u8 = undefined;
 var out: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &out_buf };

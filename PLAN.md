@@ -4617,7 +4617,7 @@ Steps, each with its own commit:
 5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
    at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
 
-*Status: step 1 done (2027-01-01).*
+*Status: steps 1 and 2 done (2027-01-01).*
 
 **Step 1, processes that can be taken back** (`user/mem`, `user/proc`, `user/rt`, `user/user.ld`, `user/dma`):
 
@@ -4631,7 +4631,7 @@ Steps, each with its own commit:
   instead of writing into the variables below. They have 1 MiB now, as `user/keyboard` has, and so have `user/devices`, `user/vulkan`, `user/nographicsapi` and `user/amdgpu`, whose deepest calls are not all made in QEMU.
 - **`user/spawn`** has 300 processes one after the other, 60 in each of five states (ended, waiting for an answer, stopped by a fault, never started, and with all of its memory used): no byte and no slot more in use after the last ones than after the
   first. Starts fail for want of a slot at each slot in turn, until there are enough, with nothing left each time. A fourth child runs over its stack and faults in the page below. All on both kernels.
-- `user/keyboard`, `user/disk`, `user/net`, `user/gpu` and `user/devices` end their processes with `deinit`, and print what they did before (compared with M20's logs, KVM, Debug: all the same but for addresses; refused DMA is as often, in other pages, as memory is used again).
+- `user/keyboard`, `user/disk`, `user/net` and `user/gpu` end their processes with `deinit` (`user/devices` still only stops its), and all five print what they did before (compared with M20's logs, KVM, Debug: all the same but for addresses; refused DMA is as often, in other pages, as memory is used again).
   `user/keyboard`'s count of its slots is right now.
 - Planted: seven bugs that `user/spawn` catches: memory that is not revoked, not kept for the next, or left by a failed start; all slots, or one, not freed; a slot freed twice (only after a check was added for it); no gap below the stack.
   An eighth, a root task that leaves the page below its stack mapped, no step catches; by hand, one that writes there stops with a fault, and without the page taken away nothing notices.
@@ -4639,8 +4639,27 @@ Steps, each with its own commit:
 - Limits: single objects from `mem.Objects` (endpoints, I/O page tables) are still lost when they are deleted; of more than 32 blocks given back at once, the rest are lost; the functions of compiler_rt that divide integers of more than 128 bits have 16 KiB of stack that they do not
   touch page by page, and could jump over the page (nothing of ours calls them).
 - **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe. Three of its 20 groups (emulator, Debug: GRUB, IOMMU and SMP) were run a second time, in full: they had started `tools/ref/build.sh` in `.ref/build` at the same moment, and CMake
-  failed in all three, as its temporary file was gone. No check of zeL4's had failed. Groups of steps that run side by side need the reference kernels built before.
+  failed in all three, as its temporary file was gone. No check of zeL4's had failed. Since step 2 the script takes a lock (`.ref/.build-lock`).
 - Not tested: a start that fails for another reason than a slot or an image that is refused (memory, the ASID pool, the kernel); `user/amdgpu` with the page below its stack on the machine.
+
+**Step 2, `user/init`, with the keyboard** (`user/init`, `user/host`, `user/keyboard/controller.zig`, `user/rt`):
+
+- **`user/host`** has what the root tasks that give devices to processes need of the machine: memory and slots, the ACPI tables, the PCI functions, the IOMMU, interrupts, and the MSI-X table, which no driver gets. `user/keyboard`, `user/disk` and `user/net` use it.
+  How a device is stopped stays with who knows it: a USB controller is reset by its registers, a disk by a function level reset, and QEMU's network card not at all.
+- **`user/keyboard/controller.zig`:** a USB controller is found out about, taken from the firmware, given to a driver and taken back by the same code in `user/keyboard` and in `user/init`.
+- **The output of those three did not change by a line:** compared with step 1's, KVM, Debug and ReleaseSafe, all 156 logs of `test-disk`, `test-net` and `test-keyboard` are the same but for code addresses; the refused DMA is at the same addresses too.
+- **`user/init`** has a table: for each service its name, the class of devices it is for, how many at most, its image, its priority, how much memory it gets, and what it may reach: an endpoint, in which slot, to send or to hear. The same for the program. Services start one after the
+  other, each when the one before is ready; one that can't be started is said to have failed, and the next one starts.
+- **The program** (`lines.zig`) has lines typed, shows each, and ends with an empty one. It has six caps: itself (three), its parent twice, and the keys. It waits without a time limit: there is no time yet (step 3). Without a keyboard it is not started.
+- **Text goes to `init`, which alone prints** (`rt.sayTo`). Not only whole lines, as the plan had it: a prompt and each character typed have to show at once. `init` puts a name before each line of a service, keeps lines of two speakers apart, shows one again that was
+  interrupted, and lets no control characters through. That is pure code, with host tests (`output.zig`), as is the look at whether a message has as much text as it says.
+- **`test-init`:** six configurations, two controllers, and none, on four CPU models. A line is typed with a mistake that is put right, then a second and an empty one. Afterwards no page, slot, register, vector or requester ID of a service's or the program's is still in use.
+- Planted: twelve bugs, all caught, two of them (a driver process that is not taken back, and text printed twice) only after the checks were extended: text cut short or doubled; a cap too many; a wrong right or badge; a key lost or told twice; the program, a driver process, its
+  memory, its registers or its interrupt not taken back.
+- `tools/ref/build.sh` takes a lock now (see step 1's matrix).
+- **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe, with nothing run again.
+- Limits: a service that fails is reported and not replaced (step 4). A fault, or a message nobody expects, of one service while another one starts makes `init` give up on the one that starts. `init` prints what it finds out about a controller without its name in front.
+- Not tested: a line that is interrupted by another speaker, and a message with less text than it says, but in the host tests; a real machine. A driver that crashes at its start was tried by hand only, as the first of two: it is reported, the second one starts, lines are typed by its keyboard, and no registers and no vectors are still in use afterwards (slots are counted only for services that worked).
 
 Decisions, as proposed (approved 2027-01-01):
 

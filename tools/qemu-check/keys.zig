@@ -16,6 +16,8 @@ pub const Mode = enum {
     layout,
     /// Lines, as a person types them, and a key that is held (on the USB stick).
     line,
+    /// Lines, and nothing else (user/init).
+    lines,
 };
 
 /// A key by QEMU's name, its number, and its characters without shift and
@@ -104,10 +106,24 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
                 .{ "+ctrl +esc -esc -ctrl", "+e0 +29 -29 -e0" },
             }) |s| try list.append(gpa, .{ .after = prompt, .keys = s[0], .says = s[1] });
         },
-        .line => {},
+        .line, .lines => {},
     }
     // In both: a line, with a mistake that is put right; a key that is held; and
     // a line for the driver that comes after that.
+    if (mode == .lines) {
+        try asked(gpa, &list, "it reads: ", line);
+        try another(gpa, &list);
+        return list.items;
+    }
+    try asked(gpa, &list, "\r\n", "That is right.");
+    try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
+    try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
+    try another(gpa, &list);
+    return list.items;
+}
+
+/// The line, with a mistake that is put right, and what has to follow.
+fn asked(gpa: std.mem.Allocator, list: *std.ArrayList(Step), behind: []const u8, says: []const u8) !void {
     var after: []const u8 = "\n> ";
     for (line, 0..) |c, i| {
         if (i == 4) {
@@ -119,10 +135,12 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
         after = try gpa.dupe(u8, &.{c});
     }
     try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
-    try list.append(gpa, .{ .after = "\r\n", .keys = "", .says = "That is right." });
-    try list.append(gpa, .{ .after = "Now hold", .keys = "+x" });
-    try list.append(gpa, .{ .after = "\r\nlet go", .keys = "-x" });
-    after = "\n> ";
+    try list.append(gpa, .{ .after = behind, .keys = "", .says = says });
+}
+
+/// A second line, and an empty one, which is the last.
+fn another(gpa: std.mem.Allocator, list: *std.ArrayList(Step)) !void {
+    var after: []const u8 = "\n> ";
     for (second) |c| {
         try list.append(gpa, .{ .after = after, .keys = try typed(gpa, c) });
         after = try gpa.dupe(u8, &.{c});
@@ -130,7 +148,6 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
     try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
     try list.append(gpa, .{ .after = "it reads: ", .keys = "", .says = second });
     try list.append(gpa, .{ .after = "\n> ", .keys = "+ret -ret" });
-    return list.items;
 }
 
 const print = std.fmt.allocPrint;
@@ -255,7 +272,7 @@ test "steps" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    for ([_]Mode{ .layout, .line }) |mode| for (try steps(gpa, mode)) |s| {
+    for ([_]Mode{ .layout, .line, .lines }) |mode| for (try steps(gpa, mode)) |s| {
         if (s.keys.len != 0) _ = try command(gpa, s.keys);
         // All keys that go down go up again, but the one that is held.
         if (std.mem.startsWith(u8, s.after, "key?")) try testing.expectEqual(std.mem.count(u8, s.keys, "+"), std.mem.count(u8, s.keys, "-"));

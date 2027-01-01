@@ -14,10 +14,10 @@ const sel4 = @import("sel4");
 const cast = sel4.cast;
 const rt = @import("rt");
 const mem = @import("mem");
-const acpi = @import("acpi");
 const pci = @import("pci");
 const dma = @import("dma");
 const irq = @import("irq");
+const host = @import("host");
 const proc = @import("proc");
 const e1000e = @import("e1000e");
 const msgs = @import("protocol.zig");
@@ -47,57 +47,12 @@ fn expectEq(what: []const u8, got: u64, want: u64) void {
     if (got != want) fail("expected {d}", .{want});
 }
 
-var slot_bits: [62]u64 = undefined;
-var entries: [64]mem.Objects.Entry = undefined;
-var pieces: [1024]mem.Device.Pieces.Piece = undefined;
-fn extra(bi: *const t.seL4_BootInfo, id: Word) ?[]const u8 {
-    const base: [*]const u8 = @ptrFromInt(@intFromPtr(bi) + t.seL4_BootInfoFrameSize);
-    var at: usize = 0;
-    while (at < bi.extraLen) {
-        const h: *align(1) const t.seL4_BootInfoHeader = @ptrCast(base + at);
-        if (h.id == id) return base[at + @sizeOf(t.seL4_BootInfoHeader) .. at + h.len];
-        at += h.len;
-    }
-    return null;
-}
-
-const AcpiMapper = struct {
-    dev: *mem.Device,
-    pub const Error = mem.Device.Error;
-    pub fn map(m: AcpiMapper, paddr: u64, len: u64) mem.Device.Error![]const u8 {
-        const p = try m.dev.map(paddr, len, t.seL4_CanRead, t.seL4_X86_WriteBack);
-        return @volatileCast(p[0..len]);
-    }
-};
-
-const PciMapper = struct {
-    dev: *mem.Device,
-    pub const Error = mem.Device.Error;
-    pub fn map(m: PciMapper, paddr: u64, len: u64) mem.Device.Error![*]volatile u8 {
-        return m.dev.map(paddr, len, t.seL4_AllRights, t.seL4_X86_Uncacheable);
-    }
-};
-const Ecam = pci.Ecam(PciMapper);
-const Bus = pci.Bus(Ecam);
-
-/// The MSI-X table, which no driver gets.
-fn mapTable(dev: *mem.Device, bars: []const pci.Bar, m: pci.Msix) !pci.MsixTable {
-    const uc = t.seL4_X86_Uncacheable;
-    return .{
-        .entries = m.entries,
-        .table = @ptrCast(@alignCast(try dev.map(place(bars, m.table), m.tableLen(), t.seL4_AllRights, uc))),
-        .pending = @ptrCast(@alignCast(try dev.map(place(bars, m.pending), m.pendingLen(), t.seL4_CanRead, uc))),
-    };
-}
-
-fn place(bars: []const pci.Bar, p: pci.Msix.Place) u64 {
-    for (bars) |b| if (b.index == p.bar) return b.address + p.offset;
-    unreachable; // Bus.msix looked
-}
+/// The machine, and what is made of its memory.
+var machine: host.Machine = undefined;
+const Ecam = host.Ecam;
+const Bus = host.Bus;
 
 const driver_image = @embedFile("net_driver_elf");
-/// Where children's frames are filled (proc.Spawner).
-const scratch = 0x5000_4000_0000;
 const memory_pages = (e1000e.bytes + dma.page - 1) / dma.page;
 
 /// The next message from this driver, which must be this one. Each driver has an
@@ -139,12 +94,12 @@ const Card = struct {
         c.registers = for (bars) |b| {
             if (b.index == 0) break try b.grant(0, e1000e.registers_len, c.msix);
         } else return error.NoRegisters;
-        c.table = try mapTable(dev, bars, c.msix);
+        c.table = try host.mapTable(dev, bars, c.msix);
 
         // Whatever the firmware had it do, not into anyone's memory from now on.
         _ = try Bus.setCommand(config, f, 0, pci.command.bus_master);
         c.ep = .from(try objects.alloc(t.seL4_EndpointObject, 0));
-        var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = scratch };
+        var spawner: proc.Spawner = .{ .objects = objects, .vspace = vspace, .scratch = host.scratch };
         c.process = try .create(&spawner, .{ .image = driver_image, .endpoint = c.ep, .badge = 1, .fault_badge = 2, .priority = 100 });
         try c.process.mapDevice(dev, c.registers, e1000e.registers_len, msgs.registers);
         c.notification = .from(try c.process.make(t.seL4_NotificationObject, 0));
@@ -162,11 +117,7 @@ const Card = struct {
         c.space = if (iommu) |x| try .init(x, f.requester, 0x10_0000, &c.io_bits, &c.io_frames, &c.io_tables) else null;
         c.memory = try pool.alloc(e1000e.bytes, .{ .space = if (c.space) |*s| s else null }, .both);
         try pool.share(c.memory, &c.process.vspace, msgs.memory, &c.shared);
-        try Bus.setMsix(config, f, c.msix, .masked);
-        c.table.maskAll();
-        c.table.set(0, c.interrupt.message);
-        c.table.mask(0, false);
-        try Bus.setMsix(config, f, c.msix, .on);
+        try host.onlyEntry0(config, f, c.msix, c.table, c.interrupt.message);
         _ = if (c.space) |*s| try s.allow(config, f) else try Bus.allowAllMemory(config, f);
         caps.reply(caps.message(0, 0, 0));
     }
@@ -235,54 +186,25 @@ fn cards(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, functions: [2]pci
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {
-    var slots: mem.Slots = .init(0x1000, &slot_bits);
-    var n: usize = 0;
-    var objects: mem.Objects = .{ .cnode = .from(t.seL4_CapInitThreadCNode), .slots = &slots, .untypeds = &.{} };
-    var vspace: mem.VSpace = .{ .root = .from(t.seL4_CapInitThreadVSpace), .objects = &objects };
-    var dev: mem.Device = .{
-        .vspace = &vspace,
-        .pieces = .{ .backend = .{ .objects = &objects }, .list = &pieces },
-        .next = 0x6000_0000_0000,
-        .end = 0x6001_0000_0000,
-    };
-    for (bi.untypedList[0 .. bi.untyped.end - bi.untyped.start], 0..) |u, i| {
-        const cap = bi.untyped.start + i;
-        const bits = cast(u6, u.sizeBits);
-        if (u.isDevice != 0) {
-            try dev.pieces.add(cap, u.paddr, bits);
-        } else if (0x1000000 <= u.paddr and n < entries.len) {
-            entries[n] = .{ .cap = .from(cap), .ut = .{ .paddr = u.paddr, .size_bits = bits } };
-            n += 1;
-        }
-    }
-    objects.untypeds = entries[0..n];
-
-    const rsdp = extra(bi, t.SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP) orelse return error.NoRsdp;
-    const tables: acpi.Tables(AcpiMapper) = try .init(.{ .dev = &dev }, rsdp);
-    const mcfg: acpi.Mcfg = try .parse(try tables.find("MCFG") orelse return error.NoMcfg);
-    const window = for (0..mcfg.count()) |i| {
-        const e = try mcfg.get(i);
-        if (e.segment == 0 and e.first_bus == 0) break e;
-    } else return error.NoSegment0;
-    var config: Ecam = .{ .mapper = .{ .dev = &dev }, .base = window.base, .first_bus = window.first_bus, .last_bus = window.last_bus };
+    try machine.init(bi);
+    const config = &machine.config;
+    const iommu = machine.iommu();
 
     var found: [2]pci.Function = undefined;
     var many: usize = 0;
-    var walk: Bus.Walk = .init(&config);
+    var walk: Bus.Walk = .init(config);
     while (try walk.next()) |f| {
         if (f.vendor != e1000e.vendor or f.device != e1000e.device) continue;
         if (many < 2) found[many] = f;
         many += 1;
     }
     if (many != 2) return error.NotTwoCards;
-    var iommus: ?dma.Iommu = .init(&objects, bi);
-    print("two network cards, {s} an IOMMU\n", .{if (iommus == null) "without" else "behind"});
-    const iommu = if (iommus) |*x| x else null;
-    try cards(&dev, &vspace, &config, found, iommu, false);
+    print("two network cards, {s} an IOMMU\n", .{if (iommu == null) "without" else "behind"});
+    try cards(&machine.dev, &machine.vspace, config, found, iommu, false);
     // The cards were left receiving, with rings in memory that is no longer
     // theirs. New drivers take them over.
     print("two other drivers\n", .{});
-    try cards(&dev, &vspace, &config, found, iommu, true);
+    try cards(&machine.dev, &machine.vspace, config, found, iommu, true);
 }
 
 pub fn main(bi: *const t.seL4_BootInfo) void {

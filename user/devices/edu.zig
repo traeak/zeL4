@@ -93,6 +93,10 @@ fn arrived() [2]Word {
 }
 
 pub fn main(memory: Word) void {
+    if (memory & msgs.only_last != 0) {
+        call(msgs.label_last, &.{});
+        last(caps.getMR(0));
+    }
     const id = reg(u32, identification).*;
     reg(u32, liveness).* = msgs.inverted_word;
     const inverted = reg(u32, liveness).*;
@@ -149,9 +153,15 @@ pub fn main(memory: Word) void {
     interrupt.signal();
     call(msgs.label_signalled, &.{interrupt.poll()});
 
-    // This is as far as it gets: its parent stops it here, and the device,
-    // and gives the buffer the device is about to write to someone else.
+    last(in_address);
+}
+
+/// This is as far as it gets: its parent stops it here, and the device,
+/// and gives the buffer the device is about to write to someone else.
+fn last(in_address: Word) void {
+    reg(u64, dma_source).* = buffer;
     reg(u64, dma_destination).* = in_address;
+    reg(u64, dma_count).* = 8;
     reg(u64, dma_command).* = dma_start | dma_to_memory | dma_interrupt_when_done;
     _ = reg(u32, msgs.registers_len).*;
 }

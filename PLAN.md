@@ -4710,6 +4710,13 @@ Steps, each with its own commit:
   A controller's driver that can't be made, for want of memory, leaves what it had been given by then, and the next one fails too. Two keyboards, of which one is given up: written, not tried. What is typed while there is no driver is lost (M20).
 - Not tested: a real machine; a device that can't be reset.
 
+**Between steps 4 and 5, the time limit in `devices`** (`user/devices`), which failed boots under the emulator in M20's matrices and in step 4's:
+
+- `edu`'s driver crashes with a transfer of 100 ms under way, and the device has to be a bus master again before that is over. Under the emulator the driver is stopped after 4 ms, but that takes 31 to 43 ms, with up to eight boots at once: a machine that holds QEMU up for some 60 ms more was enough.
+- A try that took too long has shown nothing. All is taken back then, without a word, and another child does the same, up to five times. What is printed is the last one's, so a fault in what is tested still fails.
+- Checked on both kernels, with KVM and the emulator, in four configurations (one behind `intel-iommu`): boots whose first two tries are held up for 110 ms print what others do, by `bootlog-diff`, but for the addresses and sizes of the changed image; and boots that are always too slow fail.
+- Limit: a try that is given up although its transfer did reach the IOMMU (ended between 90 and 100 ms) leaves that fault's line once more. `bootlog-diff` drops one such repetition, not two.
+
 Decisions, as proposed (approved 2027-01-01):
 
 - **The real disk.** M21 does not touch it. The stick's entry has no disk driver, and the NVMe service runs in QEMU only. The first step that reads `weak-agent`'s disk, and never writes,

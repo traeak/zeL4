@@ -485,6 +485,79 @@ fn byteAt(i: usize) u8 {
     return @truncate(i *% 7 +% i / 256 +% 1);
 }
 
+/// How often the end of `edu`'s driver is tried, if it takes too long each time.
+const most_tries = 5;
+
+/// The buffers of `edu`'s driver. It stays where it was made.
+const Lent = struct {
+    io_bits: [2]u64,
+    io_frames: [128]Word,
+    io_tables: [8]Word,
+    space: ?dma.Space,
+    bits: [1]u64,
+    frames: [16]Word,
+    pool: dma.Pool,
+    out: dma.Buffer,
+    in: dma.Buffer,
+    /// Not for the device, so with an IOMMU it is mapped nowhere for it.
+    ours: dma.Buffer,
+    out_shared: [3]Word,
+    in_shared: [3]Word,
+
+    fn init(l: *Lent, vspace: *mem.VSpace, edu: Edu, iommu: ?*dma.Iommu) !void {
+        l.space = if (iommu) |x| try .init(x, edu.function.requester, 0x10_0000, &l.io_bits, &l.io_frames, &l.io_tables) else null;
+        const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = if (l.space) |*s| s else null };
+        l.pool = try .init(vspace, 16, 0x5000_2100_0000, &l.bits, &l.frames);
+        l.out = try l.pool.alloc(msgs.buffer_len, to, .read);
+        l.in = try l.pool.alloc(msgs.buffer_len, to, .write);
+        l.ours = try l.pool.alloc(dma.page, .{}, .both);
+        @memset(l.ours.cpu, 0x5a);
+    }
+};
+
+/// What became of a driver that crashed with a transfer under way.
+const Lost = struct {
+    /// Its fault.
+    addr: Word,
+    fsr: Word,
+    command: u16,
+    /// When the device was stopped, and when it was a bus master again.
+    stopped: u64,
+    again: u64,
+    /// Whether its buffers were free at once, and who got memory next.
+    free: bool,
+    next_owner: dma.Buffer,
+    /// Slots in use while its buffers were.
+    last: usize,
+};
+
+/// Hear of its fault, and take back what it had while the device is still to write to
+/// its second buffer. Returns when that is over.
+fn lose(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu, ep: caps.Endpoint, p: *proc.Process, n: caps.Notification, i: irq.Interrupt, lent: *Lent) !Lost {
+    const Bus = pci.Bus(Ecam);
+    var l: Lost = undefined;
+    try next(ep, 2, t.seL4_Fault_VMFault);
+    l.addr = caps.getMR(t.seL4_VMFault_Addr);
+    l.fsr = caps.getMR(t.seL4_VMFault_FSR);
+    l.stopped = try takeBack(dev, config, irqs, p, .{ .function = edu.function, .address = edu.bar.address, .len = edu.bar.size, .notification = n, .interrupts = &.{i} });
+    l.command = try Bus.setCommand(config, edu.function, 0, 0);
+    // Its buffers: out of the device's reach, then out of the child's.
+    l.last = slotsHeld(vspace, p);
+    l.free = try lent.pool.takeBack(&.{ lent.out, lent.in }, false);
+    try lent.pool.unshare(&lent.out_shared);
+    try lent.pool.unshare(&lent.in_shared);
+    if (lent.space) |*s| try s.deinit();
+    // Somebody else gets as much, and the device is a bus master before
+    // anyone has reset it, with the transfer to do yet.
+    l.next_owner = try lent.pool.alloc(2 * (lent.in.first - lent.out.first) * dma.page, .{}, .both);
+    @memset(l.next_owner.cpu, 0x5a);
+    _ = try Bus.setCommand(config, edu.function, pci.command.bus_master, 0);
+    l.again = rdtsc();
+    pause(second / 5);
+    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
+    return l;
+}
+
 /// Give `edu`'s registers to a process, then its interrupt, and hear what it
 /// did with them.
 fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.Interrupts, edu: Edu, iommu: ?*dma.Iommu) !void {
@@ -530,43 +603,36 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
 
     // Its interrupt. Now it could have the device write there.
     const m = try Bus.msi(config, edu.function) orelse return error.NoMsi;
-    const n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
-    const i = try irqs.msi(edu.function.address, irq.thisCore(), n, 1);
+    var n: caps.Notification = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+    var i = try irqs.msi(edu.function.address, irq.thisCore(), n, 1);
     try Bus.enableMsi(config, edu.function, m, i.message);
 
     // Buffers for the child, and one behind them that it does not hear of.
-    var io_bits: [2]u64 = undefined;
-    var io_frames: [128]Word = undefined;
-    var io_tables: [8]Word = undefined;
     const before = slotsHeld(vspace, &p);
-    var space: ?dma.Space = if (iommu) |x| try .init(x, edu.function.requester, 0x10_0000, &io_bits, &io_frames, &io_tables) else null;
-    const to: dma.Device = .{ .limits = .{ .address_bits = edu_address_bits }, .space = if (space) |*s| s else null };
-    var bits: [1]u64 = undefined;
-    var frames: [16]Word = undefined;
-    var pool: dma.Pool = try .init(vspace, 16, 0x5000_2100_0000, &bits, &frames);
-    const out = try pool.alloc(msgs.buffer_len, to, .read);
-    const in = try pool.alloc(msgs.buffer_len, to, .write);
-    // Not for the device, so with an IOMMU it is mapped nowhere for it.
-    const ours = try pool.alloc(dma.page, .{}, .both);
-    @memset(ours.cpu, 0x5a);
+    var lent: Lent = undefined;
+    try lent.init(vspace, edu, iommu);
+    const pool = &lent.pool;
+    const out = lent.out;
+    const in = lent.in;
+    const ours = lent.ours;
     const in_pages = in.first - out.first;
     expectEq("our own buffer is behind the child's", ours.first - in.first, in_pages);
-    var out_shared: [3]Word = undefined;
-    var in_shared: [3]Word = undefined;
-    expectErr("a buffer shared at no page's address", pool.share(out, &p.vspace, msgs.buffer_out + 8, &out_shared), error.InvalidArgument);
+    const out_shared = &lent.out_shared;
+    const in_shared = &lent.in_shared;
+    expectErr("a buffer shared at no page's address", pool.share(out, &p.vspace, msgs.buffer_out + 8, out_shared), error.InvalidArgument);
     expectErr("  and with too few words", pool.share(out, &p.vspace, msgs.buffer_out, out_shared[0..2]), error.InvalidArgument);
-    try pool.share(out, &p.vspace, msgs.buffer_out, &out_shared);
+    try pool.share(out, &p.vspace, msgs.buffer_out, out_shared);
     // The last page a process can have, and then one more: the first is not
     // to stay.
     const used = slotsHeld(vspace, &p);
-    expectErr("  and past the last address", pool.share(in, &p.vspace, 0x7fff_ffff_e000, &in_shared), error.InvalidArgument);
+    expectErr("  and past the last address", pool.share(in, &p.vspace, 0x7fff_ffff_e000, in_shared), error.InvalidArgument);
     expectEq("  slots that took", slotsHeld(vspace, &p) - used, 0);
-    try pool.share(in, &p.vspace, msgs.buffer_in, &in_shared);
-    const held = slotsHeld(vspace, &p) - before;
+    try pool.share(in, &p.vspace, msgs.buffer_in, in_shared);
+    var held = slotsHeld(vspace, &p) - before;
     // The device drops the bits above these, and would write elsewhere.
     expectEq("our page is within the device's address bits", try caps.X86_Page.from(target).getAddress() >> edu_address_bits, 0);
 
-    const allowed = if (space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
+    const allowed = if (lent.space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
     expectEq("edu may interrupt, and be a bus master: its command register", allowed & 7, pci.command.memory | pci.command.bus_master);
     try p.give(&spawner, n.any(), msgs.slot_interrupt, t.seL4_CanRead, child_badge);
     caps.setMR(0, out.device);
@@ -605,38 +671,59 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     // It starts one more, to its second buffer, and is stopped by a fault.
     // Nothing may be printed before the transfer is over: that takes time.
     word.* = pattern;
-    const start = rdtsc();
+    var start = rdtsc();
     caps.reply(caps.message(0, 0, 0));
-    try next(ep, 2, t.seL4_Fault_VMFault);
-    const addr = caps.getMR(t.seL4_VMFault_Addr);
-    const fsr = caps.getMR(t.seL4_VMFault_FSR);
-    const stopped = try takeBack(dev, config, irqs, &p, .{ .function = edu.function, .address = edu.bar.address, .len = edu.bar.size, .notification = n, .interrupts = &.{i} });
-    const command = try Bus.setCommand(config, edu.function, 0, 0);
-    // Its buffers: out of the device's reach, then out of the child's.
-    const last = slotsHeld(vspace, &p);
-    const buffers = [_]dma.Buffer{ out, in };
-    const free = try pool.takeBack(&buffers, false);
-    try pool.unshare(&out_shared);
-    try pool.unshare(&in_shared);
-    if (space) |*s| try s.deinit();
-    // Somebody else gets as much, and the device is a bus master before
-    // anyone has reset it, with the transfer to do yet.
-    const next_owner = try pool.alloc(2 * in_pages * dma.page, .{}, .both);
-    @memset(next_owner.cpu, 0x5a);
-    _ = try Bus.setCommand(config, edu.function, pci.command.bus_master, 0);
-    const again = rdtsc();
+    var lost = try lose(dev, vspace, config, irqs, edu, ep, &p, n, i, &lent);
+    // The transfer takes 100 ms from when the child started it. If we were held up for
+    // so long that it was over before the device was a bus master again, this has shown
+    // nothing. Then it is done again, with another child, and nobody hears of this one.
+    const enough = 90 * (second / 1000);
+    for (1..most_tries) |_| {
+        if (lost.again - start < enough) break;
+        if (!lost.free and !try lent.pool.takeBack(&.{ lent.out, lent.in }, true)) return error.NotFree;
+        try lent.pool.free(lost.next_owner);
+        try lent.pool.free(lent.ours);
+        lent.pool.deinit();
+        try p.deinit();
+
+        p = try .create(&spawner, .{
+            .image = edu_child,
+            .endpoint = ep,
+            .badge = 1,
+            .fault_badge = 2,
+            .priority = 100,
+            .arg = try caps.X86_Page.from(target).getAddress() | msgs.only_last,
+        });
+        try p.mapDevice(dev, edu.bar.address, edu.bar.size, msgs.registers);
+        n = .from(try objects.alloc(t.seL4_NotificationObject, 0));
+        i = try irqs.msi(edu.function.address, irq.thisCore(), n, 1);
+        try Bus.enableMsi(config, edu.function, m, i.message);
+        const without = slotsHeld(vspace, &p);
+        try lent.init(vspace, edu, iommu);
+        try lent.pool.share(lent.out, &p.vspace, msgs.buffer_out, &lent.out_shared);
+        try lent.pool.share(lent.in, &p.vspace, msgs.buffer_in, &lent.in_shared);
+        held = slotsHeld(vspace, &p) - without;
+        _ = if (lent.space) |*s| try s.allow(config, edu.function) else try Bus.allowAllMemory(config, edu.function);
+        try p.give(&spawner, n.any(), msgs.slot_interrupt, t.seL4_CanRead, child_badge);
+        try p.start();
+        try next(ep, 1, msgs.label_last);
+        caps.setMR(0, lent.in.device);
+        start = rdtsc();
+        caps.reply(caps.message(0, 1, 0));
+        lost = try lose(dev, vspace, config, irqs, edu, ep, &p, n, i, &lent);
+    }
+    const free = lost.free;
+    const next_owner = lost.next_owner;
+    const buffers = [_]dma.Buffer{ lent.out, lent.in };
     // These stay mapped.
     const unmapped = slotsHeld(vspace, &p);
     const regs = try dev.map(edu.bar.address, edu.bar.size, t.seL4_AllRights, t.seL4_X86_Uncacheable);
     const regs_slots = slotsHeld(vspace, &p) - unmapped;
-    pause(second / 5);
-    _ = try Bus.setCommand(config, edu.function, 0, pci.command.bus_master);
-    expectEq("  a fault, reading past the registers, at", addr, msgs.registers + msgs.registers_len);
-    expectEq("  its fsr (read, not present)", fsr, 4);
-    expectEq("taken back, edu's command register", command & 7, pci.command.memory);
-    // The transfer takes 100 ms from when the child started it.
-    expectEq("  it was stopped with the transfer under way", @intFromBool(stopped - start < 90 * (second / 1000)), 1);
-    expectEq("  and a bus master again before its end", @intFromBool(again - start < 90 * (second / 1000)), 1);
+    expectEq("  a fault, reading past the registers, at", lost.addr, msgs.registers + msgs.registers_len);
+    expectEq("  its fsr (read, not present)", lost.fsr, 4);
+    expectEq("taken back, edu's command register", lost.command & 7, pci.command.memory);
+    expectEq("  it was stopped with the transfer under way", @intFromBool(lost.stopped - start < enough), 1);
+    expectEq("  and a bus master again before its end", @intFromBool(lost.again - start < enough), 1);
     expectEq("  its registers are ours: the transfer is over", reg32At(regs, edu_dma_command).* & 1, 0);
     expectEq("  the device's reason", reg32At(regs, edu_interrupt_status).*, 0x100);
     expectEq("  and there is still", word.*, pattern);
@@ -662,7 +749,7 @@ fn eduProcess(dev: *mem.Device, vspace: *mem.VSpace, config: *Ecam, irqs: *irq.I
     try pool.free(ours);
     expectEq("  pages still in use", pool.range.used, 0);
     pool.deinit();
-    expectEq("  slots its buffers held, still held", held + slotsHeld(vspace, &p) - regs_slots - last, 0);
+    expectEq("  slots its buffers held, still held", held + slotsHeld(vspace, &p) - regs_slots - lost.last, 0);
     if (iommu) |x| expectEq("  requester IDs still taken", x.ids.count(), 0);
     try objects.free(target);
 }

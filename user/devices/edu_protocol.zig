@@ -39,6 +39,12 @@ pub const label_copied = 0x205;
 /// as for label_copied, once more.
 pub const label_behind = 0x206;
 
+/// From a child that is there for the last transfer only, no words. The answer: where
+/// the device finds the second buffer.
+pub const label_last = 0x207;
+/// Added to the child's argument, a page's address, for such a one.
+pub const only_last = 1;
+
 /// The slot of the notification, which the child has from the answer to
 /// label_transfer on.
 pub const slot_interrupt = 8;

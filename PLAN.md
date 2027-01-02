@@ -4558,7 +4558,7 @@ Steps, each with its own commit:
 - The matrix (KVM and emulator, Debug and ReleaseSafe) passes, without a rerun: in each of the four, 68 boots of the keyboard program, 12 of them with an IOMMU, where no byte of the driver's transfer arrives.
 - **Open: the machine,** with that of the two fixes.
 
-Decisions, as proposed:
+Decisions:
 
 - **The names are `xhci` and `keyboard`,** the step `test-keyboard`: `usb` and `test-usb` are the stick already.
 - The rings, contexts, descriptors and reports are pure code with host tests, apart from registers and memory. What the controller and the device write is input that is checked:
@@ -4731,7 +4731,7 @@ Steps, each with its own commit:
   - `init` twice (ReleaseSafe): "too early, by our clock". A mistake in `sleepers.zig`, there since step 3: it asked the service for the time first and looked at its own clock after that, so being held up in between made a sleep look too short. With 5 ms planted there the old order fails and the new one passes.
   - zeL4's four-core sel4test in the SKIM-window configuration (Debug): `SCHED0000`, `counter != old_counter`: a thread that counts had not run during two ticks of 10 ms. Upstream's source calls the test flaky, and the reference has failed it here as well (M8). The kernel is the same as before M21.
 - **The matrix, the second time** (2027-01-01, all of it again after `sleepers.zig` was changed, on three other machines: one run on a Ryzen 5 3600, three on two Ryzen 5 5500) passes under KVM and the emulator, in Debug and ReleaseSafe, with one rerun. `SCHED0000` passed in all four. Under KVM in ReleaseSafe:
-  - the reference's four-core sel4test hung after `TIMER0002` (`test-sel4test-smp`); run again by itself, it passed.
+  - the reference's four-core sel4test hung in `TIMER0002` (`test-sel4test-smp`); run again by itself, it passed.
   - ten boots of `test-init` and `test-usb` did not start: the folder's path was too long for the socket by which `qemu-check` presses keys (108 characters). Both groups were run again in full from a shorter path, and passed.
 - Limits: one client for each disk at a time, and the buffer is the only one. A write that is made twice writes the same twice; nothing here writes under `init`. Programs that lack a service are not started. The time limit of ten questions is for any request, also for a flush.
 - Not tested: a disk that does not answer, but by a planted bug; a real machine, which has the stick's `init` only. **The disk of `weak-agent` is not touched.**
@@ -4754,6 +4754,52 @@ Risks:
 - A key that goes down and up while there is no driver is lost; the client lets go of what was down (M20).
 - Revoking a process's memory can take long, and the kernel lets interrupts in between; `init` does nothing else meanwhile.
 - Plant: memory not given back, a slot freed twice, a device not reset between drivers, a call that is not started again, a failure that is not counted, a sleeper woken too early or never, the PIT's first edge not acknowledged.
+
+**M22. Files and a shell** (planned 2027-01-01, approved 2027-01-02). The first version that can be used: switch the machine on, type a command, and a program runs that comes from a disk. `user/init` gets three more
+services, the files on a disk, the screen, and a shell.
+
+Not in it: writing to a file system, file systems but FAT, network, pipes and jobs, more than one shell, users, USB storage, SATA, programs not made for zeL4, and the graphics card (the screen is the firmware's framebuffer).
+
+What is known:
+
+- **Everything `init` starts is embedded in it.** `user/proc/elf.zig` reads an ELF image out of memory, so a program from a disk needs only to be read first. Such an image is not ours any more: the reader and what maps it have to stand anything.
+- **Who may reach what is in `init`'s table,** made at compile time, by fixed slots. What the shell starts is not known then.
+- **A disk has one client** and one buffer of its own (M21, step 5). The file service is that client, and has several itself.
+- **The screen is the debug kernel's console** (`fb_console`), to which `init` alone prints. It wraps at the bottom, and a kernel without the debug build has none. The kernel tells where the framebuffer is (`SEL4_BOOTINFO_HEADER_X86_FRAMEBUFFER`), and `user/gpu/terminal.zig` has rows of text that move up.
+  QEMU's `-kernel` gives no framebuffer: that needs GRUB and OVMF, as `test-grub` has them.
+- **`weak-agent`'s disk** (2027-01-01): an Intel 760p, NVMe (8086:f1a6), 238 GB, and on it a FAT partition of 64 MB (`/boot/efi`), and three of ext4 with the Linux that is in use. Nothing of ours has driven a real NVMe disk.
+
+Steps, each with its own commit:
+
+1. **Partitions and FAT,** as libraries with host tests: `user/gpt` and `user/fat`, which read sectors through a function they are given. FAT32 and FAT16, long names, folders. `tools/diskimg` makes the image's partitions with a file system by `mkfs.fat`.
+   *Check: each file is what was put there; damaged tables, chains that go round or cross, sizes that lie, and random changes lead to an error, and never to a panic, an endless loop, or a sector outside the partition.*
+2. **The file service,** `user/files`, a process between the disk's driver and its clients: open, read, size, and a folder's entries. Each client has a buffer of its own and sees only what it opened. Reading only: it has no cap that can write, as the driver tells it from others by the badge.
+   *Check, on both kernels: two programs read different files at once, while the disk's driver and the file service itself crash and hang; what they read is right.*
+3. **The screen,** `user/console`: the framebuffer and the keys are its, and programs send it text and get lines from it, with a cursor and lines that can be put right; what has left the screen can be looked at again. `init`'s own output and a fault's report go there too, and to the serial line as now.
+   `init` still waits for nobody and sends to no service: it writes them into memory that it shares with the console, and signals it. What does not fit is lost there, and counted, and not on the serial line.
+   *Check: in QEMU by GRUB, the screen read back equals the text sent, as `tools/fbcon-check` does for the kernel's.*
+4. **The shell,** `user/shell`: `ls`, `cat`, `run` with arguments, `time`, `services`, `help`. The shell reads the file, into memory that `init` has given it for that, and asks `init` to start what is in there; `init` copies it first, and trusts nothing of it. The program gets the screen, the files and the time, and nothing else: no device, no cap of another's. Ctrl-C ends it; its memory and slots are given back, whatever it did.
+   *Check: programs that end, fault, never end, take all the memory they can get, or are no programs at all; afterwards the shell goes on, and as much is in use as before.*
+5. **On the machine.** The stick's entry "zeL4 SKIM: shell", first. A driver for the disk that cannot write: the code for writing is not in its image, which the build checks, and the disk has no other driver. First only the partition table, compared with what Linux says; then files of the FAT partition; then programs from there.
+   *Check: photos of `ls`, of a program run, and of the partition table. Linux starts afterwards, and the disk's first sectors and the FAT partition are the same as before, by checksums.*
+
+Decisions:
+
+- **FAT, and reading only.** FAT is on the machine's disk already, every system can put files there, and it is small. Writing, and a file system of our own that stands a power cut, are for the milestone after, when there is something to keep.
+- **The real disk is read, never written,** and only from step 5 on, after you have said yes to that step once more. Our driver resets the controller and sets up its own queues, as Linux does at each start. The ext4 partitions are not read, but for the partition table that names them.
+- **Programs for the machine:** you copy a folder `zel4` to `/boot/efi` under Linux, as nothing of ours writes there.
+- **What a program gets** is the same for all: screen, keys while it is in front, files to read, time. Rights one by one can come with programs that need more.
+- **The kernel stays a debug one** on the stick, as its reports are wanted when something fails; the console does not need it.
+- **M23 after that:** writing files, or the network; to be chosen then.
+
+Risks:
+
+- The console and the kernel's both draw on the same screen. The stick's entry leaves out `fb_console`, so a kernel that stops shows nothing but on the serial line; an entry with it stays for that.
+- A framebuffer in memory that is not cached is slow to read: text that moves up has to come from our own copy.
+- A program that fills its parent's memory: a limit for each, which `init` keeps.
+- A real NVMe disk has other limits than QEMU's (queue sizes, pages, time to start): step 5 begins with a boot that only asks the controller what it is.
+- M21's stick is not booted yet. What it shows is put right before step 5, in a commit of its own.
+- Plant: a chain that ends too early, a long name's parts in the wrong order, a partition's end not checked, a file of another client, a write let through, a program's page not given back, a key that goes to the wrong one.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether

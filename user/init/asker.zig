@@ -41,7 +41,7 @@ fn overTime() !void {
     const end = before + 300_000;
     try time.wakeAt(end);
     print("now the time service crashes\n", .{});
-    try crash(slots.threads + slots.thread_time);
+    try crash(slots.threads + slots.thread_only);
     const after = try time.now();
     // It does not begin anew.
     if (after < before or before + 30_000_000 < after) {

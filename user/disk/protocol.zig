@@ -4,7 +4,8 @@
 //
 // The client calls the driver's endpoint: the label is an Op, the words are a
 // first sector, how many, and where in the data buffer. The answer's label is
-// a Status, and its word the disk's size for Op.size. The data buffer is
+// a Status, and its words the disk's size, and how many requests but for Op.size
+// this driver has had: fewer than before, and it is another one. The data buffer is
 // mapped into both, and is the driver's from the call to its answer.
 //
 // An Op may be done twice, with the same outcome: a client whose driver has
@@ -63,6 +64,13 @@ pub const other = 1 << 40;
 /// it answers.
 pub const slot_interrupt = 8;
 pub const slot_service = 9;
+/// The badge of its interrupt, and that by which user/init asks it whether it is well.
+/// Both come where clients call too, whose badges are small.
+pub const badge_interrupt: u64 = 1 << 32;
+pub const badge_asked: u64 = 1 << 33;
+/// Its argument: its parent is user/init. It prints nothing itself, says when it is
+/// ready, and has the notification bound to its thread.
+pub const arg_service = 1;
 /// Where its registers are, by kind of region, whole pages of each; and the
 /// memory for its queue.
 pub const common = 0x2000_0000_0000;

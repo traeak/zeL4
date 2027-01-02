@@ -56,8 +56,9 @@ fn fail(comptime what: []const u8) void {
 /// not fail while these run, or they would have to set their alarms again.
 fn sleepUntil(at: u64) !void {
     const ticks = try time.ticks();
-    const before = try time.now();
+    // Ours first: held up between the two, we would seem to have slept too short.
     const from = rdtsc();
+    const before = try time.now();
     try time.wakeAt(at);
     _ = woken.wait();
     const passed = rdtsc() - from;
@@ -122,10 +123,10 @@ fn least() !void {
     if (try time.now() < 120_000 or (try time.count()).interrupts == before) fail("none came");
 }
 
-/// The argument: which one, and behind that what the others' times count from.
+/// The argument: which one, and behind another four bits what the others' times count from.
 pub fn main(arg: Word) void {
     rt.sayTo(rt.process.slot_parent);
-    const which = arg & 7;
-    (if (which == spare) least() else sleeper(which, arg >> 3)) catch fail("it was refused");
+    const which = arg & 0xf;
+    (if (which == spare) least() else sleeper(which, arg >> 8)) catch fail("it was refused");
     rt.exit(failures);
 }

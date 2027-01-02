@@ -815,7 +815,7 @@ pub fn build(b: *std.Build) void {
     // amd-iommu. The image is written by tools/diskimg, and QEMU keeps what is
     // written to it for itself (snapshot=on), so that runs can share it.
     const test_disk = b.step("test-disk", "The disk drivers (user/disk) on QEMU's disks, on both kernels in each configuration (M14)");
-    {
+    const disk_image = blk: {
         const diskimg = b.addExecutable(.{
             .name = "diskimg",
             .root_module = b.createModule(.{
@@ -825,8 +825,9 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "pattern", .module = b.createModule(.{ .root_source_file = b.path("user/disk/pattern.zig") }) }},
             }),
         });
-        const write_image = b.addRunArtifact(diskimg);
-        const image = write_image.addOutputFileArg("disk.img");
+        break :blk b.addRunArtifact(diskimg).addOutputFileArg("disk.img");
+    };
+    {
         const DiskCase = struct {
             name: []const u8,
             task: *std.Build.Step.Compile,
@@ -855,15 +856,7 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&.{ "--", "qemu-system-x86_64" });
                 run.addArgs(&qemuArgs(cpu, kvm));
                 run.addArgs(c.args);
-                run.addArgs(&.{ "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0" });
-                run.addArg("-drive");
-                run.addPrefixedFileArg("format=raw,if=none,id=disk0,snapshot=on,file=", image);
-                run.addArgs(&.{ "-device", if (c.platform) "virtio-blk-pci,drive=disk0,bus=rp0,disable-legacy=on,iommu_platform=on" else "virtio-blk-pci,drive=disk0,bus=rp0" });
-                // The same image on an NVMe disk, but for a sector that can't
-                // be read (pattern.zig).
-                run.addArg("-drive");
-                run.addPrefixedFileArg("driver=raw,if=none,id=disk1,snapshot=on,file.driver=blkdebug,file.inject-error.0.event=none,file.inject-error.0.iotype=read,file.inject-error.0.sector=4003,file.inject-error.0.errno=5,file.image.driver=file,file.image.filename=", image);
-                run.addArgs(&.{ "-device", "nvme,drive=disk1,serial=zel4" });
+                addDisks(run, disk_image, c.platform);
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -950,6 +943,8 @@ pub fn build(b: *std.Build) void {
             zel4: std.Build.LazyPath,
             args: []const []const u8 = &.{},
             devices: []const []const u8 = &.{ "-device", "qemu-xhci,id=x0", "-device", "usb-kbd,bus=x0.0,port=1,usb_version=1", "-device", "usb-mouse,bus=x0.0,port=3" },
+            /// The disks are to go by the IOMMU.
+            platform: bool = false,
             says: []const []const u8 = &.{ "port 5: a device, 12 Mb/s", "USB controllers: 1, started: 1, ports with a device: 2, keyboards: 1", "keyboard 0627:0001 in port 5, 12 Mb/s, endpoint 0 of 8 bytes" },
         };
         // Two controllers, of two kinds and with the two kinds of interrupt, and one
@@ -976,7 +971,7 @@ pub fn build(b: *std.Build) void {
             "-device", "usb-hub,bus=x0.0,port=5",
             "-device", "usb-tablet,bus=x0.0,port=6",
         };
-        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 8", "> Hellx\r\n> Hello, ", "lines: 2", "trial 3: given up", "trial 2, asked: there is none\r\ntrial 3, asked: there is none", "the time goes on\r\nand wakes who slept", "driver crashes\r\ninit: keyboard 0: crashed", "driver hangs\r\ninit: keyboard 0: does not answer", "init: failures of services: 13" };
+        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 8", "> Hellx\r\n> Hello, ", "lines: 2", "virtio disk: started", "nvme disk: started", "with other drivers: 1; wrong: 0", "after a pause it is still the same: yes", "nvme disk: does not answer", "with other drivers: 2; wrong: 0", "virtio disk: there is another one\r\n> ", "nvme: it can't be read", "numbers: 3", "trial 3: given up", "trial 2, asked: there is none\r\ntrial 3, asked: there is none", "the time goes on\r\nand wakes who slept", "driver crashes\r\ninit: keyboard 0: crashed", "driver hangs\r\ninit: keyboard 0: does not answer", "init: failures of services: 17" };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -992,10 +987,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "skim", .init = true, .task = up.init, .ref = ref_skim_kernel32, .zel4 = kernel_skim32, .says = init_says },
             .{ .name = "smp", .init = true, .task = smp.init, .ref = ref_smp_kernel32, .zel4 = kernel_smp32, .args = &.{ "-smp", "4" }, .says = init_says },
             .{ .name = "no-iommu", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .says = init_says },
-            .{ .name = "vtd", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .says = init_says },
-            .{ .name = "amd", .init = true, .task = iommu.init, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .says = init_says },
-            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2", "driver hangs\r\ninit: keyboard 1: does not answer", "init: failures of services: 13" } },
-            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started", "init: failures of services: 11" } },
+            .{ .name = "vtd", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true, .says = init_says },
+            .{ .name = "amd", .init = true, .task = iommu.init, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .platform = true, .says = init_says },
+            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2", "driver hangs\r\ninit: keyboard 1: does not answer", "numbers: 3", "init: failures of services: 17" } },
+            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started", "no virtio disk", "no nvme disk", "no virtio_disk: sectors is not started", "no nvme_disk: sectors is not started", "init: failures of services: 11" } },
         }) |c| for (cpus) |cpu| {
             const what = if (c.init) "init" else "keyboard";
             const step = if (c.init) test_init else test_keyboard;
@@ -1017,6 +1012,7 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&qemuArgs(cpu, kvm));
                 run.addArgs(c.args);
                 run.addArgs(c.devices);
+                if (c.init and c.devices.len != 0) addDisks(run, disk_image, c.platform);
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -2285,6 +2281,7 @@ pub fn build(b: *std.Build) void {
         _ = usb_tree.addCopyFile(kernel_skim.getEmittedBin(), "boot/zel4/kernel-skim");
         usb_tree.step.dependOn(&build_st_patched.step);
         for ([_]struct { title: []const u8, rt: std.Build.LazyPath, markers: []const []const u8 }{
+            .{ .title = "init", .rt = up.init_stick.getEmittedBin(), .markers = &.{ "services for keyboard: 2", "it reads: stop\r\n  at ", "lines: 2, the last one ", "after the first crashed: yes; after the second hung: yes", "Take a photo now", "init: failures of services: 2", "ZEL4-INIT-OK" } },
             .{ .title = "keyboard", .rt = up.keyboard_paged.getEmittedBin(), .markers = &.{ "reports too short: 0;", "the line: right; held: told again 11 times", "its driver replaced: yes; keys let go then: 1; lines after that: 1, with 9 characters", "USB controllers: 2, started: 2, ports with a device: 3, keyboards: 3", "ZEL4-KEYBOARD-OK" } },
             .{ .title = "devices", .rt = up.devices_paged.getEmittedBin(), .markers = &.{"ZEL4-DEVICES-OK"} },
             .{ .title = "amdgpu", .rt = up.amdgpu_paged.getEmittedBin(), .markers = &.{"ZEL4-AMDGPU-OK"} },
@@ -2447,7 +2444,7 @@ pub fn build(b: *std.Build) void {
         if (usb_all) cfg.appendSlice(b.allocator, "}\n") catch @panic("OOM");
         _ = usb_tree.add("boot/zel4/grub.cfg", cfg.items);
     }
-    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4's SKIM-window kernel with tests, kwindow and sel4test, and the IPC benchmark on it without the debug build; framebuffer console) to zig-out/usb");
+    const usb = b.step("usb", "Write the USB stick's boot partition tree (zeL4's SKIM-window kernel with init, keyboard, devices, amdgpu, tests, kwindow and sel4test, and the IPC benchmark on it without the debug build; framebuffer console) to zig-out/usb");
     usb.dependOn(&b.addInstallDirectory(.{ .source_dir = usb_tree.getDirectory(), .install_dir = .prefix, .install_subdir = "usb" }).step);
 
     const test_usb = b.step("test-usb", "Boot the USB stick tree in QEMU, each menu entry: markers, the screen, and sel4test's results against the reference's");
@@ -2464,9 +2461,10 @@ pub fn build(b: *std.Build) void {
         run.addArgs(&.{ "--timeout", if (ipc_bench) "600" else if (sel4test) (if (kvm) "300" else "1800") else (if (kvm) "120" else "300"), "--linger-ms", "1000" });
         const log = run.addPrefixedOutputFileArg("--save=", b.fmt("usb-{s}-{s}{s}.log", .{ e.kernel, e.title, suffix }));
         const screen = run.addPrefixedOutputFileArg("--screendump=", b.fmt("usb-{s}-{s}{s}.ppm", .{ e.kernel, e.title, suffix }));
-        // It asks for a line.
-        if (std.mem.eql(u8, e.title, "keyboard")) {
-            run.addArgs(&.{ "--keys", "line" });
+        // They ask for lines.
+        const typed = std.mem.eql(u8, e.title, "keyboard") or std.mem.eql(u8, e.title, "init");
+        if (typed) {
+            run.addArgs(&.{ "--keys", if (std.mem.eql(u8, e.title, "init")) "stopwatch" else "line" });
             _ = run.addPrefixedOutputFileArg("--keys-save=", b.fmt("usb-{s}-{s}{s}-keys.txt", .{ e.kernel, e.title, suffix }));
         }
         run.addArgs(&.{ "--", "qemu-system-x86_64" });
@@ -2481,7 +2479,7 @@ pub fn build(b: *std.Build) void {
         run.addPrefixedDirectoryArg("if=none,id=esp,format=raw,readonly=on,file=fat:", esp.getDirectory());
         run.addArgs(&.{ "-device", "virtio-blk-pci,drive=esp", "-net", "none" });
         // OVMF starts the controller, for the keyboard, and leaves it on.
-        if (std.mem.eql(u8, e.title, "keyboard")) run.addArgs(&.{
+        if (typed) run.addArgs(&.{
             "-device", "qemu-xhci,id=x0",         "-device", "usb-kbd,bus=x0.0",        "-device", "qemu-xhci,id=x1",
             // The one that is pressed is the last of three, as behind a wireless receiver.
             "-device", "usb-kbd,bus=x1.0,port=1", "-device", "usb-kbd,bus=x1.0,port=2",
@@ -3033,6 +3031,7 @@ const Configured = struct {
     keyboard_paged: *std.Build.Step.Compile,
     /// M21: the root task that starts services and programs.
     init: *std.Build.Step.Compile,
+    init_stick: *std.Build.Step.Compile,
     /// M14: the root task that drives a disk.
     disk: *std.Build.Step.Compile,
     /// M14: the root task with a driver for each of two network cards.
@@ -3387,6 +3386,7 @@ fn configure(
     time_service.root_module.addImport("rt", rt_module);
     // init: M21, the services and the programs that use them.
     const init_task = userImage(b, b.fmt("init-roottask{s}", .{suffix}), "user/init/main.zig", user_target, optimize);
+    const init_stick = userImage(b, b.fmt("init-stick-roottask{s}", .{suffix}), "user/init/main.zig", user_target, optimize);
     {
         const usb_module = b.createModule(.{ .root_source_file = b.path("user/keyboard/controller.zig") });
         for ([_][]const u8{ "sel4", "rt", "pci", "dma", "irq", "proc" }) |name| {
@@ -3408,15 +3408,34 @@ fn configure(
         line_module.addImport("xhci", xhci_module);
         init_task.root_module.addImport("clock", clock_module);
         init_task.root_module.addAnonymousImport("time_service_elf", .{ .root_source_file = time_service.getEmittedBin() });
-        for ([_][]const u8{ "lines", "sleepers", "watch", "gone", "trial", "asker" }) |name| {
+        const disk_client = b.createModule(.{ .root_source_file = b.path("user/disk/service.zig") });
+        disk_client.addImport("sel4", libsel4.sel4);
+        const pattern_module = b.createModule(.{ .root_source_file = b.path("user/disk/pattern.zig") });
+        for ([_][]const u8{ "lines", "sleepers", "watch", "gone", "trial", "asker", "sectors", "numbers", "stopwatch" }) |name| {
             const program = userImage(b, b.fmt("init-{s}{s}", .{ name, suffix }), b.fmt("user/init/{s}.zig", .{name}), user_target, optimize);
             program.root_module.strip = true;
             program.root_module.addImport("sel4", libsel4.sel4);
             program.root_module.addImport("rt", rt_module);
             program.root_module.addImport("time", time_module);
             program.root_module.addImport("line", line_module);
+            program.root_module.addImport("disk", disk_client);
+            program.root_module.addImport("pattern", pattern_module);
             init_task.root_module.addAnonymousImport(b.fmt("init_{s}_elf", .{name}), .{ .root_source_file = program.getEmittedBin() });
         }
+        const disk_module = b.createModule(.{ .root_source_file = b.path("user/disk/device.zig") });
+        for ([_][]const u8{ "sel4", "mem", "pci", "dma", "irq", "proc" }) |name| disk_module.addImport(name, devices_task.root_module.import_table.get(name).?);
+        disk_module.addImport("host", host_module);
+        disk_module.addImport("virtio", virtio_module);
+        disk_module.addImport("nvme", nvme_module);
+        init_task.root_module.addImport("disk", disk_module);
+        for ([_][]const u8{ "disk_driver_elf", "disk_nvme_driver_elf" }) |name| init_task.root_module.addAnonymousImport(name, .{ .root_source_file = disk_task.root_module.import_table.get(name).?.root_source_file.? });
+    }
+    // The same for a real machine: no disk's driver in it.
+    for (init_task.root_module.import_table.keys(), init_task.root_module.import_table.values()) |name, module| if (std.mem.indexOf(u8, name, "disk_") == null) init_stick.root_module.addImport(name, module);
+    for ([_]*std.Build.Step.Compile{ init_task, init_stick }, [_]bool{ false, true }) |task, stick| {
+        const o = b.addOptions();
+        o.addOption(bool, "stick", stick);
+        task.root_module.addOptions("options", o);
     }
     // The same for a real machine's screen, a page at a time.
     const devices_paged = userImage(b, b.fmt("devices-paged-roottask{s}", .{suffix}), "user/devices/main.zig", user_target, optimize);
@@ -3498,6 +3517,7 @@ fn configure(
         .keyboard = keyboard_task,
         .keyboard_paged = keyboard_paged,
         .init = init_task,
+        .init_stick = init_stick,
         .disk = disk_task,
         .net = net_task,
         .gpu = gpu_task,
@@ -3623,6 +3643,20 @@ fn screenCheck(b: *std.Build, ppm: *std.Build.Module, host: std.Build.ResolvedTa
             .{ .name = "ppm", .module = ppm },
         },
     });
+}
+
+/// QEMU's two disks, a virtio one and an NVMe one, both with what tools/diskimg writes. What
+/// is written to them QEMU keeps for itself.
+fn addDisks(run: *std.Build.Step.Run, image: std.Build.LazyPath, platform: bool) void {
+    run.addArgs(&.{ "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=8.0" });
+    run.addArg("-drive");
+    run.addPrefixedFileArg("format=raw,if=none,id=disk0,snapshot=on,file=", image);
+    run.addArgs(&.{ "-device", if (platform) "virtio-blk-pci,drive=disk0,bus=rp0,disable-legacy=on,iommu_platform=on" else "virtio-blk-pci,drive=disk0,bus=rp0" });
+    // The same image on an NVMe disk, but for a sector that can't
+    // be read (pattern.zig).
+    run.addArg("-drive");
+    run.addPrefixedFileArg("driver=raw,if=none,id=disk1,snapshot=on,file.driver=blkdebug,file.inject-error.0.event=none,file.inject-error.0.iotype=read,file.inject-error.0.sector=4003,file.inject-error.0.errno=5,file.image.driver=file,file.image.filename=", image);
+    run.addArgs(&.{ "-device", "nvme,drive=disk1,serial=zel4" });
 }
 
 fn qemuArgs(cpu: []const u8, kvm: bool) [12][]const u8 {

@@ -4617,7 +4617,7 @@ Steps, each with its own commit:
 5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
    at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
 
-*Status: steps 1 to 4 done (2027-01-01).*
+*Status: steps 1 to 5 done (2027-01-01), but for the boot of the stick's `init` on the machine, which is open.*
 
 **Step 1, processes that can be taken back** (`user/mem`, `user/proc`, `user/rt`, `user/user.ld`, `user/dma`):
 
@@ -4716,6 +4716,25 @@ Steps, each with its own commit:
 - A try that took too long has shown nothing. All is taken back then, without a word, and another child does the same, up to five times. What is printed is the last one's, so a fault in what is tested still fails.
 - Checked on both kernels, with KVM and the emulator, in four configurations (one behind `intel-iommu`): boots whose first two tries are held up for 110 ms print what others do, by `bootlog-diff`, but for the addresses and sizes of the changed image; and boots that are always too slow fail.
 - Limit: a try that is given up although its transfer did reach the IOMMU (ended between 90 and 100 ms) leaves that fault's line once more. `bootlog-diff` drops one such repetition, not two.
+
+**Step 5** (`user/init`, `user/disk`): disks as services, all together, and the stick's `init`.
+
+- `user/disk/device.zig` has what the parent of a disk's driver does, out of `user/disk/main.zig`, which uses it too; `Disk` there is a disk with what outlives its drivers: its I/O space, its DMA memory, and the data buffer, which is mapped into one client at a time and taken out of it before that ends. `init` takes the first `virtio-blk` and the first NVMe disk there is.
+- The same two driver programs run under `user/disk` and under `init`, told by their argument. Under `init` they say when they are ready and answer when asked whether they are well, also while they wait for the disk. Asked ten times during one request, a driver gives its disk up by a panic, and the next one resets it. A call of its clients is answered with how many requests this driver has had (but for those for the size), by which a client sees that another one has come.
+- A disk's driver is asked only while a program runs that may call it: asked each second while idle, it kept the time service waking `watch`, and the program that wants to see no interrupts while nobody waits never saw that.
+- `user/init/sectors.zig`, two processes: one reads the disk on and on and compares, the other has the driver crash, and on the NVMe disk hang as well. No sector was wrong, and no call was lost. Then the reader leaves the virtio disk alone for seven seconds, and the same driver has to be there still. `numbers.zig` uses all at once: sectors' numbers are typed, and read from both disks; the virtio disk's driver crashes after the first. Who has lines typed shares `typed.zig`.
+- **The stick's `init`** (`init-stick-roottask`) has no disk driver in its image, nor the code that finds, resets and starts a disk, and the compiler refuses a disk in its table. Its program, `stopwatch.zig`, shows the time with each line, for a watch, has the keyboard's driver crash and hang, and sums up for a photo. It waits half an hour for a key.
+- Found on the way: a key that ended one program was let go in the next, which counted that as a key that had not been down. A program takes no key now that went down before it had the keys. And `init` counted the pieces of device memory that a disk's registers are cut from as lost; they stay, whoever has them. The slots a program leaves were not looked at if a service failed meanwhile, as one always does with these; now only if one was given up.
+- Planted: twelve bugs, all of which `test-init` catches now: a buffer that stays mapped after its client, a disk's memory that is kept, a driver that is not asked, or asked while idle, that does not answer when idle, takes the question for a call, or does not say that it is ready, a key from before, one disk in the place of the other, a wrong byte, a driver that nobody can break, and a disk that never answers.
+  Three got by at first, and led to the pause at the end of `sectors.zig` and the check of the slots above. The last, in Debug and ReleaseSafe: three drivers give up after ten seconds each, then the disk is given up, and its clients are told that there is none.
+- **The matrix, the first time** (2027-01-01, on the development machine, where other programs kept up to six threads busy): both KVM runs passed; under the emulator three boots failed, and the run in ReleaseSafe was stopped before its end.
+  - `init` twice (ReleaseSafe): "too early, by our clock". A mistake in `sleepers.zig`, there since step 3: it asked the service for the time first and looked at its own clock after that, so being held up in between made a sleep look too short. With 5 ms planted there the old order fails and the new one passes.
+  - zeL4's four-core sel4test in the SKIM-window configuration (Debug): `SCHED0000`, `counter != old_counter`: a thread that counts had not run during two ticks of 10 ms. Upstream's source calls the test flaky, and the reference has failed it here as well (M8). The kernel is the same as before M21.
+- **The matrix, the second time** (2027-01-01, all of it again after `sleepers.zig` was changed, on three other machines: one run on a Ryzen 5 3600, three on two Ryzen 5 5500) passes under KVM and the emulator, in Debug and ReleaseSafe, with one rerun. `SCHED0000` passed in all four. Under KVM in ReleaseSafe:
+  - the reference's four-core sel4test hung after `TIMER0002` (`test-sel4test-smp`); run again by itself, it passed.
+  - ten boots of `test-init` and `test-usb` did not start: the folder's path was too long for the socket by which `qemu-check` presses keys (108 characters). Both groups were run again in full from a shorter path, and passed.
+- Limits: one client for each disk at a time, and the buffer is the only one. A write that is made twice writes the same twice; nothing here writes under `init`. Programs that lack a service are not started. The time limit of ten questions is for any request, also for a flush.
+- Not tested: a disk that does not answer, but by a planted bug; a real machine, which has the stick's `init` only. **The disk of `weak-agent` is not touched.**
 
 Decisions, as proposed (approved 2027-01-01):
 

@@ -19,10 +19,19 @@ pub const badge_asked: u64 = 1 << 33;
 pub const door = 12;
 pub const trials = 16;
 
+/// The disks, and where a second one's data buffer is mapped. The first one's is where
+/// user/disk/protocol.zig says.
+pub const disks = 20;
+pub const second_data = 0x2000_3100_0000;
+/// What sectors.zig does to a disk's driver.
+pub const how_crash = 1;
+pub const how_hang = 2;
+
 /// Threads of services, for programs that break them.
 pub const threads = 32;
-/// The first is the time service's, and the keyboards' drivers' come behind that.
-pub const thread_time = 0;
+/// The first is that of a service there is one of, and the keyboards' drivers' come
+/// behind that.
+pub const thread_only = 0;
 pub const thread_keyboards = 1;
 
 /// From watch.zig, no words. The answer: for how many microseconds to sleep now, or 0:

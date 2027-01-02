@@ -16,8 +16,8 @@ comptime {
     if (msgs.sector != virtio.blk.sector) @compileError("sectors differ");
 }
 
-pub fn main(_: usize) void {
-    const s = serve.start();
+pub fn main(arg: usize) void {
+    const s = serve.start(arg);
     const device: virtio.Device = .{
         .common = @ptrFromInt(msgs.common),
         .notify = serve.slice(msgs.notify, s.notify_len),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// The root task of the system (M21; step 4): it starts the services, each a process
+// The root task of the system (M21; step 5): it starts the services, each a process
 // of its own, and the programs that use them, by a table that says what each may
 // reach. It is the only one that prints: what the others say they send here.
 //
@@ -25,6 +25,8 @@ const host = @import("host");
 const usb = @import("usb");
 const clock = @import("clock");
 const xhci = @import("xhci");
+const disk = @import("disk");
+const options = @import("options");
 const slots = @import("slots.zig");
 const Failures = @import("failures.zig").Failures;
 const Output = @import("output.zig").Output;
@@ -45,7 +47,7 @@ comptime {
 // ---- the table ----
 
 /// An endpoint that outlives the processes at its ends.
-const Door = enum { keys, time, trial0, trial1, trial2, trial3 };
+const Door = enum { keys, time, virtio_disk, nvme_disk, trial0, trial1, trial2, trial3 };
 
 /// What a process may reach.
 const Reach = struct {
@@ -54,6 +56,8 @@ const Reach = struct {
     /// To send, or to hear, or to ask and be answered; and the last as a client that
     /// there is no room for, to see that refused. Nobody may pass caps through one.
     way: enum { in, out, ask, ask_beyond },
+    /// Of a disk's client, the only one while it runs: where the data buffer is mapped.
+    data: ?usize = null,
 };
 
 /// How a process is woken when its time has come, if it has any.
@@ -75,6 +79,8 @@ const Service = struct {
         none,
         timer,
         usb_controller: struct { class: u24, most: usize },
+        /// The first one of its kind.
+        disk: disk.Kind,
     },
     image: []const u8,
     priority: Word,
@@ -84,7 +90,8 @@ const Service = struct {
     woken: Waking = .none,
     /// Its clients wait for no answer of its, and may not listen for long: only while
     /// one does has it to answer us. Or it always has to, when signalled with this badge.
-    asked: union(enum) { never, always: Word, while_heard: Word } = .never,
+    /// Or only while there is a client that may ask it, so that nobody is woken for one that is idle.
+    asked: union(enum) { never, always: Word, while_heard: Word, while_used: Word } = .never,
     /// So many seconds it may take to start.
     patience: usize = 30,
     /// For a service without a device.
@@ -101,10 +108,12 @@ const Program = struct {
     room: usize,
     reaches: []const Reach,
     woken: Waking,
-    /// Without it, it is not started.
+    /// Without it, it is not started. Nor without a service that it asks.
     needs_keyboard: bool = false,
-    /// It gets the threads of services with this device, to break them.
-    breaks: ?std.meta.Tag(@FieldType(Service, "device")) = null,
+    /// It gets the threads of the services behind this door, to break them.
+    breaks: ?Door = null,
+    /// For a program without a keyboard: 0 to 15.
+    arg: Word = 0,
 };
 
 /// A service that fails in the way with that number (trial.zig).
@@ -126,8 +135,14 @@ fn trial(comptime n: u8) Service {
 }
 const trial_doors = [_]Door{ .trial0, .trial1, .trial2, .trial3 };
 
-/// In this order. A program is started and ends before it goes on.
-const table = [_]union(enum) { service: Service, program: Program }{
+const Entry = union(enum) { service: Service, program: Program };
+
+/// In this order. A program is started and ends before it goes on. On the USB stick, which
+/// is for machines with disks of somebody's, there is no driver for them, not even in the
+/// image.
+const table: []const Entry = if (options.stick) &(services ++ on_stick) else &(services ++ in_qemu);
+
+const services = [_]Entry{
     .{ .service = .{
         .name = "time",
         .device = .timer,
@@ -161,6 +176,68 @@ const table = [_]union(enum) { service: Service, program: Program }{
         // It waits until the keys it sends are taken.
         .asked = .{ .while_heard = usb.msgs.badge_asked },
     } },
+};
+
+comptime {
+    if (options.stick) for (table) |x| switch (x) {
+        .service => |s| if (s.device == .disk) @compileError("a disk's driver on the stick"),
+        .program => {},
+    };
+}
+
+const on_stick = [_]Entry{
+    .{ .program = .{
+        .name = "stopwatch",
+        .image = @embedFile("init_stopwatch_elf"),
+        .priorities = &.{90},
+        .room = 64 * 1024,
+        .reaches = &.{
+            .{ .door = .keys, .slot = usb.msgs.slot_keys, .way = .in },
+            .{ .door = .time, .slot = slots.time, .way = .ask },
+        },
+        .woken = .{ .bound = slots.badge_woken },
+        .needs_keyboard = true,
+        .breaks = .keys,
+    } },
+};
+
+/// A disk's driver.
+fn diskService(comptime name: []const u8, comptime kind: disk.Kind, comptime door: Door) Service {
+    return .{
+        .name = name,
+        .device = .{ .disk = kind },
+        .image = switch (kind) {
+            .virtio => @embedFile("disk_driver_elf"),
+            .nvme => @embedFile("disk_nvme_driver_elf"),
+        },
+        .priority = 98,
+        .room = 128 * 1024,
+        .reaches = &.{.{ .door = door, .slot = disk.msgs.slot_service, .way = .in }},
+        .asked = .{ .while_used = disk.msgs.badge_asked },
+    };
+}
+
+/// Who reads that disk while this becomes of its driver.
+fn sectors(comptime door: Door, comptime how: Word) Program {
+    return .{
+        .name = "sectors",
+        .image = @embedFile("init_sectors_elf"),
+        // The reader, and who breaks the driver under it.
+        .priorities = &.{ 90, 92 },
+        .room = 64 * 1024,
+        .reaches = &.{
+            .{ .door = .time, .slot = slots.time, .way = .ask },
+            .{ .door = door, .slot = slots.disks, .way = .ask, .data = disk.msgs.data },
+        },
+        .woken = .{ .slot = slots.woken },
+        .breaks = door,
+        .arg = how,
+    };
+}
+
+const in_qemu = [_]Entry{
+    .{ .service = diskService("virtio disk", .virtio, .virtio_disk) },
+    .{ .service = diskService("nvme disk", .nvme, .nvme_disk) },
     .{ .program = .{
         .name = "sleepers",
         .image = @embedFile("init_sleepers_elf"),
@@ -190,7 +267,7 @@ const table = [_]union(enum) { service: Service, program: Program }{
             .{ .door = .trial3, .slot = slots.trials + 3, .way = .ask },
         },
         .woken = .{ .slot = slots.woken },
-        .breaks = .timer,
+        .breaks = .time,
     } },
     .{ .program = .{
         .name = "lines",
@@ -204,7 +281,25 @@ const table = [_]union(enum) { service: Service, program: Program }{
         },
         .woken = .{ .bound = slots.badge_woken },
         .needs_keyboard = true,
-        .breaks = .usb_controller,
+        .breaks = .keys,
+    } },
+    // A third failure of the same disk would be one too many (failures.zig).
+    .{ .program = sectors(.virtio_disk, slots.how_crash) },
+    .{ .program = sectors(.nvme_disk, slots.how_crash | slots.how_hang) },
+    .{ .program = .{
+        .name = "numbers",
+        .image = @embedFile("init_numbers_elf"),
+        .priorities = &.{90},
+        .room = 64 * 1024,
+        .reaches = &.{
+            .{ .door = .keys, .slot = usb.msgs.slot_keys, .way = .in },
+            .{ .door = .time, .slot = slots.time, .way = .ask },
+            .{ .door = .virtio_disk, .slot = slots.disks, .way = .ask, .data = disk.msgs.data },
+            .{ .door = .nvme_disk, .slot = slots.disks + 1, .way = .ask, .data = slots.second_data },
+        },
+        .woken = .{ .bound = slots.badge_woken },
+        .needs_keyboard = true,
+        .breaks = .virtio_disk,
     } },
 };
 
@@ -212,6 +307,13 @@ const table = [_]union(enum) { service: Service, program: Program }{
 
 var machine: host.Machine = undefined;
 var controllers: [usb.msgs.most_drivers]usb.Controller = undefined;
+var disks: std.EnumArray(disk.Kind, disk.Disk) = undefined;
+
+/// None on the USB stick: the compiler leaves out all that follows a call of this.
+inline fn diskOf(kind: disk.Kind) *disk.Disk {
+    if (options.stick) unreachable;
+    return disks.getPtr(kind);
+}
 var doors: std.EnumArray(Door, caps.Endpoint) = undefined;
 /// Ours. A speaker's badge says who it is (badgeOf).
 var ep: caps.Endpoint = undefined;
@@ -278,6 +380,7 @@ const Up = struct {
             .none => u.process.tcb,
             .timer => time.process.tcb,
             .usb_controller => controllers[u.number].process.tcb,
+            .disk => |kind| diskOf(kind).driver.process.tcb,
         };
     }
 };
@@ -426,6 +529,7 @@ fn askedBy(u: *const Up) ?Word {
         .never => null,
         .always => |badge| badge,
         .while_heard => |badge| if (isHeard(u.s)) badge else null,
+        .while_used => |badge| if (isUsed(u.s)) badge else null,
     };
 }
 
@@ -433,6 +537,13 @@ fn askedBy(u: *const Up) ?Word {
 fn isHeard(s: *const Service) bool {
     const p = copies.program orelse return false;
     for (s.reaches) |x| if (x.way == .out) for (p.reaches) |y| if (y.way == .in and y.door == x.door) return true;
+    return false;
+}
+
+/// Whether a program runs that may ask that service.
+fn isUsed(s: *const Service) bool {
+    const p = copies.program orelse return false;
+    for (s.reaches) |x| if (x.way == .in and asks(p.reaches, x.door)) return true;
     return false;
 }
 
@@ -573,6 +684,23 @@ fn launch(who: usize, first: bool) !void {
                 return error.Failed;
             }
         },
+        .disk => |kind| {
+            const d = diskOf(kind);
+            try d.start(.{
+                .image = s.image,
+                .endpoint = ep,
+                .badge = badgeOf(who),
+                .fault_badge = badgeOf(who) + 1,
+                .priority = s.priority,
+                .arg = disk.msgs.arg_service,
+                .room = s.room,
+                .n = wakes[who],
+                .service = doors.get(s.reaches[0].door),
+            });
+            u.state = .runs;
+            try d.h.run(&d.driver, &ear, badgeOf(who), .{});
+            try ear.expect(badgeOf(who), rt.process.ready_label);
+        },
     }
     u.ready = true;
     handThreads();
@@ -618,6 +746,7 @@ fn stop(who: usize) !void {
         .none => try u.process.deinit(),
         .timer => try time.stop(&machine),
         .usb_controller => try controllers[u.number].stop(&machine),
+        .disk => |kind| try diskOf(kind).stop(),
     }
 }
 
@@ -722,15 +851,21 @@ fn standIn(who: usize) !void {
     try u.process.start();
 }
 
+/// Whether that is the service behind this door.
+fn serves(s: *const Service, door: Door) bool {
+    for (s.reaches) |r| if (r.door == door and (r.way == .in or r.way == .out)) return true;
+    return false;
+}
+
 /// The threads of services, for the program that is to break them.
 fn handThreads() void {
     const p = copies.program orelse return;
-    const kind = p.breaks orelse return;
+    const door = p.breaks orelse return;
     var spawner = machine.spawner();
-    for (ups[0..next_up]) |*u| if (u.state == .runs and u.s.device == kind) for (copies.processes[0..p.priorities.len], copies.here[0..p.priorities.len]) |*x, here| if (here) {
+    for (ups[0..next_up]) |*u| if (u.state == .runs and serves(u.s, door)) for (copies.processes[0..p.priorities.len], copies.here[0..p.priorities.len]) |*x, here| if (here) {
         const slot = slots.threads + switch (u.s.device) {
             .usb_controller => slots.thread_keyboards + u.number,
-            else => slots.thread_time,
+            else => slots.thread_only,
         };
         // That of the one before is gone with it.
         x.cnode.delete(slot, x.cnode_bits) catch {};
@@ -788,8 +923,33 @@ fn startDrivers(s: *const Service) !void {
     print("services for {s}: {d}\n", .{ s.name, works });
 }
 
+fn startDisk(s: *const Service, kind: disk.Kind) !void {
+    const f = try disk.find(&machine.config, kind) orelse return print("no {s}\n", .{s.name});
+    const who = enroll(s, 0) orelse return;
+    const name = try std.fmt.bufPrint(&ups[who].name, "{s}: ", .{s.name});
+    output.name(who, name);
+    const a = f.address;
+    print("{s}{x:0>2}:{x:0>2}.{d}, {x:0>4}:{x:0>4}\n", .{ name, a.bus, a.dev, a.func, f.vendor, f.device });
+    const d = diskOf(kind);
+    d.open(&machine, kind, f) catch |e| {
+        fail("{s}error.{s}", .{ name, @errorName(e) });
+        next_up -= 1;
+        return;
+    };
+    // What that took, the MSI-X table, stays. Its memory is for all its drivers.
+    const before = machine.held();
+    try d.prepare(&machine, @backingInt(kind));
+    const prepared = machine.held() - before;
+    print("{s}{s}\n", .{ name, if (begin(who)) "started" else "not started" });
+    ups[who].slots += prepared;
+}
+
 fn startService(s: *const Service) !void {
-    if (s.device == .usb_controller) return startDrivers(s);
+    switch (s.device) {
+        .usb_controller => return startDrivers(s),
+        .disk => |kind| return startDisk(s, kind),
+        else => {},
+    }
     const who = enroll(s, 0) orelse return;
     output.name(who, try std.fmt.bufPrint(&ups[who].name, "{s}: ", .{s.name}));
     if (std.mem.eql(u8, s.name, "watch")) the_watch = who;
@@ -798,7 +958,10 @@ fn startService(s: *const Service) !void {
 
 /// The processes of a program, while it runs.
 const Copies = struct {
+    /// While all of it is there, and runs.
     program: ?*const Program = null,
+    /// The last one that was started.
+    started: *const Program = undefined,
     processes: [most_programs]proc.Process = undefined,
     here: [most_programs]bool = @splat(false),
 
@@ -820,16 +983,38 @@ const Copies = struct {
         var room: [8]usb.Give = undefined;
         for (gives(p.reaches, who, i, &room)) |g| try x.give(&spawner, g.cap, g.slot, g.rights, g.badge);
         try canWake(&spawner, x, who, p.woken, p.reaches);
+        // A disk has one client at a time: the first of them.
+        if (i == 0) for (p.reaches) |r| if (r.data) |at| try diskBehind(r.door).share(x, at);
     }
 
     fn end(c: *Copies, i: usize) !void {
         output.gone(first_program + i) catch {};
+        if (i == 0 and c.here[i]) for (c.started.reaches) |r| if (r.data != null) try diskBehind(r.door).unshare();
         if (c.here[i]) try c.processes[i].deinit();
         c.here[i] = false;
     }
 };
 
 var copies: Copies = .{};
+
+fn diskBehind(door: Door) *disk.Disk {
+    return diskOf(switch (door) {
+        .virtio_disk => .virtio,
+        .nvme_disk => .nvme,
+        else => unreachable, // the table
+    });
+}
+
+/// The first service that it asks and that there is not. One that was given up answers.
+fn lacks(p: *const Program) ?Door {
+    for (p.reaches) |r| {
+        if (r.way != .ask) continue;
+        for (ups[0..next_up]) |*u| {
+            if (u.state != .off and serves(u.s, r.door)) break;
+        } else return r.door;
+    }
+    return null;
+}
 
 /// Another one for each service that has failed.
 fn look() void {
@@ -842,6 +1027,7 @@ fn look() void {
 fn runProgram(p: *const Program) !void {
     const n = p.priorities.len;
     std.debug.assert(n <= most_programs);
+    copies.started = p;
     defer {
         copies.program = null;
         for (0..n) |i| copies.end(i) catch |e| fail("{s}: error.{s}", .{ p.name, @errorName(e) });
@@ -851,7 +1037,7 @@ fn runProgram(p: *const Program) !void {
     var drivers: usize = 0;
     for (ups[0..next_up]) |*u| drivers += @intFromBool(u.state == .runs and u.s.device == .usb_controller);
     const base = micros() + 1_000_000;
-    for (0..n) |i| try copies.start(p, i, if (p.needs_keyboard) drivers else base << 3 | i);
+    for (0..n) |i| try copies.start(p, i, if (p.needs_keyboard) drivers else base << 8 | p.arg << 4 | i);
     for (&ups) |*u| u.unanswered = 0;
     copies.program = p;
     handThreads();
@@ -896,9 +1082,20 @@ fn finish(who: usize) !void {
         // Its driver could not be stopped: then its memory is nobody else's.
         if (c.pool.range.used == 0) try c.finish();
     }
+    if (u.s.device == .disk) {
+        const d = diskOf(u.s.device.disk);
+        expectEq("  pages still in use, but for the data", d.pool.range.used - disk.pagesFor(disk.msgs.data_len), 0);
+        try d.finish();
+    }
     if (!was_given_up) expectEq("  slots with what it had", u.slots -% (before - machine.held()), 0);
     u.state = .off;
     output.gone(who) catch {};
+}
+
+fn countGivenUp() usize {
+    var n: usize = 0;
+    for (ups[0..next_up]) |*u| n += @intFromBool(u.state == .given_up);
+    return n;
 }
 
 fn run(bi: *const t.seL4_BootInfo) !void {
@@ -911,7 +1108,7 @@ fn run(bi: *const t.seL4_BootInfo) !void {
     print("{s} an IOMMU\n", .{if (machine.iommu() == null) "without" else "with"});
     try time.find(&machine);
     origin = usb.common.rdtsc();
-    for (&table) |*x| switch (x.*) {
+    for (table) |*x| switch (x.*) {
         .service => |*s| {
             try startService(s);
             look();
@@ -921,11 +1118,16 @@ fn run(bi: *const t.seL4_BootInfo) !void {
                 print("no keyboard: {s} is not started\n", .{p.name});
                 continue;
             }
+            if (lacks(p)) |door| {
+                print("no {s}: {s} is not started\n", .{ @tagName(door), p.name });
+                continue;
+            }
             const before = machine.held();
-            const failed = count;
+            const given_up = countGivenUp();
             runProgram(p) catch |e| fail("{s}: error.{s}", .{ p.name, @errorName(e) });
-            // One that was given up meanwhile has left slots, and who stands in for it has some.
-            if (count == failed) expectEq("  slots with what it had", machine.held() -% before, 0);
+            // One that was replaced meanwhile has as much as before (replace). One that was
+            // given up has left slots, and who stands in for it has some.
+            if (countGivenUp() == given_up) expectEq("  slots with what it had", machine.held() -% before, 0);
         },
     };
     print("failures of services: {d}\n", .{count});
@@ -945,6 +1147,7 @@ pub fn main(bi: *const t.seL4_BootInfo) void {
     output.name(me, "init: ");
     ticks = host.mhz(bi) * 1000;
     usb.common.ticks = ticks;
+    disk.second = ticks * 1000;
     rt.print("ZEL4-INIT-BEGIN\n", .{});
     run(bi) catch |e| fail("error.{s}", .{@errorName(e)});
     failures += usb.common.failures;

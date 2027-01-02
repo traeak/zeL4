@@ -26,20 +26,37 @@ pub fn slice(at: usize, len: usize) []volatile u8 {
     return @as([*]volatile u8, @ptrFromInt(at))[0..len];
 }
 
+/// Whether user/init is the parent (msgs.arg_service).
+var is_service = false;
+
+fn tell(label: Word) void {
+    parent.send(caps.message(label, 0, 0));
+}
+
 /// What the parent has to say, once the disk was given to us.
-pub fn start() msgs.Start {
+pub fn start(arg: usize) msgs.Start {
+    is_service = arg & msgs.arg_service != 0;
+    if (is_service) rt.sayTo(rt.process.slot_parent);
     _ = parent.call(caps.message(msgs.label_start, 0, 0));
     var s: msgs.Start = undefined;
     inline for (@typeInfo(msgs.Start).@"struct".field_names, 0..) |name, i| @field(s, name) = caps.getMR(i);
     return s;
 }
 
+/// The parent asks once a second. A disk that takes so long for one request has failed.
+const most_asked = 10;
+
 /// Sleep until the disk has done it.
 fn finish(d: anytype, token: u16) !msgs.Status {
     // An interrupt is a hint, and one may be left from before.
+    var asked: usize = 0;
     const a = while (true) {
         if (try d.take()) |a| break a;
-        _ = interrupt.wait();
+        if (interrupt.wait() & msgs.badge_asked == 0) continue;
+        // We are well, but the disk may not be. Who comes after us resets it.
+        asked += 1;
+        if (asked == most_asked) return error.DiskDoesNotAnswer;
+        tell(rt.process.alive_label);
     };
     if (a.token != token) return error.Broken;
     return switch (a.status) {
@@ -82,14 +99,24 @@ fn serve(d: anytype, s: *const msgs.Start, op: msgs.Op, words: [3]Word, crash: ?
 /// registers, for the driver that has to crash.
 pub fn serveAll(d: anytype, s: *const msgs.Start, behind: usize) noreturn {
     var requests: u64 = 0;
+    var transfers: u64 = 0;
+    if (is_service) tell(rt.process.ready_label);
     var m = service.recv();
     while (true) {
+        // A signal changes the badge only. An interrupt may be left from before.
+        if (msgs.badge_interrupt <= m.badge) {
+            if (m.badge & msgs.badge_asked != 0) tell(rt.process.alive_label);
+            m = service.recv();
+            continue;
+        }
         requests += 1;
         const words = [3]Word{ caps.getMR(0), caps.getMR(1), caps.getMR(2) };
         // The words that were not sent are not the client's.
         const op: msgs.Op = if (m.info.get_length() < 3) @fromBackingInt(@intCast(0)) else @fromBackingInt(@intCast(m.info.get_label()));
+        transfers += @intFromBool(op != .size);
         const status = serve(d, s, op, words, if (requests == s.crash_at) behind else null) catch |e| @panic(@errorName(e));
         caps.setMR(0, d.capacity);
-        m = service.replyRecv(caps.message(@backingInt(status), 1, 0));
+        caps.setMR(1, transfers);
+        m = service.replyRecv(caps.message(@backingInt(status), 2, 0));
     }
 }

@@ -45,7 +45,7 @@ fn rdtsc() u64 {
     return @as(u64, hi) << 32 | lo;
 }
 
-/// In ticks since it started.
+/// In ticks since the time began.
 fn now() u64 {
     return rdtsc() - started;
 }
@@ -72,7 +72,7 @@ fn answer(client: Word, info: caps.MessageInfo) Answer {
     if (msgs.most_clients <= client) return refused;
     const word = caps.getMR(0);
     const words: usize = switch (info.get_label()) {
-        msgs.label_in, msgs.label_at, msgs.label_forget => 1,
+        msgs.label_in, msgs.label_at => 1,
         else => 0,
     };
     if (info.get_length() != words) return refused;
@@ -92,10 +92,6 @@ fn answer(client: Word, info: caps.MessageInfo) Answer {
             caps.setMR(0, interrupts);
             caps.setMR(1, list.waiting());
             return .{ msgs.label_done, 2 };
-        },
-        msgs.label_forget => {
-            if (client != 0 or msgs.most_clients <= word) return refused;
-            _ = list.cancel(word);
         },
         else => return refused,
     }
@@ -121,6 +117,7 @@ fn run() !void {
     rt.print("an interrupt of the PIT: {s}\n", .{if (good) "comes" else "FAIL: none comes"});
     caps.setMR(0, @intFromBool(!good));
     _ = parent.call(caps.message(msgs.label_ready, 1, 0));
+    started = caps.getMR(0);
     var m = asked.recv();
     while (true) {
         // A signal changes the badge only: the rest is from the message before.

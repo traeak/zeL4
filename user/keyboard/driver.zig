@@ -35,6 +35,9 @@ const parent: caps.Endpoint = .from(rt.process.slot_parent);
 const interrupt: caps.Notification = .from(msgs.slot_interrupt);
 const client: caps.Endpoint = .from(msgs.slot_client);
 var time: ?Time = null;
+/// A key that is held is told again. Not without the time service, if that is given up:
+/// whoever gets the keys would not run if this one looked at the time all along.
+var repeats = true;
 
 const Controller = xhci.Controller(common.Registers);
 const Device = xhci.Device(Controller);
@@ -90,7 +93,8 @@ fn start(s: msgs.Start) !void {
     c.go();
     const end = common.now() + 1000;
     const came = while (true) {
-        if (interrupt.poll() != 0) break true;
+        // The time, and its parent, signal it too.
+        if (interrupt.poll() & msgs.badge_interrupt != 0) break true;
         if (end < common.now()) break false;
     };
     print("  a command, by interrupt: {s}\n", .{if (came) "done" else "no interrupt came"});
@@ -156,8 +160,12 @@ fn listen() !noreturn {
         for (keyboards.all(), 0..) |*k, i| if (k.keys.repeat(common.now())) |again| tell(i, again);
         if (time) |x| {
             // One that is not needed any more, as the key went up, does no harm.
-            if (keyboards.repeatAt()) |at| try x.wakeIn((at -| common.now()) * 1000);
-            if (interrupt.wait() & msgs.badge_interrupt == 0) continue;
+            if (repeats) if (keyboards.repeatAt()) |at| x.wakeIn((at -| common.now()) * 1000) catch {
+                repeats = false;
+            };
+            const came = interrupt.wait();
+            if (came & msgs.badge_asked != 0) parent.send(caps.message(rt.process.alive_label, 0, 0));
+            if (came & msgs.badge_interrupt == 0) continue;
         } else if (!keyboards.anyDown()) {
             _ = interrupt.wait();
         } else if (interrupt.poll() == 0) {
@@ -201,6 +209,7 @@ pub fn main(arg: Word) void {
         fail("error.{s}, code {d}", .{ @errorName(e), c.code });
         break :failed false;
     };
+    ready.works = @intFromBool(works);
     ready.lines = common.lines;
     ready.failures = common.failures;
     common.put(0, ready);

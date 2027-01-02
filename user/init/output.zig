@@ -9,7 +9,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 
-pub const most_speakers = 16;
+pub const most_speakers = 24;
 
 pub const Output = struct {
     w: *Writer,

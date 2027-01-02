@@ -6,7 +6,7 @@
 const std = @import("std");
 
 /// How many can wait at a time. Each client has one alarm.
-pub const most = 16;
+pub const most = 24;
 
 pub const Alarms = struct {
     at: [most]?u64 = @splat(null),

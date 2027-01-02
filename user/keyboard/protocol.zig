@@ -24,9 +24,11 @@ pub const slot_interrupt = 8;
 pub const slot_client = 9;
 /// The time service (user/time), if its argument says that it has it.
 pub const slot_time = 10;
-/// What signals its notification: its controller, and the time.
+/// What signals its notification: its controller, the time, and its parent, which
+/// wants to know whether it is well (rt.process.alive_label).
 pub const badge_interrupt = 1;
 pub const badge_time = 2;
+pub const badge_asked = 4;
 /// Bits of its argument: its parent prints what it says; it has the time.
 pub const arg_say = 1;
 pub const arg_time = 2;
@@ -63,6 +65,8 @@ pub const Ready = struct {
     devices: u64 = 0,
     keyboards: u64 = 0,
     set_up: u64 = 0,
+    /// It listens to them. If not, it does nothing any more.
+    works: u64 = 0,
 };
 pub const Keyboard = struct {
     port: u64,

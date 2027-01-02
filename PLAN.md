@@ -4617,7 +4617,7 @@ Steps, each with its own commit:
 5. **Disks, all together, and the stick.** `virtio-blk` and NVMe as services, with the keyboard and the time in one boot; a program reads lines from the keyboard, and sectors from a disk while its driver is replaced. An entry "zeL4 SKIM: init" on the stick,
    at the top level and first, with the keyboard and the time. *Check: all of it in QEMU, also behind both kinds of IOMMU. On the machine: lines typed, a clock beside them that agrees with a watch over a minute, and a driver that is replaced.*
 
-*Status: steps 1 to 3 done (2027-01-01).*
+*Status: steps 1 to 4 done (2027-01-01).*
 
 **Step 1, processes that can be taken back** (`user/mem`, `user/proc`, `user/rt`, `user/user.ld`, `user/dma`):
 
@@ -4683,6 +4683,32 @@ Steps, each with its own commit:
 - **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe: a second run, in full, of all 24 groups, after the fault above had failed one of the first run's. Nothing in it was run again.
 - Limits: the time is right as far as the kernel's measure of the time stamp counter is, and nothing here checks that against another clock (step 5 does, with a watch). One alarm for each client. If the service fails, whoever asks it waits forever (step 4).
 - Not tested: a real machine; an I/O APIC pin that is active low or on a level, but in the host tests.
+
+**Step 4, services that fail** (`user/init`, `user/time`, `user/keyboard/driver.zig`):
+
+- **`init` waits nowhere but at its endpoint,** and never calls or sends to a service: if that crashed meanwhile, the crash would be a message at an endpoint that nobody listens to. So it has the time from the time stamp counter itself, and that time passes it hears from a process, `watch.zig`, which sleeps by the time service and
+  calls `init` once a second, or not at all while nothing is watched.
+- **What a failure is:** a fault, an end, a driver that says that it can't go on, something else than it may send, a start that takes too long, and no answer when asked. A service is asked by a signal, and sends a message. It hangs if it answered none of four such questions, one a second; until it has said that it is ready only its start may not take too long. Seconds are counted by who asks,
+  so a machine that stands still does not make a service late. What becomes of whom is noted where messages are taken, and dealt with in one place, so a failure while another service is being replaced is the next one's turn.
+- **The keyboard's driver is asked only while a program listens to its keys.** Else it may rightly wait until somebody takes one. So when it hangs without a listener nobody notices, until there is one.
+- **Replacing:** the service is stopped, its device reset, all it had is taken back, and another one gets the same; then the threads of its clients are resumed, which has the kernel start anew what they wait for. That is a call the old one had taken, and does no harm to a thread that waits for something else; but a call that another service
+  has taken at that moment is made twice. Slots and memory in use are compared with before, each time.
+- **A time service that is replaced** goes on with the same time, and all its clients are signalled, as their alarms are lost: who is woken too early sets his again. The notifications by which clients are woken belong to `init` now, one for each client's number, and outlive everyone; so the service need not forget a client any more.
+  An alarm of one that is gone stays until its time, and wakes nobody, or the next with that number too early.
+- **Giving up,** after three failures within a minute (`failures.zig`, with host tests): a small process takes the service's place (`gone.zig`) and answers each call by "there is none", or tells that once to the program that gets the keys. A keyboard's driver without the time service sends keys all the same, but none again while it is held.
+- **Checked** in each boot of `test-init`, thirteen failures in the same order each time: `trial.zig`'s four services crash at the start, hang at the start, hang with a call taken, crash after an answer, crash with a call taken, end, and crash each time; a program has the time service crash while it sleeps by it, and another has the keyboard's driver
+  crash, and hang, and has a line typed after each. The last two break a service from outside, by its thread, which `init` gives to them by the table.
+- Planted: fourteen bugs, all of which `test-init` catches, one only after it expected the number of failures: a process that is not taken back (`init` faults itself then, as it polls a notification bound to a thread that should be gone), a slot and a page lost with each replacement, clients that are not resumed or not signalled, failures that are not counted, a controller that is not reset, a time that begins anew, services that are never asked, asked when they may not listen, or never late, nobody in the
+  place of one that was given up, a watch that is not woken, and an alarm that is not set again. By hand, and not in the step: the keyboard, the time service and the watch given up.
+- **The matrix** (2027-01-01) passes under KVM and the emulator, in Debug and ReleaseSafe, with reruns: 23 of its 28 groups passed at once, and seven boots in the other five failed. Each failed step was run again by itself, on the same sources:
+  - KVM, Debug: the reference's four-core sel4test hung in `MULTICORE0003` (`test-sel4test-skim`). Passed when rerun.
+  - Emulator: **`devices` was too slow again** in three boots: the device was not a bus master again within 90 ms. Debug: the reference in `test-bootlog-iommu`, zeL4 in `test-pci`; both passed when rerun. ReleaseSafe: the reference in `test-ref-smp` (EPYC-Rome), where the next check failed as well, as none of the 8 bytes had been written.
+    Its first rerun failed too, in `devices` on another CPU model (EPYC); which check is not known, as the log was partly overwritten. The second rerun passed.
+  - Emulator, Debug, `test-grub`: three boots (two of the reference's) ran to their normal end, but `qemu-check` returned an error afterwards, all within 7 seconds, and output of at least two is missing from the log in `/tmp`. That was probably full, which nothing recorded. In the rerun of all of `test-grub` these passed, and one boot of zeL4 in `test-pci-grub` missed the 90 ms; that step, run once more, passed.
+  - Step 4 is not the cause in `devices`: its programs are the same as step 3's, byte for byte, but for debug information, and the kernel's sources are unchanged. The check depends on how fast the emulator runs; to be changed in a commit of its own.
+- Limits: a time service that hangs is not noticed, as nobody else tells that time passes (a crash is); nor is any other hang after the time service or the watch was given up. A service that runs on and on below the watch's priority keeps all below it from running until it is late. A program that does not take its keys for four seconds makes their driver look as if it hung.
+  A controller's driver that can't be made, for want of memory, leaves what it had been given by then, and the next one fails too. Two keyboards, of which one is given up: written, not tried. What is typed while there is no driver is lost (M20).
+- Not tested: a real machine; a device that can't be reset.
 
 Decisions, as proposed (approved 2027-01-01):
 

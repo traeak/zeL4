@@ -25,6 +25,8 @@ pub const Driver = struct {
     room: usize,
     /// Ticks of the time stamp counter in a millisecond.
     ticks: u64,
+    /// What that was when the time began. The next service goes on from there.
+    origin: u64,
     /// Where it is asked. It outlives the service.
     asked: caps.Endpoint,
 };
@@ -37,6 +39,7 @@ pub const Clock = struct {
     /// Our cap of the ports.
     ports: Word,
     interrupt: irq.Interrupt,
+    origin: u64,
 
     /// Channel 0 counts down once from here, and then stays as it is: 0 is the most
     /// there is, 55 ms. The kernel leaves it running over and over, and choosing
@@ -58,6 +61,7 @@ pub const Clock = struct {
     pub fn start(c: *Clock, h: *host.Machine, d: Driver) !void {
         const o = &h.objects;
         c.asked = d.asked;
+        c.origin = d.origin;
         c.ports = o.slots.alloc() orelse return error.OutOfSlots;
         errdefer o.slots.free(c.ports);
         try caps.X86_IOPortControl.from(t.seL4_CapIOPortControl).issue(0x40, 0x43, o.cnode, c.ports, 64);
@@ -86,30 +90,23 @@ pub const Clock = struct {
         try c.process.start();
         try ear.expect(badge, msgs.label_ready);
         const failures = caps.getMR(0);
-        caps.reply(caps.message(0, 0, 0));
+        caps.setMR(0, c.origin);
+        caps.reply(caps.message(0, 1, 0));
         if (failures != 0) return error.NoInterrupt;
     }
 
-    /// The service as its parent may ask it, as client 0.
-    pub fn time(c: *const Clock) msgs.Time {
-        return .{ .ep = c.asked };
-    }
-
     /// From now on that client has this notification signalled, with the badge. What
-    /// the client asks with is the endpoint, with its number for a badge.
+    /// the client asks with is the endpoint, with its number for a badge. The notification
+    /// has to outlive the service, as the kernel complains of a signal to what is gone.
     pub fn meet(c: *Clock, h: *host.Machine, client: usize, n: caps.Notification, badge: Word) !void {
         var spawner = h.spawner();
-        try c.process.give(&spawner, n.any(), msgs.slot_wake + client, t.seL4_CanWrite, badge);
+        const slot = msgs.slot_wake + client;
+        // There may have been another client with that number.
+        try c.process.cnode.delete(slot, c.process.cnode_bits);
+        try c.process.give(&spawner, n.any(), slot, t.seL4_CanWrite, badge);
     }
 
-    /// That client is about to go: it is not to be woken any more, as the kernel
-    /// complains of a signal to what is gone. Its number is another's then.
-    pub fn forget(c: *Clock, client: usize) !void {
-        try c.time().forget(client);
-        try c.process.cnode.delete(msgs.slot_wake + client, c.process.cnode_bits);
-    }
-
-    /// The end of it. Nobody may ask it any more.
+    /// The end of it, whatever it is doing. Who has asked it has no answer.
     pub fn stop(c: *Clock, h: *host.Machine) !void {
         try c.process.stop();
         // With the last cap of the handler the kernel masks the pin. Only then the PIT

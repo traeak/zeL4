@@ -1,11 +1,30 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Where user/init puts what its programs get, besides the keys (M21 step 3).
+// Where user/init puts what its processes get, besides the keys (M21 steps 3 and 4), and
+// what they say to it.
 
-/// The time service, and for the sleepers the notification it signals.
+/// The time service, and for those who wait for nothing else the notification it signals.
 pub const time = 9;
 pub const woken = 10;
 /// The time service again, as a client that it has no room for.
 pub const beyond = 11;
-/// The badge of what wakes `lines`. No driver has it.
+/// The badges of what wakes those whose threads are bound to it: the time, and
+/// init, which asks a service whether it is well. No driver, and no client, has them.
 pub const badge_woken: u64 = 1 << 32;
+pub const badge_asked: u64 = 1 << 33;
+
+/// Where a service that stands for others hears its clients (trial.zig), and these ask
+/// it. And where the one that takes the place of a service that was given up hears or
+/// tells that one's clients (gone.zig).
+pub const door = 12;
+pub const trials = 16;
+
+/// Threads of services, for programs that break them.
+pub const threads = 32;
+/// The first is the time service's, and the keyboards' drivers' come behind that.
+pub const thread_time = 0;
+pub const thread_keyboards = 1;
+
+/// From watch.zig, no words. The answer: for how many microseconds to sleep now, or 0:
+/// until it is signalled.
+pub const label_tick = 0x620;

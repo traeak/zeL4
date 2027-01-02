@@ -5,7 +5,9 @@
 // A client asks, and is answered at once. When its time comes its notification is
 // signalled: the one it waits on for other things too, or one bound to its thread,
 // so that it can wait for whichever comes first. Take that as a hint, and ask what
-// time it is: one may be under way when an alarm is set anew or given up.
+// time it is: one may be under way when an alarm is set anew or given up. If the service
+// fails and there is another, all clients are signalled, and the alarms are lost: who is
+// woken too early sets his again.
 //
 // A client is known by its badge. Each has one alarm.
 
@@ -29,9 +31,10 @@ pub const interrupt_badge: Word = 1 << 32;
 
 // ---- what it is asked ----
 
-/// To its parent: it works, or so many things went wrong.
+/// To its parent: it works, or so many things went wrong. The answer: what the time stamp
+/// counter was when the time began, which is not with this service if there was another.
 pub const label_ready = 0x600;
-/// No words. The answer: microseconds since it started, and ticks of the time stamp
+/// No words. The answer: microseconds since the time began, and ticks of the time stamp
 /// counter in a millisecond.
 pub const label_now = 0x601;
 /// To be woken after so many microseconds, or at that time. An alarm that was set
@@ -42,8 +45,6 @@ pub const label_at = 0x603;
 pub const label_cancel = 0x604;
 /// The answer: how many interrupts came so far, and how many clients wait.
 pub const label_count = 0x605;
-/// From client 0 only, the parent: this client and its notification are about to go.
-pub const label_forget = 0x606;
 /// The labels of answers.
 pub const label_done = 0;
 pub const label_refused = 1;
@@ -60,7 +61,7 @@ pub const Time = struct {
         if (m.get_label() != label_done) return error.Refused;
     }
 
-    /// Microseconds since the service started.
+    /// Microseconds since the first service started.
     pub fn now(c: Time) Error!u64 {
         try c.ask(label_now, &.{});
         return caps.getMR(0);
@@ -88,9 +89,5 @@ pub const Time = struct {
     pub fn count(c: Time) Error!struct { interrupts: u64, waiting: u64 } {
         try c.ask(label_count, &.{});
         return .{ .interrupts = caps.getMR(0), .waiting = caps.getMR(1) };
-    }
-
-    pub fn forget(c: Time, client: usize) Error!void {
-        try c.ask(label_forget, &.{client});
     }
 };

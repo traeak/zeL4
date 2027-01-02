@@ -976,7 +976,7 @@ pub fn build(b: *std.Build) void {
             "-device", "usb-hub,bus=x0.0,port=5",
             "-device", "usb-tablet,bus=x0.0,port=6",
         };
-        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 7", "> Hellx\r\n> Hello, ", "lines: 2" };
+        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 8", "> Hellx\r\n> Hello, ", "lines: 2", "trial 3: given up", "trial 2, asked: there is none\r\ntrial 3, asked: there is none", "the time goes on\r\nand wakes who slept", "driver crashes\r\ninit: keyboard 0: crashed", "driver hangs\r\ninit: keyboard 0: does not answer", "init: failures of services: 13" };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -994,8 +994,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .says = init_says },
             .{ .name = "vtd", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .says = init_says },
             .{ .name = "amd", .init = true, .task = iommu.init, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .says = init_says },
-            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2" } },
-            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started" } },
+            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2", "driver hangs\r\ninit: keyboard 1: does not answer", "init: failures of services: 13" } },
+            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started", "init: failures of services: 11" } },
         }) |c| for (cpus) |cpu| {
             const what = if (c.init) "init" else "keyboard";
             const step = if (c.init) test_init else test_keyboard;
@@ -1022,6 +1022,9 @@ pub fn build(b: *std.Build) void {
                 run.addArg("-initrd");
                 run.addArtifactArg(c.task);
                 run.has_side_effects = true;
+                // Its output is shown if it fails. Else one would wait for the other, and these
+                // wait for seconds on end.
+                if (c.init) run.expectExitCode(0);
                 step.dependOn(&run.step);
             }
             if (c.ref == null) continue;
@@ -2822,7 +2825,7 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
-    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig", "user/time/alarms.zig" }) |path| {
+    for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig", "user/init/failures.zig", "user/time/alarms.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
@@ -3405,7 +3408,7 @@ fn configure(
         line_module.addImport("xhci", xhci_module);
         init_task.root_module.addImport("clock", clock_module);
         init_task.root_module.addAnonymousImport("time_service_elf", .{ .root_source_file = time_service.getEmittedBin() });
-        for ([_][]const u8{ "lines", "sleepers" }) |name| {
+        for ([_][]const u8{ "lines", "sleepers", "watch", "gone", "trial", "asker" }) |name| {
             const program = userImage(b, b.fmt("init-{s}{s}", .{ name, suffix }), b.fmt("user/init/{s}.zig", .{name}), user_target, optimize);
             program.root_module.strip = true;
             program.root_module.addImport("sel4", libsel4.sel4);

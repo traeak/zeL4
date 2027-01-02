@@ -49,6 +49,8 @@ pub const Driver = struct {
     arg: Word = 0,
     /// Bytes beyond its image (proc.Config.room).
     room: usize = 64 * 4096,
+    /// What it waits on, which its parent signals too; or null, for one of its own.
+    n: ?caps.Notification = null,
     /// What else it gets, such as where its keys go.
     gives: []const Give,
 };
@@ -90,6 +92,7 @@ pub const Controller = struct {
     buffer: dma.Buffer,
     shared: [pool_pages]Word,
     n: caps.Notification,
+    n_is_its_own: bool,
     interrupt: irq.Interrupt,
     has_driver: bool = false,
 
@@ -207,7 +210,8 @@ pub const Controller = struct {
         for (0..@min(m.bar.size, Registers.most) / 4096) |i| if (m.needs(i * 4096)) try p.mapDevice(&h.dev, try m.grant(i * 4096), 4096, msgs.registers + i * 4096);
         m.buffer = try m.pool.alloc(m.about.bytes(), m.to(), .both);
         try m.pool.share(m.buffer, &p.vspace, msgs.memory, m.sharedPages());
-        m.n = .from(try p.make(t.seL4_NotificationObject, 0));
+        m.n_is_its_own = d.n == null;
+        m.n = d.n orelse .from(try p.make(t.seL4_NotificationObject, 0));
         m.interrupt = try h.irqs.msi(m.f.address, irq.thisCore(), m.n, msgs.badge_interrupt);
         try p.give(&spawner, m.n.any(), msgs.slot_interrupt, t.seL4_CanRead, 0);
         for (d.gives) |g| try p.give(&spawner, g.cap, g.slot, g.rights, g.badge);
@@ -256,7 +260,7 @@ pub const Controller = struct {
         try Bus.stop(&h.config, m.f, if (m.msix) |x| .{ x[0], x[1] } else null);
         try m.lookedAt(h, regs);
         try h.irqs.release(m.interrupt);
-        try h.objects.cnode.revoke(m.n.cptr(), 64);
+        if (m.n_is_its_own) try h.objects.cnode.revoke(m.n.cptr(), 64);
         // Without an IOMMU it has the addresses until it was reset.
         try stopped;
         try m.pool.unshare(m.sharedPages());

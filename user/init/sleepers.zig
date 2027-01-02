@@ -52,7 +52,8 @@ fn fail(comptime what: []const u8) void {
     failures += 1;
 }
 
-/// Sleep until then. By our own clock too that is not too early.
+/// Sleep until then. By our own clock too that is not too early: the time service does
+/// not fail while these run, or they would have to set their alarms again.
 fn sleepUntil(at: u64) !void {
     const ticks = try time.ticks();
     const before = try time.now();

@@ -114,6 +114,8 @@ pub fn steps(gpa: std.mem.Allocator, mode: Mode) ![]const Step {
         try asked(gpa, &list, "it reads: ", line);
         try another(gpa, &list);
         try held(gpa, &list);
+        // Two drivers were replaced since, one after each of these.
+        for ([_][]const u8{ "once more", "the last" }) |x| try whole(gpa, &list, x);
         return list.items;
     }
     try asked(gpa, &list, "\r\n", "That is right.");
@@ -146,14 +148,19 @@ fn held(gpa: std.mem.Allocator, list: *std.ArrayList(Step)) !void {
 
 /// A second line, and an empty one, which is the last.
 fn another(gpa: std.mem.Allocator, list: *std.ArrayList(Step)) !void {
+    try whole(gpa, list, second);
+    try list.append(gpa, .{ .after = "\n> ", .keys = "+ret -ret" });
+}
+
+/// A line without a mistake.
+fn whole(gpa: std.mem.Allocator, list: *std.ArrayList(Step), text: []const u8) !void {
     var after: []const u8 = "\n> ";
-    for (second) |c| {
+    for (text) |c| {
         try list.append(gpa, .{ .after = after, .keys = try typed(gpa, c) });
         after = try gpa.dupe(u8, &.{c});
     }
     try list.append(gpa, .{ .after = after, .keys = "+ret -ret" });
-    try list.append(gpa, .{ .after = "it reads: ", .keys = "", .says = second });
-    try list.append(gpa, .{ .after = "\n> ", .keys = "+ret -ret" });
+    try list.append(gpa, .{ .after = "it reads: ", .keys = "", .says = text });
 }
 
 const print = std.fmt.allocPrint;

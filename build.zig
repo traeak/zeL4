@@ -2823,6 +2823,47 @@ pub fn build(b: *std.Build) void {
         .target = host,
         .optimize = optimize,
     }) })).step);
+    // M22: partitions and FAT file systems, on a disk that is written for it, and damaged.
+    {
+        const sectors_module = b.createModule(.{ .root_source_file = b.path("user/gpt/sectors.zig"), .target = host, .optimize = optimize });
+        const content_module = b.createModule(.{ .root_source_file = b.path("user/fat/content.zig") });
+        const check_mod = b.createModule(.{
+            .root_source_file = b.path("tools/fat-check/main.zig"),
+            .target = host,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "sectors", .module = sectors_module }, .{ .name = "content", .module = content_module } },
+        });
+        for ([_][]const u8{ "gpt", "fat" }) |name| {
+            const module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("user/{s}/{s}.zig", .{ name, name })),
+                .target = host,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sectors", .module = sectors_module }},
+            });
+            check_mod.addImport(name, module);
+            test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+        }
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sectors_module })).step);
+        const filesimg = b.addExecutable(.{
+            .name = "filesimg",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/diskimg/files.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "content", .module = content_module },
+                    .{ .name = "fat_name", .module = b.createModule(.{ .root_source_file = b.path("user/fat/name.zig") }) },
+                },
+            }),
+        });
+        const check = b.addExecutable(.{ .name = "fat-check", .root_module = check_mod });
+        b.installArtifact(check);
+        const run = b.addRunArtifact(check);
+        run.addFileArg(b.addRunArtifact(filesimg).addOutputFileArg("files.img"));
+        run.addArg("1000");
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    }
     for ([_][]const u8{ "user/e1000e/e1000e.zig", "user/net/talk.zig", "user/venus/venus.zig", "user/vulkan/triangle.zig", "user/nographicsapi/picture.zig", "user/amdgpu/host.zig", "user/xhci/xhci.zig", "user/init/output.zig", "user/init/failures.zig", "user/time/alarms.zig" }) |path| {
         const module = b.createModule(.{ .root_source_file = b.path(path), .target = host, .optimize = optimize });
         if (std.mem.eql(u8, path, "user/amdgpu/host.zig")) amdPrograms(b, module);

@@ -4773,6 +4773,7 @@ Steps, each with its own commit:
 
 1. **Partitions and FAT,** as libraries with host tests: `user/gpt` and `user/fat`, which read sectors through a function they are given. FAT32 and FAT16, long names, folders. `tools/diskimg` makes the image's partitions with a file system by `mkfs.fat`.
    *Check: each file is what was put there; damaged tables, chains that go round or cross, sizes that lie, and random changes lead to an error, and never to a panic, an endless loop, or a sector outside the partition.*
+   Done 2027-01-02, below.
 2. **The file service,** `user/files`, a process between the disk's driver and its clients: open, read, size, and a folder's entries. Each client has a buffer of its own and sees only what it opened. Reading only: it has no cap that can write, as the driver tells it from others by the badge.
    *Check, on both kernels: two programs read different files at once, while the disk's driver and the file service itself crash and hang; what they read is right.*
 3. **The screen,** `user/console`: the framebuffer and the keys are its, and programs send it text and get lines from it, with a cursor and lines that can be put right; what has left the screen can be looked at again. `init`'s own output and a fault's report go there too, and to the serial line as now.
@@ -4800,6 +4801,20 @@ Risks:
 - A real NVMe disk has other limits than QEMU's (queue sizes, pages, time to start): step 5 begins with a boot that only asks the controller what it is.
 - M21's stick is not booted yet. What it shows is put right before step 5, in a commit of its own.
 - Plant: a chain that ends too early, a long name's parts in the wrong order, a partition's end not checked, a file of another client, a write let through, a program's page not given back, a key that goes to the wrong one.
+
+**M22, step 1: partitions and FAT** (2027-01-02). `user/gpt` (`gpt.zig`, and `sectors.zig`, by which both read) and `user/fat` (`fat.zig`, `name.zig`). No program uses them yet: only host tests.
+
+- **Sectors:** `Sectors` is a function that reads, and a range. Each request is checked against the range there, so that what a disk says never leads outside the partition. At most 32 sectors a request, as the disk's service takes.
+- **GPT:** both checksums, and partitions within the disk and not on one another. Is the table at the start damaged or not readable, the one at the end is taken, and the caller told. A table with the right checksums that says what can't be is an error, and the other one isn't tried. MBR partitions are not read.
+- **FAT:** FAT16 and FAT32, told apart by the number of clusters alone; FAT12 and sectors that are not 512 bytes are refused. Long names as UTF-8; one whose parts don't belong together is left out, and the short name taken, as by other systems. Short names with Linux's code page (437) and the bits for small letters.
+  What may not be in a name becomes U+FFFD, also control characters. Names are the same but for the case of a to z only; a file with a long name isn't found by its short one; `.` and `..` are not found.
+- **`check`** reads the whole table and all folders once, with a bit for each cluster (16 KiB for `/boot/efi` of `weak-agent`), and says whether chains cross, go round or have another length than their file. Without it, reading a file ends all the same, but two files that share clusters are not noticed. The file service is to do it at its start.
+- **The disk for the tests** (`tools/diskimg/files.zig`, 99 MiB, apart from M21's): the table is `sfdisk`'s, the empty file systems `mkfs.fat`'s, and `fsck.fat` finds nothing wrong with the files in them. FAT32 as on `weak-agent`: 64 MB, a sector to a cluster, 129022 clusters. `zig build test` needs these three programs now.
+- **`tools/fat-check`** reads all of it, then damages it: 20 ways with known errors, 20 more in the first sector, 21 in the partitions' tables, and 1000 rounds at random for each file system, 10000 for the tables. Its own reading function is the judge: a sector outside, too long a request or too many of them. After `check` has passed a damaged one, no two files may share a cluster, and everything has to be readable.
+- **Others' file systems,** once, by hand, with `fat-check list`: a FAT16 that QEMU writes (`vvfat`), and a FAT32 written by Linux 7.3.11 in QEMU, with files deleted, others in the holes, one appended to, one renamed: 90 files, all with the names and checksums that Linux says.
+- **Planted:** 21 bugs in the two libraries, all caught. Two got through at first, and have a test of their own now: a cluster number's upper half left out (no file was so far behind), and a file system longer than its partition; a third, the cluster after the last one let through, was noticed by luck only, and has one too.
+- **Not covered:** a real disk's file system; disks with sectors of 4096 bytes.
+- **Checks** (2027-01-02): all steps pass, under KVM and the emulator, in Debug and ReleaseSafe, on the three test machines. On `weak-agent` (KVM, ReleaseSafe) ten boots of `test-init` and `test-usb` could not start, as the path of QEMU's socket was too long there; `test-init` and `test-grub` were run again in full from a shorter one, and passed.
 
 M3 and M4 are the bulk of the porting and where the subtle bugs will be (CDT
 revocation, preemption points, cap derivation). M6 is what tells us whether

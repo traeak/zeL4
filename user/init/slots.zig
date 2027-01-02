@@ -27,8 +27,18 @@ pub const second_data = 0x2000_3100_0000;
 pub const how_crash = 1;
 pub const how_hang = 2;
 
-/// Threads of services, for programs that break them.
+/// The file service, which readers.zig asks, and the disk it reads, without leave to
+/// write there.
+pub const files = 24;
+pub const files_disk = 25;
+/// Which of its parts it is to do.
+pub const readers_alone = 0;
+pub const readers_at_once = 1;
+pub const readers_later = 2;
+
+/// Threads of services, for programs that break them: so many slots for each door.
 pub const threads = 32;
+pub const thread_step = 8;
 /// The first is that of a service there is one of, and the keyboards' drivers' come
 /// behind that.
 pub const thread_only = 0;

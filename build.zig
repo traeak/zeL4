@@ -827,6 +827,22 @@ pub fn build(b: *std.Build) void {
         });
         break :blk b.addRunArtifact(diskimg).addOutputFileArg("disk.img");
     };
+    // M22: one with partitions, and files in them.
+    const files_image = blk: {
+        const filesimg = b.addExecutable(.{
+            .name = "filesimg",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/diskimg/files.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "content", .module = b.createModule(.{ .root_source_file = b.path("user/fat/content.zig") }) },
+                    .{ .name = "fat_name", .module = b.createModule(.{ .root_source_file = b.path("user/fat/name.zig") }) },
+                },
+            }),
+        });
+        break :blk b.addRunArtifact(filesimg).addOutputFileArg("files.img");
+    };
     {
         const DiskCase = struct {
             name: []const u8,
@@ -971,7 +987,7 @@ pub fn build(b: *std.Build) void {
             "-device", "usb-hub,bus=x0.0,port=5",
             "-device", "usb-tablet,bus=x0.0,port=6",
         };
-        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 8", "> Hellx\r\n> Hello, ", "lines: 2", "virtio disk: started", "nvme disk: started", "with other drivers: 1; wrong: 0", "after a pause it is still the same: yes", "nvme disk: does not answer", "with other drivers: 2; wrong: 0", "virtio disk: there is another one\r\n> ", "nvme: it can't be read", "numbers: 3", "trial 3: given up", "trial 2, asked: there is none\r\ntrial 3, asked: there is none", "the time goes on\r\nand wakes who slept", "driver crashes\r\ninit: keyboard 0: crashed", "driver hangs\r\ninit: keyboard 0: does not answer", "init: failures of services: 17" };
+        const init_says: []const []const u8 = &.{ "stopped and reset\r\nkeyboard 0:   started\r\nkeyboard 0:   commands", "keyboard 0:   port 5: a device, 12 Mb/s", "services for keyboard: 1", "time: an interrupt of the PIT: comes", "least priority runs\r\nfirst to wake\r\nsecond to wake\r\nthird to wake\r\nfourth to wake", "interrupts while nobody waits: 0", "nothing typed so far", "told again ten times, and its driver slept in between", "caps I have: 8", "> Hellx\r\n> Hello, ", "lines: 2", "virtio disk: started", "nvme disk: started", "with other drivers: 1; wrong: 0", "after a pause it is still the same: yes", "nvme disk: does not answer", "with other drivers: 2; wrong: 0", "virtio disk: there is another one\r\n> ", "nvme: it can't be read", "numbers: 3", "trial 3: given up", "trial 2, asked: there is none\r\ntrial 3, asked: there is none", "the time goes on\r\nand wakes who slept", "driver crashes\r\ninit: keyboard 0: crashed", "driver hangs\r\ninit: keyboard 0: does not answer", "files disk: started", "FAT32 in partition 1, 129022 clusters, clean", "a name of 255 bytes, 255", "in \"many\": 300", "big.bin: 1500000 bytes, wrong: 0", "write the disk: not allowed", "the file service is still the same: yes", "file services after the first: 2", "what the one before had open: NotOpen", "init: failures of services: 22" };
         const halt = "Kernel entry via";
         for ([_]KeyboardCase{
             .{ .name = "plain", .task = up.keyboard, .ref = ref_kernel32, .zel4 = kernel32 },
@@ -989,8 +1005,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "no-iommu", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .says = init_says },
             .{ .name = "vtd", .init = true, .task = iommu.init, .ref = ref_iommu_kernel32, .zel4 = kernel_iommu32, .args = &.{ "-device", "intel-iommu,intremap=off" }, .platform = true, .says = init_says },
             .{ .name = "amd", .init = true, .task = iommu.init, .ref = null, .zel4 = kernel_iommu32, .args = &.{ "-device", "amd-iommu,dma-remap=on,intremap=off" }, .platform = true, .says = init_says },
-            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2", "driver hangs\r\ninit: keyboard 1: does not answer", "numbers: 3", "init: failures of services: 17" } },
-            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started", "no virtio disk", "no nvme disk", "no virtio_disk: sectors is not started", "no nvme_disk: sectors is not started", "init: failures of services: 11" } },
+            .{ .name = "two", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = two, .says = &.{ "keyboard 1:     a keyboard, set up", "services for keyboard: 2", "lines: 2", "driver hangs\r\ninit: keyboard 1: does not answer", "numbers: 3", "init: failures of services: 22" } },
+            .{ .name = "none", .init = true, .task = up.init, .ref = ref_kernel32, .zel4 = kernel32, .devices = &.{}, .says = &.{ "services for keyboard: 0", "no keyboard: lines is not started", "no virtio disk", "no nvme disk", "no virtio_disk: sectors is not started", "no nvme_disk: sectors is not started", "no files_disk: files is not started", "no files: readers is not started", "init: failures of services: 11" } },
         }) |c| for (cpus) |cpu| {
             const what = if (c.init) "init" else "keyboard";
             const step = if (c.init) test_init else test_keyboard;
@@ -1012,7 +1028,13 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&qemuArgs(cpu, kvm));
                 run.addArgs(c.args);
                 run.addArgs(c.devices);
-                if (c.init and c.devices.len != 0) addDisks(run, disk_image, c.platform);
+                if (c.init and c.devices.len != 0) {
+                    addDisks(run, disk_image, c.platform);
+                    // M22: one with partitions and files, for init only.
+                    run.addArg("-drive");
+                    run.addPrefixedFileArg("format=raw,if=none,id=disk2,snapshot=on,file=", files_image);
+                    run.addArgs(&.{ "-device", "nvme,drive=disk2,serial=files" });
+                }
                 run.addArg("-kernel");
                 run.addFileArg(k);
                 run.addArg("-initrd");
@@ -2826,7 +2848,7 @@ pub fn build(b: *std.Build) void {
     // M22: partitions and FAT file systems, on a disk that is written for it, and damaged.
     {
         const sectors_module = b.createModule(.{ .root_source_file = b.path("user/gpt/sectors.zig"), .target = host, .optimize = optimize });
-        const content_module = b.createModule(.{ .root_source_file = b.path("user/fat/content.zig") });
+        const content_module = b.createModule(.{ .root_source_file = b.path("user/fat/content.zig"), .target = host, .optimize = optimize });
         const check_mod = b.createModule(.{
             .root_source_file = b.path("tools/fat-check/main.zig"),
             .target = host,
@@ -2844,22 +2866,11 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
         }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sectors_module })).step);
-        const filesimg = b.addExecutable(.{
-            .name = "filesimg",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/diskimg/files.zig"),
-                .target = host,
-                .optimize = .Debug,
-                .imports = &.{
-                    .{ .name = "content", .module = content_module },
-                    .{ .name = "fat_name", .module = b.createModule(.{ .root_source_file = b.path("user/fat/name.zig") }) },
-                },
-            }),
-        });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = content_module })).step);
         const check = b.addExecutable(.{ .name = "fat-check", .root_module = check_mod });
         b.installArtifact(check);
         const run = b.addRunArtifact(check);
-        run.addFileArg(b.addRunArtifact(filesimg).addOutputFileArg("files.img"));
+        run.addFileArg(files_image);
         run.addArg("1000");
         run.expectExitCode(0);
         test_step.dependOn(&run.step);
@@ -3452,7 +3463,25 @@ fn configure(
         const disk_client = b.createModule(.{ .root_source_file = b.path("user/disk/service.zig") });
         disk_client.addImport("sel4", libsel4.sel4);
         const pattern_module = b.createModule(.{ .root_source_file = b.path("user/disk/pattern.zig") });
-        for ([_][]const u8{ "lines", "sleepers", "watch", "gone", "trial", "asker", "sectors", "numbers", "stopwatch" }) |name| {
+        // M22: the file service, and what its clients know of it.
+        const content_module = b.createModule(.{ .root_source_file = b.path("user/fat/content.zig") });
+        const files_client = b.createModule(.{ .root_source_file = b.path("user/files/client.zig") });
+        files_client.addImport("sel4", libsel4.sel4);
+        init_task.root_module.addImport("files", files_client);
+        const files_service = userImage(b, b.fmt("files-service{s}", .{suffix}), "user/files/service.zig", user_target, optimize);
+        files_service.root_module.strip = true;
+        files_service.root_module.addImport("sel4", libsel4.sel4);
+        files_service.root_module.addImport("rt", rt_module);
+        files_service.root_module.addImport("disk", disk_client);
+        const sectors_module = b.createModule(.{ .root_source_file = b.path("user/gpt/sectors.zig") });
+        files_service.root_module.addImport("sectors", sectors_module);
+        for ([_][]const u8{ "gpt", "fat" }) |name| {
+            const module = b.createModule(.{ .root_source_file = b.path(b.fmt("user/{s}/{s}.zig", .{ name, name })) });
+            module.addImport("sectors", sectors_module);
+            files_service.root_module.addImport(name, module);
+        }
+        init_task.root_module.addAnonymousImport("files_service_elf", .{ .root_source_file = files_service.getEmittedBin() });
+        for ([_][]const u8{ "lines", "sleepers", "watch", "gone", "trial", "asker", "sectors", "numbers", "stopwatch", "readers" }) |name| {
             const program = userImage(b, b.fmt("init-{s}{s}", .{ name, suffix }), b.fmt("user/init/{s}.zig", .{name}), user_target, optimize);
             program.root_module.strip = true;
             program.root_module.addImport("sel4", libsel4.sel4);
@@ -3461,6 +3490,8 @@ fn configure(
             program.root_module.addImport("line", line_module);
             program.root_module.addImport("disk", disk_client);
             program.root_module.addImport("pattern", pattern_module);
+            program.root_module.addImport("files", files_client);
+            program.root_module.addImport("content", content_module);
             init_task.root_module.addAnonymousImport(b.fmt("init_{s}_elf", .{name}), .{ .root_source_file = program.getEmittedBin() });
         }
         const disk_module = b.createModule(.{ .root_source_file = b.path("user/disk/device.zig") });

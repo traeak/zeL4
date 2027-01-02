@@ -135,7 +135,8 @@ pub const process = struct {
     /// word, the first one lowest.
     pub const text_label: t.seL4_Word = 0xe818;
     /// What a service says to its parent, if that is user/init, no words: it can be
-    /// asked; and it is well, when its parent has signalled it to know that.
+    /// asked; and it is well, when its parent has signalled it to know that. With the last
+    /// may come a word: whether it waits for its device just now.
     pub const ready_label: t.seL4_Word = 0xe819;
     pub const alive_label: t.seL4_Word = 0xe81a;
     /// Instead of an answer, or from where a service would send: there is none any more.

@@ -143,8 +143,7 @@ fn holds(d: *Disk, v: *fat.Volume, path: []const u8, seed: u64, size: u32, buf: 
 }
 
 fn equal(seed: u64, at: u64, bytes: []const u8) bool {
-    for (bytes, at..) |x, i| if (x != content.byteAt(seed, i)) return false;
-    return true;
+    return content.wrongIn(seed, at, bytes) == 0;
 }
 
 fn allThere(arena: std.mem.Allocator, d: *Disk, buf: []u8, marks: []u8) !void {

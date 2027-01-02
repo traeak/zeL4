@@ -24,8 +24,13 @@ pub const Status = enum(u64) {
     io_error,
     /// The disk can't do this at all, or there is no such Op.
     unsupported,
+    /// This client may read only.
+    not_allowed,
     _,
 };
+
+/// In a client's badge: it may read only.
+pub const badge_reads_only: u64 = 1 << 16;
 
 /// Where both find the data buffer.
 pub const data = 0x2000_3000_0000;

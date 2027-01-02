@@ -112,11 +112,20 @@ pub const Kind = enum { virtio, nvme };
 
 /// The first disk of that kind, if there is one.
 pub fn find(config: *Ecam, kind: Kind) !?pci.Function {
+    return findNext(config, kind, 0);
+}
+
+/// The one after so many of that kind.
+pub fn findNext(config: *Ecam, kind: Kind, before: usize) !?pci.Function {
+    var left = before;
     var walk: Bus.Walk = .init(config);
     while (try walk.next()) |f| if (switch (kind) {
         .virtio => f.vendor == virtio.vendor and (f.device == 0x1042 or f.device == 0x1001),
         .nvme => f.class == nvme.class,
-    }) return f;
+    }) {
+        if (left == 0) return f;
+        left -= 1;
+    };
     return null;
 }
 

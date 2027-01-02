@@ -33,6 +33,13 @@ fn tell(label: Word) void {
     parent.send(caps.message(label, 0, 0));
 }
 
+/// We are well. Whether we wait for the disk, and a client for us, is to be known too:
+/// it is not the client's fault then if that one doesn't answer.
+fn tellAlive(busy: bool) void {
+    caps.setMR(0, @intFromBool(busy));
+    parent.send(caps.message(rt.process.alive_label, 1, 0));
+}
+
 /// What the parent has to say, once the disk was given to us.
 pub fn start(arg: usize) msgs.Start {
     is_service = arg & msgs.arg_service != 0;
@@ -56,7 +63,7 @@ fn finish(d: anytype, token: u16) !msgs.Status {
         // We are well, but the disk may not be. Who comes after us resets it.
         asked += 1;
         if (asked == most_asked) return error.DiskDoesNotAnswer;
-        tell(rt.process.alive_label);
+        tellAlive(true);
     };
     if (a.token != token) return error.Broken;
     return switch (a.status) {
@@ -73,8 +80,9 @@ fn place(count: u64, offset: u64) ?u64 {
     return if (msgs.data_len - len < offset) null else offset;
 }
 
-fn serve(d: anytype, s: *const msgs.Start, op: msgs.Op, words: [3]Word, crash: ?usize) !msgs.Status {
+fn serve(d: anytype, s: *const msgs.Start, badge: Word, op: msgs.Op, words: [3]Word, crash: ?usize) !msgs.Status {
     const first, const count, const offset = words;
+    if (badge & msgs.badge_reads_only != 0 and (op == .write or op == .flush)) return .not_allowed;
     const token = switch (op) {
         .size => return .ok,
         .read, .write => blk: {
@@ -105,7 +113,7 @@ pub fn serveAll(d: anytype, s: *const msgs.Start, behind: usize) noreturn {
     while (true) {
         // A signal changes the badge only. An interrupt may be left from before.
         if (msgs.badge_interrupt <= m.badge) {
-            if (m.badge & msgs.badge_asked != 0) tell(rt.process.alive_label);
+            if (m.badge & msgs.badge_asked != 0) tellAlive(false);
             m = service.recv();
             continue;
         }
@@ -114,7 +122,7 @@ pub fn serveAll(d: anytype, s: *const msgs.Start, behind: usize) noreturn {
         // The words that were not sent are not the client's.
         const op: msgs.Op = if (m.info.get_length() < 3) @fromBackingInt(@intCast(0)) else @fromBackingInt(@intCast(m.info.get_label()));
         transfers += @intFromBool(op != .size);
-        const status = serve(d, s, op, words, if (requests == s.crash_at) behind else null) catch |e| @panic(@errorName(e));
+        const status = serve(d, s, m.badge, op, words, if (requests == s.crash_at) behind else null) catch |e| @panic(@errorName(e));
         caps.setMR(0, d.capacity);
         caps.setMR(1, transfers);
         m = service.replyRecv(caps.message(@backingInt(status), 2, 0));

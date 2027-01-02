@@ -55,11 +55,27 @@ pub fn seedOf(path: []const u8) u64 {
 }
 
 pub fn byteAt(seed: u64, offset: u64) u8 {
+    return @truncate(eightAt(seed, offset) >> @intCast(8 * (offset % 8)));
+}
+
+/// How many of these, which are to be a file's from that byte on, are others.
+pub fn wrongIn(seed: u64, offset: u64, bytes: []const volatile u8) u64 {
+    var n: u64 = 0;
+    var eight = eightAt(seed, offset) >> @intCast(8 * (offset % 8));
+    for (bytes, offset..) |x, i| {
+        if (i % 8 == 0) eight = eightAt(seed, i);
+        n += @intFromBool(x != @as(u8, @truncate(eight)));
+        eight >>= 8;
+    }
+    return n;
+}
+
+fn eightAt(seed: u64, offset: u64) u64 {
     var x = seed +% (offset / 8) *% 0x9e37_79b9_7f4a_7c15;
     x ^= x >> 29;
     x *%= 0xbf58_476d_1ce4_e5b9;
     x ^= x >> 32;
-    return @truncate(x >> @intCast(8 * (offset % 8)));
+    return x;
 }
 
 // ---- the disk ----
@@ -73,3 +89,19 @@ pub const parts = [3]Part{
     .{ .first = 2048 + 65 * 2048, .count = 32 * 2048, .name = "Daten für später" },
 };
 pub const disk_sectors = 99 * 2048;
+
+test "wrongIn and byteAt agree, from any byte on" {
+    const seed = seedOf("big.bin");
+    for (0..20) |from| for (0..40) |len| {
+        var bytes: [40]u8 = undefined;
+        for (bytes[0..len], from..) |*x, i| x.* = byteAt(seed, i);
+        try std.testing.expectEqual(0, wrongIn(seed, from, bytes[0..len]));
+        for (0..len) |i| {
+            bytes[i] ^= 1;
+            try std.testing.expectEqual(1, wrongIn(seed, from, bytes[0..len]));
+            bytes[i] ^= 1;
+        }
+        // What is read from another place is wrong nearly everywhere.
+        if (len == 40) try std.testing.expect(20 < wrongIn(seed, from + 1, &bytes));
+    };
+}
